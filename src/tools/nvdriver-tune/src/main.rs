@@ -6,10 +6,12 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use nvdriver_tune::calibrate::{
-    calibrate_gpus, reconcile_and_apply, reset_profiles, run_watch_loop, LinuxBackend, TuneBackend,
+    calibrate_gpus, matches_gpu_filter, reconcile_and_apply_filtered, reset_profiles,
+    run_watch_loop, verify_current, LinuxBackend, TuneBackend,
 };
 use nvdriver_tune::gpu::normalize_bdf;
-use nvdriver_tune::profile::{ProfileStore, StateLock, DEFAULT_STATE_PATH};
+use nvdriver_tune::profile::{ProfileStore, StateLock, DEFAULT_STATE_PATH, SXM2_STATE_PATH};
+use nvdriver_tune::sysfs::{ClockMode, SYSFS_PARAMS_DIR};
 
 const DEFAULT_POLICY_PATH: &str = "/etc/default/nvdriver-tune";
 
@@ -20,12 +22,13 @@ fn print_usage() {
          Commands:\n\
            apply      Reconcile crash breadcrumbs and apply saved per-GPU ceilings to sysfs\n\
            calibrate  Apply saved profiles and calibrate unprofiled idle GPUs\n\
+           verify     Check current SXM2 clocks under load; requires --gpu, no clock writes\n\
            watch      Apply saved profiles, calibrate idle GPUs, and live-ratchet on /dev/kmsg faults\n\
            status     Show discovered GPUs, live telemetry, and saved profiles\n\
            reset      Remove saved profile(s) so calibration re-runs on next idle window\n\
          \n\
          Options:\n\
-           --state-file <path>  Override profile store path (default: {DEFAULT_STATE_PATH})\n\
+           --state-file <path>  Override profile store (default: {DEFAULT_STATE_PATH}; Rail: {SXM2_STATE_PATH})\n\
            --gpu <bdf|id>       Filter to a single GPU (e.g. 0000:81:00.0 or dsn:...)\n\
            --force              Re-calibrate even if a GPU already has a saved profile\n\
            --dry-run            Log sysfs writes without modifying kernel parameters\n\
@@ -77,7 +80,7 @@ fn auto_tune_disabled() -> bool {
     auto_tune_disabled_with(env_val.as_deref(), Path::new(DEFAULT_POLICY_PATH))
 }
 
-fn cmd_status(state_path: &Path) -> ExitCode {
+fn cmd_status(state_path: &Path, mode: ClockMode, filter: Option<&str>) -> ExitCode {
     let backend = LinuxBackend::new(true);
     let gpus = backend.discover_gpus();
     let store = match ProfileStore::load(state_path) {
@@ -90,7 +93,8 @@ fn cmd_status(state_path: &Path) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let pmu_volt = backend.v100_pmu_volt_enabled();
+    let pmu_volt = mode.pmu_volt(backend.v100_pmu_volt_enabled());
+    let locks = backend.manual_overrides();
     println!(
         "state_file={} v100_pmu_volt={} discovered_gpus={} stored_profiles={}",
         state_path.display(),
@@ -98,7 +102,7 @@ fn cmd_status(state_path: &Path) -> ExitCode {
         gpus.len(),
         store.profiles.len()
     );
-    for gpu in &gpus {
+    for gpu in gpus.iter().filter(|g| matches_gpu_filter(g, filter)) {
         let hw = backend.read_hwmon(&gpu.bdf);
         let busy = backend.is_gpu_busy(gpu);
         let prof = store.profiles.get(&gpu.id);
@@ -106,8 +110,23 @@ fn cmd_status(state_path: &Path) -> ExitCode {
         let hbm_ndiv = prof.map_or(0, |p| p.hbm_ndiv);
         let gpc_ndiv = prof.map_or(0, |p| p.gpc_ndiv);
         let demotions = prof.map_or(0, |p| p.demotions);
+        let mut extra = String::new();
+        if mode.is_rail(gpu.family) {
+            let observed = hw.mem_clock_mhz.and_then(|m| gpu.sxm2_hbm_ndiv(m));
+            let locked = locks.is_locked(
+                Some("v100_p0_gpc_ndiv"),
+                gpu.family.gpc_map_param(),
+                &gpu.bdf,
+            );
+            extra = format!(
+                " mode=sxm2-rail hbm_policy=boot-only live_hbm_ndiv={} gpc_max_ndiv={} gpc_policy={}",
+                observed.map_or("-".into(), |n| n.to_string()),
+                gpu.family.safe_gpc_ndiv(),
+                if locked { "manual" } else { "auto" },
+            );
+        }
         println!(
-            "{} id={} family={} dev=0x{:04x} status={} busy={} hbm_ndiv={} gpc_ndiv={} demotions={} gpc_mhz={} mem_mhz={} temp_c={}",
+            "{} id={} family={} dev=0x{:04x} status={} busy={} hbm_ndiv={} gpc_ndiv={} demotions={} gpc_mhz={} mem_mhz={} temp_c={}{extra}",
             gpu.bdf,
             gpu.id,
             gpu.family.as_str(),
@@ -180,9 +199,7 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    let mut state_path = env::var("NVDRIVER_TUNE_STATE")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from(DEFAULT_STATE_PATH));
+    let mut state_path = env::var_os("NVDRIVER_TUNE_STATE").map(PathBuf::from);
     let mut filter_gpu: Option<String> = None;
     let mut force = false;
     let mut dry_run = false;
@@ -194,7 +211,7 @@ fn main() -> ExitCode {
                     eprintln!("nvdriver-tune: --state-file requires a path");
                     return ExitCode::from(2);
                 };
-                state_path = PathBuf::from(p);
+                state_path = Some(PathBuf::from(p));
             }
             "--gpu" => {
                 let Some(g) = args.next() else {
@@ -217,13 +234,45 @@ fn main() -> ExitCode {
         }
     }
 
-    if auto_tune_disabled() && matches!(cmd.as_str(), "apply" | "calibrate" | "watch") {
+    if auto_tune_disabled() && matches!(cmd.as_str(), "apply" | "calibrate" | "watch" | "verify") {
         eprintln!("nvdriver-tune: disabled via NVDRIVER_AUTO_TUNE=0");
         return ExitCode::SUCCESS;
     }
 
+    let mode = match ClockMode::detect(Path::new(SYSFS_PARAMS_DIR)) {
+        Ok(mode) => mode,
+        Err(e) => {
+            eprintln!("nvdriver-tune: cannot identify clock owner: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let state_path = state_path.unwrap_or_else(|| {
+        PathBuf::from(match mode {
+            ClockMode::Standard => DEFAULT_STATE_PATH,
+            ClockMode::Sxm2Rail => SXM2_STATE_PATH,
+        })
+    });
     match cmd.as_str() {
-        "status" => cmd_status(&state_path),
+        "status" => cmd_status(&state_path, mode, filter_gpu.as_deref()),
+        "verify" => {
+            let Some(target) = filter_gpu.as_deref().filter(|_| !force) else {
+                eprintln!("nvdriver-tune: verify requires --gpu BDF|ID and rejects --force");
+                return ExitCode::from(2);
+            };
+            let result = (|| {
+                let _lock = (!dry_run)
+                    .then(|| StateLock::acquire(&state_path))
+                    .transpose()?;
+                verify_current(&mut LinuxBackend::new(dry_run), target, dry_run)
+            })();
+            match result {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("nvdriver-tune: verify failed: {e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
         "reset" => cmd_reset(&state_path, filter_gpu.as_deref(), dry_run),
         "apply" => {
             let _lock = if dry_run {
@@ -246,7 +295,12 @@ fn main() -> ExitCode {
             };
             let mut backend = LinuxBackend::new(dry_run);
             let persist_path = (!dry_run).then_some(state_path.as_path());
-            match reconcile_and_apply(&mut backend, &mut store, persist_path) {
+            match reconcile_and_apply_filtered(
+                &mut backend,
+                &mut store,
+                persist_path,
+                filter_gpu.as_deref(),
+            ) {
                 Ok(rep) => {
                     eprintln!(
                         "nvdriver-tune: applied profiles for {} GPU(s) (reconciled {} crash breadcrumb(s))",
@@ -289,6 +343,9 @@ fn main() -> ExitCode {
                 force,
             ) {
                 Ok(rep) => {
+                    if rep.skipped_locked > 0 {
+                        eprintln!("nvdriver-tune: {} SXM2 GPU(s) skipped: boot HBM and locked GPC or pending HBM recovery", rep.skipped_locked);
+                    }
                     eprintln!(
                         "nvdriver-tune: calibrated {} GPU(s), skipped {} busy, reconciled {} crash(es)",
                         rep.calibrated_gpus, rep.skipped_busy, rep.reconciled_crashes

@@ -19,7 +19,7 @@ use crate::profile::{
 use crate::sys;
 use crate::sysfs::{
     is_gpu_open_by_other_process, load_modprobe_overrides, read_param, read_v100_pmu_volt,
-    write_param_classified, BdfClockMap, ManualOverrides, SysfsWriteError, MODPROBE_DIR,
+    write_param_classified, BdfClockMap, ClockMode, ManualOverrides, SysfsWriteError, MODPROBE_DIR,
     SYSFS_PARAMS_DIR,
 };
 
@@ -83,6 +83,9 @@ pub fn matches_profile_filter(
 
 /// Injectable system/hardware backend so every calibration & ratchet path is 100% unit-testable.
 pub trait TuneBackend {
+    fn clock_mode(&self) -> io::Result<ClockMode> {
+        Ok(ClockMode::Standard)
+    }
     fn discover_gpus(&self) -> Vec<DiscoveredGpu>;
     fn manual_overrides(&self) -> ManualOverrides;
     fn v100_pmu_volt_enabled(&self) -> bool;
@@ -240,6 +243,10 @@ impl LinuxBackend {
 }
 
 impl TuneBackend for LinuxBackend {
+    fn clock_mode(&self) -> io::Result<ClockMode> {
+        ClockMode::detect(&self.params_dir)
+    }
+
     fn discover_gpus(&self) -> Vec<DiscoveredGpu> {
         discover_gpus_in(
             &self.sys_pci_root,
@@ -275,7 +282,10 @@ impl TuneBackend for LinuxBackend {
         let Some(temp_c) = hw.temp_c else {
             return true;
         };
-        if temp_c >= MAX_PROBE_TEMP_C {
+        if !self.clock_mode().is_ok_and(|mode| {
+            temp_c < mode.temperature_limit(gpu.family)
+                && (!mode.is_rail(gpu.family) || rail_clocks(gpu, hw).is_some())
+        }) {
             return true;
         }
         let Some(util_pct) = hw.gpu_util_pct else {
@@ -294,6 +304,10 @@ impl TuneBackend for LinuxBackend {
         param: &str,
         entries: &BdfClockMap,
     ) -> Result<(), SysfsWriteError> {
+        // Check the currently loaded owner again at the actual write boundary.
+        self.clock_mode()
+            .and_then(|mode| mode.check_write(param, entries))
+            .map_err(SysfsWriteError::rejected)?;
         let formatted = entries
             .format_checked()
             .map_err(SysfsWriteError::rejected)?;
@@ -353,14 +367,35 @@ impl TuneBackend for LinuxBackend {
 fn probe_busy_guard(
     proc_root: &Path,
     sys_pci: &Path,
-    bdf: &str,
-    minor: Option<u32>,
+    gpu: &DiscoveredGpu,
     my_pid: u32,
+    mode: ClockMode,
+    initial_hbm: Option<u16>,
 ) -> bool {
-    minor.is_none_or(|m| is_gpu_open_by_other_process(proc_root, m, my_pid))
-        || read_hwmon_sample(sys_pci, bdf)
-            .temp_c
-            .is_none_or(|t| t >= MAX_PROBE_TEMP_C)
+    if gpu
+        .minor
+        .is_none_or(|m| is_gpu_open_by_other_process(proc_root, m, my_pid))
+    {
+        return true;
+    }
+    let hw = read_hwmon_sample(sys_pci, &gpu.bdf);
+    hw.temp_c
+        .is_none_or(|t| t >= mode.temperature_limit(gpu.family))
+        || (mode.is_rail(gpu.family) && rail_clocks(gpu, hw).map(|p| p.0) != initial_hbm)
+}
+
+// After CUDA teardown, hwmon can still report utilization from our own SM
+// slices. Wait at most one sampling period plus margin, with no writes or
+// launches. Missing telemetry, another client or a changed HBM are not lag.
+fn settle_probe_util(mut sample: impl FnMut() -> Option<u32>, mut pause: impl FnMut()) -> bool {
+    for attempt in 0..=12 {
+        match sample() {
+            Some(pct) if pct <= MAX_IDLE_UTIL_PCT => return true,
+            Some(0..=100) if attempt < 12 => pause(),
+            _ => return false,
+        }
+    }
+    false
 }
 
 impl LinuxBackend {
@@ -371,25 +406,59 @@ impl LinuxBackend {
         domain: ClockDomain,
         multi_gv100: bool,
     ) -> ProbeOutcome {
+        let Ok(mode) = self.clock_mode() else {
+            return ProbeOutcome::Unavailable;
+        };
+        let rail = mode.is_rail(gpu.family);
         if self.dry_run {
-            return ProbeOutcome::Passed { metric: 0.0 };
+            return if rail {
+                ProbeOutcome::Unavailable
+            } else {
+                ProbeOutcome::Passed { metric: 0.0 }
+            };
         }
         // Do NOT discard kmsg here: faults emitted during `settle_clock_change` (such as PLL
         // lock failures) must be seen by `check_gpu_fault`.
         let sys_pci = self.sys_pci_root.clone();
         let proc_root = self.proc_root.clone();
-        let minor = gpu.minor;
         let my_pid = self.my_pid;
         let bdf = gpu.bdf.clone();
         let clk_sys_pci = self.sys_pci_root.clone();
         let clk_bdf = gpu.bdf.clone();
-        let is_busy = || probe_busy_guard(&proc_root, &sys_pci, &bdf, minor, my_pid);
-        match domain {
+        let initial_hbm = if rail {
+            let Some((memory, _)) = rail_clocks(gpu, self.read_hwmon(&bdf)) else {
+                return ProbeOutcome::Unavailable;
+            };
+            if domain == ClockDomain::Hbm && ndiv != memory {
+                return ProbeOutcome::Unavailable;
+            }
+            Some(memory)
+        } else {
+            None
+        };
+        let ecc = if rail {
+            if self.ensure_kmsg().is_err() {
+                return ProbeOutcome::Unavailable;
+            }
+            let Some(nvml) = bench::NvmlApi::open() else {
+                return ProbeOutcome::Unavailable;
+            };
+            if !nvml.ecc_clean(&bdf) {
+                return ProbeOutcome::SetupError {
+                    reason: "missing or nonzero ECC baseline".into(),
+                };
+            }
+            Some(nvml)
+        } else {
+            None
+        };
+        let is_busy = || probe_busy_guard(&proc_root, &sys_pci, gpu, my_pid, mode, initial_hbm);
+        let outcome = match domain {
             ClockDomain::Hbm => bench::run_hbm_probe(
                 &bdf,
                 self.hbm_probe_duration,
                 gpu.family.hbm_ndiv_to_mhz(ndiv),
-                HBM_CLOCK_TOL_MHZ,
+                if rail { 0.5 } else { HBM_CLOCK_TOL_MHZ },
                 is_busy,
                 || self.check_gpu_fault(&bdf, ClockDomain::Hbm, multi_gv100),
                 || read_hwmon_sample(&clk_sys_pci, &clk_bdf).mem_clock_mhz,
@@ -398,14 +467,153 @@ impl LinuxBackend {
                 &bdf,
                 self.sm_probe_duration,
                 gpu.family.gpc_ndiv_to_mhz(ndiv),
-                GPC_CLOCK_TOL_MHZ,
+                if rail { 1.0 } else { GPC_CLOCK_TOL_MHZ },
                 is_busy,
                 || self.check_gpu_fault(&bdf, ClockDomain::Gpc, multi_gv100),
                 || read_hwmon_sample(&clk_sys_pci, &clk_bdf).gpc_clock_mhz,
             ),
             ClockDomain::None => ProbeOutcome::Unavailable,
+        };
+        if rail
+            && matches!(
+                (&domain, &outcome),
+                (ClockDomain::Hbm, ProbeOutcome::Passed { .. })
+                    | (ClockDomain::Gpc, ProbeOutcome::ClockNotApplied { .. })
+            )
+            && !settle_probe_util(
+                || {
+                    if bench::is_gpu_teardown_pending(&bdf) || is_busy() {
+                        return None;
+                    }
+                    read_hwmon_sample(&clk_sys_pci, &clk_bdf).gpu_util_pct
+                },
+                || thread::sleep(Duration::from_millis(100)),
+            )
+        {
+            return ProbeOutcome::YieldedBusy;
+        }
+        if matches!(outcome, ProbeOutcome::Passed { .. })
+            && ecc.is_some_and(|nvml| !nvml.ecc_clean(&bdf))
+        {
+            return ProbeOutcome::SetupError {
+                reason: "missing or nonzero final ECC counters".into(),
+            };
+        }
+        outcome
+    }
+}
+
+impl ClockMode {
+    /// Removing the override on Rail normally requests auto (up to 172),
+    /// which may be exactly the rung that just failed. Zero selects boot P0.
+    fn recovery_target(
+        self,
+        gpu: &DiscoveredGpu,
+        domain: ClockDomain,
+        prior: RestoreTarget,
+        profile: Option<&GpuProfile>,
+    ) -> RestoreTarget {
+        if self.is_rail(gpu.family)
+            && domain == ClockDomain::Gpc
+            && prior == RestoreTarget::Remove
+            && profile.is_some_and(|p| !p.is_gpc_allowed(gpu.family.safe_gpc_ndiv()))
+        {
+            RestoreTarget::Set(0)
+        } else {
+            prior
         }
     }
+
+    fn gpc_ladder(self, family: GpuFamily, pmu_volt: bool) -> &'static [u16] {
+        if self.is_rail(family) {
+            // Host policy, not VBIOS boost points. The last step is the
+            // factory P0 divider. Every selected step still needs a probe.
+            &[172, 168, 164, 160, 152, 144, 128, 112, 96, 80, 74]
+        } else {
+            family.gpc_ladder(pmu_volt)
+        }
+    }
+
+    fn temperature_limit(self, family: GpuFamily) -> u32 {
+        if self.is_rail(family) {
+            70
+        } else {
+            MAX_PROBE_TEMP_C
+        }
+    }
+}
+
+fn rail_clocks(gpu: &DiscoveredGpu, hw: HwmonSample) -> Option<(u16, u16)> {
+    let hbm = gpu.sxm2_hbm_ndiv(hw.mem_clock_mhz?)?;
+    let mhz = hw.gpc_clock_mhz?;
+    let gpc = (18..=gpu.family.safe_gpc_ndiv())
+        .find(|&n| (gpu.family.gpc_ndiv_to_mhz(n) - mhz as f32).abs() <= 0.5)?;
+    Some((hbm, gpc))
+}
+
+/// Verify an explicitly selected idle card at its observed clocks. This is
+/// not calibration: no profile, fallback, sysfs write or new ceiling.
+pub fn verify_current<B: TuneBackend>(
+    backend: &mut B,
+    target: &str,
+    dry_run: bool,
+) -> io::Result<()> {
+    let mode = backend.clock_mode()?;
+    let gpus = backend.discover_gpus();
+    let mut matched = gpus
+        .iter()
+        .filter(|gpu| matches_gpu_filter(gpu, Some(target)));
+    let gpu = matched
+        .next()
+        .ok_or_else(|| io::Error::other("GPU not found"))?;
+    if matched.next().is_some() || !mode.is_rail(gpu.family) || !gpu.has_stable_identity() {
+        return Err(io::Error::other(
+            "verify requires one hardware-identified SXM2 GPU",
+        ));
+    }
+    let sample = || io::Error::other("missing or unsupported SXM2 clock readback");
+    let (hbm, gpc) = rail_clocks(gpu, backend.read_hwmon(&gpu.bdf)).ok_or_else(sample)?;
+    let busy = backend.is_gpu_busy(gpu);
+    if dry_run {
+        println!("{} dry-run busy={busy} observed_hbm_ndiv={hbm} observed_gpc_ndiv={gpc} no probes or writes", gpu.bdf);
+        return Ok(());
+    }
+    if busy {
+        return Err(io::Error::other("GPU busy or telemetry unavailable"));
+    }
+    let multi = gpus.iter().filter(|g| g.family == GpuFamily::Gv100).count() > 1;
+    let check = |domain: &str, outcome| match outcome {
+        ProbeOutcome::Passed { metric } if metric > 0.0 => Ok(metric),
+        other => Err(io::Error::other(format!(
+            "{domain} not verified: {other:?}"
+        ))),
+    };
+    let bw = check("HBM", backend.probe_hbm(gpu, hbm, multi))?;
+    let (current, gpc) = rail_clocks(gpu, backend.read_hwmon(&gpu.bdf)).ok_or_else(sample)?;
+    if current != hbm || backend.is_gpu_busy(gpu) {
+        return Err(io::Error::other(
+            "HBM changed or GPU busy after memory probe",
+        ));
+    }
+    let sm = check("GPC", backend.probe_gpc(gpu, gpc, multi))?;
+    let (final_hbm, _) = rail_clocks(gpu, backend.read_hwmon(&gpu.bdf)).ok_or_else(sample)?;
+    if final_hbm != hbm {
+        return Err(io::Error::other("HBM changed during GPC probe"));
+    }
+    println!(
+        "{} verified_hbm_ndiv={hbm} verified_gpc_ndiv={gpc} hbm_gbps={bw:.1} sm_gflops={sm:.1}",
+        gpu.bdf
+    );
+    Ok(())
+}
+
+/// Apply the same domain restrictions to automatic calibration, recovery,
+/// live faults and cleanup. An explicit modprobe lock always takes priority.
+fn policy<B: TuneBackend>(backend: &B) -> io::Result<(ClockMode, ManualOverrides, bool)> {
+    let mode = backend.clock_mode()?;
+    let mut locks = backend.manual_overrides();
+    mode.protect_hbm(&mut locks);
+    Ok((mode, locks, mode.pmu_volt(backend.v100_pmu_volt_enabled())))
 }
 
 /// Summary of actions taken by an apply / calibrate / watch cycle.
@@ -415,6 +623,7 @@ pub struct RunReport {
     pub applied_gpus: usize,
     pub calibrated_gpus: usize,
     pub skipped_busy: usize,
+    pub skipped_locked: usize,
     pub demotions: usize,
 }
 
@@ -501,15 +710,18 @@ pub fn reconcile_and_apply_filtered<B: TuneBackend>(
 ) -> io::Result<RunReport> {
     let mut report = RunReport::default();
     let gpus = backend.discover_gpus();
-    let overrides = backend.manual_overrides();
-    let pmu_volt = backend.v100_pmu_volt_enabled();
+    let (mode, overrides, pmu_volt) = policy(backend)?;
 
     let mut dirty = false;
     for prof in store.profiles.values_mut() {
         if !matches_profile_filter(prof, &gpus, filter_gpu) {
             continue;
         }
-        if prof.reconcile_crash_breadcrumb(pmu_volt) {
+        // Leave an interrupted live-HBM calibration for its original owner.
+        if mode.is_rail(prof.family) && prof.testing_domain == ClockDomain::Hbm {
+            continue;
+        }
+        if prof.reconcile_with_gpc_ladder(mode.gpc_ladder(prof.family, pmu_volt)) {
             report.reconciled_crashes += 1;
             dirty = true;
             eprintln!(
@@ -583,12 +795,15 @@ pub fn apply_profiles_to_sysfs<B: TuneBackend>(
     overrides: &ManualOverrides,
     pmu_volt_enabled: bool,
 ) -> io::Result<()> {
+    let mode = backend.clock_mode()?;
+    let mut overrides = overrides.clone();
+    mode.protect_hbm(&mut overrides);
     let _ = apply_profiles_to_sysfs_inner(
         backend,
         store,
         gpus,
-        overrides,
-        pmu_volt_enabled,
+        &overrides,
+        mode.pmu_volt(pmu_volt_enabled),
         None,
         None,
     )?;
@@ -744,6 +959,7 @@ fn apply_profiles_to_sysfs_inner<B: TuneBackend>(
     state_path: Option<&Path>,
     filter_gpu: Option<&str>,
 ) -> io::Result<(usize, bool)> {
+    let mode = backend.clock_mode()?;
     let mut initial_maps: BTreeMap<&'static str, BdfClockMap> = BTreeMap::new();
     let mut pending_maps: BTreeMap<&'static str, BdfClockMap> = BTreeMap::new();
     let mut force_write_params: BTreeSet<&'static str> = BTreeSet::new();
@@ -1077,9 +1293,18 @@ fn apply_profiles_to_sysfs_inner<B: TuneBackend>(
 
         if let Some(gpc_param) = gpu.family.gpc_map_param() {
             if !overrides.is_locked(Some("v100_p0_gpc_ndiv"), Some(gpc_param), &gpu.bdf) {
+                // A failed Rail ladder must remain at boot P0 across restarts,
+                // even after a previous write's pending marker was cleared.
+                let fallback =
+                    mode.recovery_target(gpu, ClockDomain::Gpc, RestoreTarget::Remove, Some(prof));
                 if let Some(restore_target) = prof.pending_restore_gpc {
                     let effective_restore =
                         effective_gpc_restore(prof, gpu.family, restore_target, pmu_volt_enabled);
+                    let effective_restore = if effective_restore == RestoreTarget::Remove {
+                        fallback
+                    } else {
+                        effective_restore
+                    };
                     load_map(gpc_param, &mut initial_maps, &mut pending_maps, backend)?;
                     let map = pending_maps.get_mut(gpc_param).expect("loaded above");
                     match effective_restore {
@@ -1096,7 +1321,7 @@ fn apply_profiles_to_sysfs_inner<B: TuneBackend>(
                         clear_sync_gpc = true;
                     }
                     gpu_applied = true;
-                } else if prof.gpc_ndiv != 0 {
+                } else if prof.gpc_ndiv != 0 || fallback == RestoreTarget::Set(0) {
                     let capped = cap_gpc_ndiv(gpu.family, prof.gpc_ndiv, pmu_volt_enabled);
                     load_map(gpc_param, &mut initial_maps, &mut pending_maps, backend)?;
                     let map = pending_maps.get_mut(gpc_param).expect("loaded above");
@@ -1398,7 +1623,7 @@ pub fn clear_sysfs_entries_for_profiles<B: TuneBackend>(
     backend: &mut B,
     removed: &[(GpuFamily, String)],
 ) -> io::Result<()> {
-    let overrides = backend.manual_overrides();
+    let (_, overrides, _) = policy(backend)?;
     for (family, raw_bdf) in removed {
         let Some(bdf) = normalize_bdf(raw_bdf) else {
             continue;
@@ -1449,6 +1674,7 @@ pub fn reset_profiles<B: TuneBackend>(
     state_path: Option<&Path>,
     filter: Option<&str>,
 ) -> io::Result<usize> {
+    let (_, overrides, pmu_volt_enabled) = policy(backend)?;
     let discovered = backend.discover_gpus();
     let mut removed_bdfs: Vec<PendingReset> = Vec::new();
     let mut reset_gpu_ids: Vec<String> = Vec::new();
@@ -1585,8 +1811,6 @@ pub fn reset_profiles<B: TuneBackend>(
         }
     }
 
-    let overrides = backend.manual_overrides();
-    let pmu_volt_enabled = backend.v100_pmu_volt_enabled();
     let mut completed_targets: Vec<(GpuFamily, String)> = Vec::new();
     for entry in &cleanup_targets {
         let family = entry.family;
@@ -1762,7 +1986,7 @@ fn probe_domain_ladder<B: TuneBackend>(
     domain: ClockDomain,
     param: &str,
     ladder: &[u16],
-    _pmu_volt: bool,
+    mode: ClockMode,
     multi_gv100: bool,
     filter_gpu: Option<&str>,
 ) -> io::Result<LadderResult> {
@@ -1814,6 +2038,7 @@ fn probe_domain_ladder<B: TuneBackend>(
                     ClockDomain::None => true,
                 })
         }));
+        let safe_prior = mode.recovery_target(gpu, domain, safe_prior, store.profiles.get(&gpu.id));
         if backend.is_gpu_busy(gpu) {
             restore_after_interrupt(
                 backend,
@@ -1949,7 +2174,8 @@ fn probe_domain_ladder<B: TuneBackend>(
                             let fallback = restore_target_from_opt(
                                 prior_entry.filter(|&v| v == 0 || prof.is_gpc_allowed(v)),
                             );
-                            prof.pending_restore_gpc = Some(fallback);
+                            prof.pending_restore_gpc =
+                                Some(mode.recovery_target(gpu, domain, fallback, Some(prof)));
                         }
                         ClockDomain::None => {}
                     }
@@ -1958,15 +2184,19 @@ fn probe_domain_ladder<B: TuneBackend>(
                 save_if_enabled(store, state_path)?;
             }
             // The driver can hold GPC at a lower rung (the #1676 1290 MHz cap), which can still be
-            // confirmed. Nothing is certified or blacklisted for this one. A clock between rungs is
-            // not a cap: throttling causes that, and must not certify a lower rung for good.
+            // confirmed. Rail can also return an intermediate divider. Only
+            // a new successful probe can certify a lower rung in either case.
             ProbeOutcome::ClockNotApplied {
                 requested_mhz,
                 observed_mhz: Some(observed),
             } if domain == ClockDomain::Gpc
                 && ladder.iter().any(|&lower| {
+                    let mhz = gpu.family.gpc_ndiv_to_mhz(lower);
                     lower < ndiv
-                        && (gpu.family.gpc_ndiv_to_mhz(lower) - observed as f32).abs() < 1.0
+                        && ((mhz - observed as f32).abs() < 1.0
+                            || (mode.is_rail(gpu.family)
+                                && mhz <= observed as f32
+                                && (observed as f32) < requested_mhz))
                 }) =>
             {
                 eprintln!(
@@ -2064,8 +2294,13 @@ fn probe_domain_ladder<B: TuneBackend>(
 
     // No rung passed (ladder exhausted or all rungs blacklisted): revert per-BDF override to
     // driver default and mark profile `Failed` rather than `Calibrated`.
-    let revert_res =
-        update_single_gpu_param(backend, param, &gpu.bdf, RestoreTarget::Remove, false);
+    let revert = mode.recovery_target(
+        gpu,
+        domain,
+        RestoreTarget::Remove,
+        store.profiles.get(&gpu.id),
+    );
+    let revert_res = update_single_gpu_param(backend, param, &gpu.bdf, revert, false);
     if let Some(prof) = store.profiles.get_mut(&gpu.id) {
         prof.testing_domain = ClockDomain::None;
         prof.testing_ndiv = 0;
@@ -2078,7 +2313,7 @@ fn probe_domain_ladder<B: TuneBackend>(
             }
             ClockDomain::Gpc => {
                 prof.gpc_ndiv = 0;
-                prof.pending_restore_gpc = revert_res.is_err().then_some(RestoreTarget::Remove);
+                prof.pending_restore_gpc = revert_res.is_err().then_some(revert);
             }
             ClockDomain::None => {}
         }
@@ -2139,8 +2374,7 @@ pub fn calibrate_gpus<B: TuneBackend>(
 ) -> io::Result<RunReport> {
     let mut report = reconcile_and_apply_filtered(backend, store, state_path, filter_gpu)?;
     let gpus = backend.discover_gpus();
-    let overrides = backend.manual_overrides();
-    let pmu_volt = backend.v100_pmu_volt_enabled();
+    let (mode, overrides, pmu_volt) = policy(backend)?;
     let multi_gv100 = gpus.iter().filter(|g| g.family == GpuFamily::Gv100).count() > 1;
 
     for gpu in &gpus {
@@ -2160,6 +2394,22 @@ pub fn calibrate_gpus<B: TuneBackend>(
         if !needs_cal {
             continue;
         }
+        let rail = mode.is_rail(gpu.family);
+        if rail
+            && (overrides.is_locked(
+                Some("v100_p0_gpc_ndiv"),
+                gpu.family.gpc_map_param(),
+                &gpu.bdf,
+            ) || store
+                .profiles
+                .get(&gpu.id)
+                .is_some_and(|p| p.testing_domain == ClockDomain::Hbm))
+        {
+            // Both domains are locked. Never certify a GPU without a probe,
+            // or let --force erase evidence for a domain we cannot test.
+            report.skipped_locked += 1;
+            continue;
+        }
         if backend.is_gpu_busy(gpu) {
             report.skipped_busy += 1;
             continue;
@@ -2168,7 +2418,9 @@ pub fn calibrate_gpus<B: TuneBackend>(
         // If `force`, clear previous blacklists so the user explicitly re-tests the full ladder.
         if force {
             if let Some(prof) = store.profiles.get_mut(&gpu.id) {
-                prof.hbm_min_bad_ndiv = 0;
+                if !rail {
+                    prof.hbm_min_bad_ndiv = 0;
+                }
                 prof.gpc_min_bad_ndiv = 0;
             }
         }
@@ -2176,7 +2428,7 @@ pub fn calibrate_gpus<B: TuneBackend>(
         // Hold GPC at safe baseline while probing HBM so memory and core stability stay isolated.
         // Record the original GPC entry & GPC-specific profile state so any early HBM exit restores safely.
         let mut isolated_gpc: Option<(&'static str, Option<u16>, (u16, u16))> = None;
-        if let Some(gpc_param) = gpu.family.gpc_map_param() {
+        if let Some(gpc_param) = gpu.family.gpc_map_param().filter(|_| !rail) {
             if !overrides.is_locked(Some("v100_p0_gpc_ndiv"), Some(gpc_param), &gpu.bdf) {
                 let orig_gpc = backend.read_sysfs_map(gpc_param)?.exact_value(&gpu.bdf);
                 let gpc_state_before = store
@@ -2205,7 +2457,7 @@ pub fn calibrate_gpus<B: TuneBackend>(
                     ClockDomain::Hbm,
                     hbm_param,
                     gpu.family.hbm_ladder(),
-                    pmu_volt,
+                    mode,
                     multi_gv100,
                     filter_gpu,
                 );
@@ -2254,8 +2506,8 @@ pub fn calibrate_gpus<B: TuneBackend>(
                     gpu,
                     ClockDomain::Gpc,
                     gpc_param,
-                    gpu.family.gpc_ladder(pmu_volt),
-                    pmu_volt,
+                    mode.gpc_ladder(gpu.family, pmu_volt),
+                    mode,
                     multi_gv100,
                     filter_gpu,
                 )? {
@@ -2276,17 +2528,24 @@ pub fn calibrate_gpus<B: TuneBackend>(
             prof.testing_domain = ClockDomain::None;
             prof.testing_ndiv = 0;
             prof.updated_epoch = now_epoch();
-            eprintln!(
-                "nvdriver-tune: calibrated {} ({}) -> HBM NDIV {} ({:.1} MHz, {:.1} GB/s), GPC NDIV {} ({:.1} MHz, {:.1} GFLOPS)",
-                gpu.bdf,
-                gpu.id,
-                prof.hbm_ndiv,
-                gpu.family.hbm_ndiv_to_mhz(prof.hbm_ndiv),
-                prof.hbm_bw_gbps,
-                prof.gpc_ndiv,
-                gpu.family.gpc_ndiv_to_mhz(prof.gpc_ndiv),
-                prof.sm_gflops,
-            );
+            if rail {
+                eprintln!(
+                    "nvdriver-tune: {} GPC ceiling NDIV {} confirmed; HBM is boot-managed",
+                    gpu.bdf, prof.gpc_ndiv
+                );
+            } else {
+                eprintln!(
+                    "nvdriver-tune: calibrated {} ({}) -> HBM NDIV {} ({:.1} MHz, {:.1} GB/s), GPC NDIV {} ({:.1} MHz, {:.1} GFLOPS)",
+                    gpu.bdf,
+                    gpu.id,
+                    prof.hbm_ndiv,
+                    gpu.family.hbm_ndiv_to_mhz(prof.hbm_ndiv),
+                    prof.hbm_bw_gbps,
+                    prof.gpc_ndiv,
+                    gpu.family.gpc_ndiv_to_mhz(prof.gpc_ndiv),
+                    prof.sm_gflops,
+                );
+            }
         }
         save_if_enabled(store, state_path)?;
         report.calibrated_gpus += 1;
@@ -2377,7 +2636,9 @@ fn persist_and_apply_demotion<B: TuneBackend>(
     }
     // Once saved durably, a sysfs failure returns `DurablePendingSync` so the watcher retries
     // sysfs synchronization of this target instead of re-interpreting the event a second time.
-    let target = if next_ndiv > 0 {
+    let target = if next_ndiv > 0
+        || (domain == ClockDomain::Gpc && backend.clock_mode()? == ClockMode::Sxm2Rail)
+    {
         RestoreTarget::Set(next_ndiv)
     } else {
         RestoreTarget::Remove
@@ -2462,8 +2723,14 @@ fn handle_fault_event_detailed_bound<B: TuneBackend>(
     if is_fault_before_reset(store, &gpu.id, event, boot_id.as_deref()) {
         return Ok(FaultApplyOutcome::Unchanged);
     }
-    let overrides = backend.manual_overrides();
-    let pmu_volt = backend.v100_pmu_volt_enabled();
+    let (mode, overrides, pmu_volt) = policy(backend)?;
+    if mode.is_rail(gpu.family) && !matches!(event.kind, FaultKind::SmFault { .. }) {
+        eprintln!(
+            "nvdriver-tune: {} HBM fault {:?}; rollback owned by SXM2 driver",
+            gpu.bdf, event.kind
+        );
+        return Ok(FaultApplyOutcome::Unchanged);
+    }
 
     match event.kind {
         FaultKind::SmFault { xid } => {
@@ -2478,7 +2745,7 @@ fn handle_fault_event_detailed_bound<B: TuneBackend>(
                     .profiles
                     .entry(gpu.id.clone())
                     .or_insert_with(|| GpuProfile::new_for_gpu(gpu));
-                prof.demote_gpc(pmu_volt)
+                prof.demote_with_gpc_ladder(mode.gpc_ladder(gpu.family, pmu_volt))
             };
             if let Some(next) = next_opt {
                 eprintln!(
@@ -2723,6 +2990,7 @@ pub fn run_watch_loop(
     filter_gpu: Option<&str>,
 ) -> io::Result<()> {
     let mut backend = LinuxBackend::new(dry_run);
+    let initial_mode = backend.clock_mode()?;
     if !dry_run {
         backend.ensure_kmsg()?;
     }
@@ -2739,6 +3007,11 @@ pub fn run_watch_loop(
     let mut needs_sysfs_resync = false;
 
     loop {
+        if backend.clock_mode()? != initial_mode {
+            return Err(io::Error::other(
+                "clock owner changed; restart nvdriver-tune",
+            ));
+        }
         let exhausted = bench::exhausted_teardown_gpus();
         if !exhausted.is_empty() {
             return Err(io::Error::other(format!(
@@ -2804,6 +3077,8 @@ mod tests {
     use super::*;
 
     struct MockBackend {
+        mode: ClockMode,
+        probes: Vec<(ClockDomain, u16)>,
         gpus: Vec<DiscoveredGpu>,
         overrides: ManualOverrides,
         pmu_volt: bool,
@@ -2840,6 +3115,8 @@ mod tests {
             let mut max_good_gpc = BTreeMap::new();
             max_good_gpc.insert(bdf.to_string(), max_gpc);
             Self {
+                mode: ClockMode::Standard,
+                probes: Vec::new(),
                 gpus: vec![DiscoveredGpu {
                     bdf: bdf.to_string(),
                     id: format!("dsn:{dsn:016x}"),
@@ -2871,6 +3148,10 @@ mod tests {
     }
 
     impl TuneBackend for MockBackend {
+        fn clock_mode(&self) -> io::Result<ClockMode> {
+            Ok(self.mode)
+        }
+
         fn discover_gpus(&self) -> Vec<DiscoveredGpu> {
             self.gpus.clone()
         }
@@ -2944,6 +3225,7 @@ mod tests {
             ndiv: u16,
             _multi_gv100: bool,
         ) -> ProbeOutcome {
+            self.probes.push((ClockDomain::Hbm, ndiv));
             if let Some(ref forced) = self.forced_hbm_outcome {
                 return forced.clone();
             }
@@ -2967,6 +3249,7 @@ mod tests {
             ndiv: u16,
             _multi_gv100: bool,
         ) -> ProbeOutcome {
+            self.probes.push((ClockDomain::Gpc, ndiv));
             if let Some(cap) = self.gpc_applied_cap.filter(|&cap| ndiv > cap) {
                 return ProbeOutcome::ClockNotApplied {
                     requested_mhz: gpu.family.gpc_ndiv_to_mhz(ndiv),
@@ -2984,6 +3267,209 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn rail_never_owns_the_hbm_map_even_during_recovery_or_reset() {
+        let bdf = "0000:03:00.0";
+        let mut b = MockBackend::with_v100(bdf, 31, 74, 172);
+        b.mode = ClockMode::Sxm2Rail;
+        b.gpus[0].pci_device = 0x1db1;
+        let gpu = b.gpus[0].clone();
+        let mut store = ProfileStore::new();
+        let mut p = GpuProfile::new_for_gpu(&gpu);
+        p.hbm_ndiv = 82;
+        p.pending_restore_hbm = Some(RestoreTarget::Set(78));
+        p.pending_sync_hbm = true;
+        p.pending_retire_bdfs.push("0000:02:00.0".into());
+        p.gpc_ndiv = 190;
+        store.profiles.insert(gpu.id.clone(), p);
+        let hbm = "v100_hbm_ndiv_map";
+        b.fail_read_param = Some(hbm.into());
+        let gpus = b.gpus.clone();
+        apply_profiles_to_sysfs(&mut b, &mut store, &gpus, &ManualOverrides::default(), true)
+            .unwrap();
+        assert_eq!(b.maps["v100_p0_gpc_ndiv_map"].exact_value(bdf), Some(172));
+        let profile = &store.profiles[&gpu.id];
+        assert_eq!(profile.pending_restore_hbm, Some(RestoreTarget::Set(78)));
+        assert!(profile.pending_sync_hbm);
+        let fault = FaultEvent {
+            bdf: Some(bdf.into()),
+            gpu_id: None,
+            kmsg_ts_us: None,
+            kind: FaultKind::HbmEccXid { xid: 48 },
+        };
+        assert!(!handle_fault_event(&mut b, &mut store, None, &fault, None).unwrap());
+        assert_eq!(store.profiles[&gpu.id].hbm_ndiv, 82);
+        assert_eq!(
+            reset_profiles(&mut b, &mut store, None, Some(bdf)).unwrap(),
+            1
+        );
+        clear_sysfs_entries_for_profiles(&mut b, &[(gpu.family, bdf.into())]).unwrap();
+        assert!(!b.write_counts.contains_key(hbm));
+    }
+
+    #[test]
+    fn rail_manual_profile_is_not_certified_or_unlocked_by_force() {
+        let mut b = MockBackend::with_v100("0000:01:00.0", 12, 82, 190);
+        b.mode = ClockMode::Sxm2Rail;
+        b.overrides = crate::sysfs::parse_modprobe_overrides(
+            "options nvidia_rs v100_p0_gpc_ndiv=172 v100_hbm_ndiv_map=0000:01:00.0=82",
+        );
+        let mut p = GpuProfile::new_for_gpu(&b.gpus[0]);
+        p.hbm_min_bad_ndiv = 82;
+        p.gpc_min_bad_ndiv = 184;
+        let mut store = ProfileStore::new();
+        store.profiles.insert(p.id.clone(), p.clone());
+        let report = calibrate_gpus(&mut b, &mut store, None, None, true).unwrap();
+        assert_eq!((report.skipped_locked, report.calibrated_gpus), (1, 0));
+        assert!(b.probes.is_empty() && b.write_counts.is_empty());
+        assert_eq!(store.profiles[&p.id], p);
+    }
+
+    #[test]
+    fn rail_probe_tail_requires_idle_and_stops_on_unknown_or_sustained_load() {
+        let mut tail = [Some(12), Some(12), Some(0)].into_iter();
+        assert!(settle_probe_util(|| tail.next().unwrap(), || {}));
+        let mut lost = [Some(12), None, Some(0)].into_iter();
+        assert!(!settle_probe_util(|| lost.next().unwrap(), || {}));
+        assert_eq!(lost.next(), Some(Some(0)));
+        let mut waits = 0;
+        assert!(!settle_probe_util(|| Some(6), || waits += 1));
+        assert_eq!(waits, 12);
+        assert!(settle_probe_util(|| Some(5), || panic!("already idle")));
+    }
+
+    #[test]
+    fn rail_dynamic_clock_requires_a_new_probe_and_demotes_below_1290() {
+        let bdf = "0000:01:00.0";
+        let mut b = MockBackend::with_v100(bdf, 42, 82, 190);
+        b.mode = ClockMode::Sxm2Rail;
+        b.gpc_applied_cap = Some(163); // 1222 MHz, between rungs
+        let mut store = ProfileStore::new();
+        let report = calibrate_gpus(&mut b, &mut store, None, None, false).unwrap();
+        assert_eq!(report.calibrated_gpus, 1);
+        assert_eq!(
+            b.probes,
+            [172, 168, 164, 160].map(|n| (ClockDomain::Gpc, n))
+        );
+        let id = b.gpus[0].id.clone();
+        let p = &store.profiles[&id];
+        assert_eq!((p.gpc_ndiv, p.gpc_min_bad_ndiv, p.hbm_ndiv), (160, 0, 0));
+        let fault = FaultEvent {
+            bdf: Some(bdf.into()),
+            gpu_id: None,
+            kmsg_ts_us: None,
+            kind: FaultKind::SmFault { xid: 13 },
+        };
+        assert!(handle_fault_event(&mut b, &mut store, None, &fault, None).unwrap());
+        assert_eq!(b.maps["v100_p0_gpc_ndiv_map"].exact_value(bdf), Some(152));
+        assert!(!b.write_counts.contains_key("v100_hbm_ndiv_map"));
+    }
+
+    #[test]
+    fn rail_exhaustion_does_not_restore_auto_boost() {
+        let bdf = "0000:03:00.0";
+        let mut b = MockBackend::with_v100(bdf, 33, 74, 0);
+        b.mode = ClockMode::Sxm2Rail;
+        let mut store = ProfileStore::new();
+        let report = calibrate_gpus(&mut b, &mut store, None, None, false).unwrap();
+        assert_eq!(report.calibrated_gpus, 0);
+        assert_eq!(b.maps["v100_p0_gpc_ndiv_map"].exact_value(bdf), Some(0));
+        b.maps.clear();
+        reconcile_and_apply(&mut b, &mut store, None).unwrap();
+        assert_eq!(b.maps["v100_p0_gpc_ndiv_map"].exact_value(bdf), Some(0));
+        let p = store.profiles.get_mut(&b.gpus[0].id).unwrap();
+        p.status = ProfileStatus::Probing;
+        p.testing_domain = ClockDomain::Gpc;
+        p.testing_ndiv = 74;
+        b.maps.clear();
+        reconcile_and_apply(&mut b, &mut store, None).unwrap();
+        assert_eq!(b.maps["v100_p0_gpc_ndiv_map"].exact_value(bdf), Some(0));
+    }
+
+    #[test]
+    fn rail_defers_hbm_breadcrumb_and_recovers_gpc_only_for_selected_gpu() {
+        let mut b = MockBackend::with_v100("0000:01:00.0", 17, 82, 172);
+        b.mode = ClockMode::Sxm2Rail;
+        b.gpus
+            .extend(MockBackend::with_v100("0000:03:00.0", 18, 74, 172).gpus);
+        let mut store = ProfileStore::new();
+        for (gpu, domain, ndiv) in [
+            (&b.gpus[0], ClockDomain::Hbm, 82),
+            (&b.gpus[1], ClockDomain::Gpc, 168),
+        ] {
+            let mut p = GpuProfile::new_for_gpu(gpu);
+            p.status = ProfileStatus::Probing;
+            p.testing_domain = domain;
+            p.testing_ndiv = ndiv;
+            store.profiles.insert(p.id.clone(), p);
+        }
+        let before = store.clone();
+        let report = calibrate_gpus(&mut b, &mut store, None, Some("01:00.0"), true).unwrap();
+        assert_eq!(report.skipped_locked, 1);
+        assert_eq!(store, before);
+        assert!(b.probes.is_empty() && b.write_counts.is_empty());
+        let r = reconcile_and_apply_filtered(&mut b, &mut store, None, Some("03:00.0")).unwrap();
+        assert_eq!(r.reconciled_crashes, 1);
+        assert_eq!(store.profiles[&b.gpus[1].id].gpc_ndiv, 164);
+        assert_eq!(
+            store.profiles[&b.gpus[0].id],
+            before.profiles[&b.gpus[0].id]
+        );
+        assert!(!b.write_counts.contains_key("v100_hbm_ndiv_map"));
+    }
+
+    #[test]
+    fn rail_verify_probes_only_the_measured_board_points_without_writes() {
+        let bdf = "0000:03:00.0";
+        for (dev, mhz, ndiv) in [(0x1db1, 999, 74), (0x1db5, 1107, 82), (0x1db5, 1080, 80)] {
+            let mut b = MockBackend::with_v100(bdf, 42, ndiv, 172);
+            b.mode = ClockMode::Sxm2Rail;
+            b.gpus[0].pci_device = dev;
+            let sample = HwmonSample {
+                mem_clock_mhz: Some(mhz),
+                gpc_clock_mhz: Some(1222),
+                ..HwmonSample::default()
+            };
+            b.hwmon.insert(bdf.into(), sample);
+            verify_current(&mut b, bdf, true).unwrap();
+            assert!(b.probes.is_empty());
+            verify_current(&mut b, bdf, false).unwrap();
+            assert_eq!(
+                b.probes,
+                [(ClockDomain::Hbm, ndiv), (ClockDomain::Gpc, 163)]
+            );
+            b.probes.clear();
+            b.hwmon.get_mut(bdf).unwrap().mem_clock_mhz = Some(877);
+            b.hwmon_seq.borrow_mut().insert(bdf.into(), [sample].into());
+            assert!(verify_current(&mut b, bdf, false).is_err());
+            assert_eq!(b.probes, [(ClockDomain::Hbm, ndiv)]);
+            assert!(b.write_counts.is_empty());
+        }
+    }
+
+    #[test]
+    fn rail_verify_refuses_busy_missing_or_unqualified_telemetry() {
+        let bdf = "0000:03:00.0";
+        let mut b = MockBackend::with_v100(bdf, 42, 74, 172);
+        b.mode = ClockMode::Sxm2Rail;
+        b.gpus[0].pci_device = 0x1db1;
+        for mhz in [None, Some(1107), Some(1080), Some(1053), Some(905)] {
+            b.hwmon.insert(
+                bdf.into(),
+                HwmonSample {
+                    mem_clock_mhz: mhz,
+                    gpc_clock_mhz: Some(1215),
+                    ..HwmonSample::default()
+                },
+            );
+            assert!(verify_current(&mut b, bdf, false).is_err());
+        }
+        b.hwmon.get_mut(bdf).unwrap().mem_clock_mhz = Some(999);
+        b.busy_bdfs.push(bdf.into());
+        assert!(verify_current(&mut b, bdf, false).is_err());
+        assert!(b.probes.is_empty() && b.write_counts.is_empty());
     }
 
     #[test]

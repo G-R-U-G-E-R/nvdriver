@@ -26,6 +26,47 @@
    - Explicit non-default settings in `/etc/modprobe.d/*.conf` (including `v100_p0_gpc_ndiv=0`, non-zero `*_hbm_ndiv`, and explicit or domainless wildcard `*_map=...` entries) are detected and left untouched.
    - Set `NVDRIVER_AUTO_TUNE=0` in the environment, in `/etc/default/nvdriver-tune` (canonical `KEY=VALUE` lines with optional matching quotes; no inline comments), or run `AUTO_TUNE=0 ./install.sh` / `NVDRIVER_AUTO_TUNE=0 ./install.sh` to opt out. The installer persists explicit opt-outs to `/etc/default/nvdriver-tune`, preserves them on plain reinstalls, and stops and verifies `nvdriver-tune.service` is disabled (aborting if an existing unit cannot be disabled).
 
+## Fixed-rail GV100 SXM2 drivers
+
+When the loaded driver exposes `gv100_sxm2_rail=Y` (or its `gv100_native_pmgr`
+alias), `status` prints `mode=sxm2-rail`. Conflicting or malformed switches
+stop tuning. Drivers without these switches retain the standard policy.
+
+- **HBM is selected at boot.** The tuner never writes the GV100 HBM map in
+  this mode, even during `apply`, `reset`, slot cleanup, fault recovery or
+  `calibrate --force`. The driver owns rollback. `live_hbm_ndiv` comes from
+  hwmon; `hbm_ndiv` is the stored profile value, not evidence of a live clock.
+  The supported readbacks are 877/878, 945 and 999 MHz on 1db1, plus 1053,
+  1080 and 1107 MHz on 1db5. A factory reading does not identify *why* the
+  card is at factory. Check the kernel log before changing the boot profile.
+- **GPC is a ceiling.** A manual global `v100_p0_gpc_ndiv=172` locks GPC for
+  all cards. The tuner respects this even with `--force`. For automatic GPC
+  calibration use the driver default `511` and omit per-card overrides for
+  the cards the tuner should manage. Use only one GPC writer per card.
+  The descending NDIV ladder is `172,168,164,160,152,144,128,112,96,80,74`.
+  A lower measured clock can prompt a fresh probe but cannot certify a rung
+  or blacklist a higher one on its own. A calibrated Rail profile covers GPC
+  only. Probe temperature must stay below 70 °C; active workloads, missing
+  telemetry, unavailable fault monitoring, missing/nonzero ECC counters or
+  memory changes prevent successful verification. Between probes the tuner
+  allows up to 1.2 s for utilization from its own CUDA work to fall to 5%
+  or less. A new client or missing telemetry interrupts the wait.
+- The default state file is `/var/lib/nvdriver/profiles-sxm2.conf`. Keep
+  explicit `--state-file` or `NVDRIVER_TUNE_STATE` paths distinct between
+  modes. Restart `watch` after changing driver mode.
+
+For a manually configured GPU, `verify` tests the **current** HBM and GPC
+using the existing CUDA probes. It requires one idle GPU with a stable ID.
+It takes the tuner lock but does not apply or save a profile. `--dry-run`
+only reports the selected hardware and clock readings. A changing GPC can
+produce an inconclusive result even if the device is healthy.
+
+```sh
+nvdriver-tune status --gpu 0000:03:00.0
+nvdriver-tune verify --gpu 0000:03:00.0 --dry-run
+sudo nvdriver-tune verify --gpu 0000:03:00.0
+```
+
 ## CLI commands
 
 ```sh

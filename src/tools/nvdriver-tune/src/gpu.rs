@@ -144,15 +144,7 @@ impl GpuFamily {
 
     /// Returns the next lower HBM rung strictly below `current`, or `None` if already at floor.
     pub const fn next_lower_hbm(self, current: u16) -> Option<u16> {
-        let ladder = self.hbm_ladder();
-        let mut i = 0;
-        while i < ladder.len() {
-            if ladder[i] < current {
-                return Some(ladder[i]);
-            }
-            i += 1;
-        }
-        None
+        Self::next_lower(self.hbm_ladder(), current)
     }
 
     /// Returns the closest HBM ladder rung matching `measured_mhz` within `tol_mhz`.
@@ -169,7 +161,10 @@ impl GpuFamily {
 
     /// Returns the next lower GPC rung strictly below `current`, or `None` if already at floor.
     pub const fn next_lower_gpc(self, current: u16, pmu_volt_enabled: bool) -> Option<u16> {
-        let ladder = self.gpc_ladder(pmu_volt_enabled);
+        Self::next_lower(self.gpc_ladder(pmu_volt_enabled), current)
+    }
+
+    pub(crate) const fn next_lower(ladder: &[u16], current: u16) -> Option<u16> {
         let mut i = 0;
         while i < ladder.len() {
             if ladder[i] < current {
@@ -211,6 +206,20 @@ pub struct DiscoveredGpu {
 }
 
 impl DiscoveredGpu {
+    /// Decode only boot points admitted by the fixed-rail PG503 driver. The
+    /// factory 877.5 MHz point can be reported as either 877 or 878 MHz.
+    pub fn sxm2_hbm_ndiv(&self, mhz: u32) -> Option<u16> {
+        let points: &[u16] = match (self.family, self.pci_device) {
+            (GpuFamily::Gv100, 0x1db1) => &[65, 70, 74],
+            (GpuFamily::Gv100, 0x1db5) => &[65, 70, 74, 78, 80, 82],
+            _ => return None,
+        };
+        points
+            .iter()
+            .copied()
+            .find(|&n| (self.family.hbm_ndiv_to_mhz(n) - mhz as f32).abs() <= 0.5)
+    }
+
     /// True when the card exposes a hardware-bound identity (PCIe DSN or GPU UUID) rather than
     /// falling back to its PCIe slot (`bdf:...`), so saved silicon ceilings can safely follow the
     /// physical card across reboots and slot swaps.

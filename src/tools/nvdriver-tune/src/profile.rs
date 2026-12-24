@@ -11,6 +11,7 @@ use crate::gpu::{normalize_bdf, DiscoveredGpu, GpuFamily};
 use crate::sys;
 
 pub const DEFAULT_STATE_PATH: &str = "/var/lib/nvdriver/profiles.conf";
+pub const SXM2_STATE_PATH: &str = "/var/lib/nvdriver/profiles-sxm2.conf";
 pub const SCHEMA_VERSION: u32 = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -258,6 +259,10 @@ impl GpuProfile {
     /// (`0`), schedules removal of any per-BDF sysfs entry, and marks the profile `Failed` so the
     /// failed floor is never re-applied or re-probed automatically.
     pub fn reconcile_crash_breadcrumb(&mut self, pmu_volt_enabled: bool) -> bool {
+        self.reconcile_with_gpc_ladder(self.family.gpc_ladder(pmu_volt_enabled))
+    }
+
+    pub(crate) fn reconcile_with_gpc_ladder(&mut self, ladder: &[u16]) -> bool {
         if self.testing_domain == ClockDomain::None || self.testing_ndiv == 0 {
             return false;
         }
@@ -290,7 +295,7 @@ impl GpuProfile {
             ClockDomain::Gpc => {
                 self.record_bad_gpc(bad);
                 if self.gpc_ndiv == 0 || self.gpc_ndiv >= bad {
-                    match self.family.next_lower_gpc(bad, pmu_volt_enabled) {
+                    match GpuFamily::next_lower(ladder, bad) {
                         Some(next) if self.is_gpc_allowed(next) => {
                             self.gpc_ndiv = next;
                             self.pending_sync_gpc = true;
@@ -392,28 +397,24 @@ impl GpuProfile {
     /// Returns `Some(new_ndiv)` if the stored ceiling changed (`Some(0)` means no allowed rung
     /// remains and any per-BDF override should be removed).
     pub fn demote_gpc(&mut self, pmu_volt_enabled: bool) -> Option<u16> {
-        let floor = self.family.safe_gpc_ndiv();
-        if floor == 0 {
-            return None;
-        }
+        self.demote_with_gpc_ladder(self.family.gpc_ladder(pmu_volt_enabled))
+    }
+
+    pub(crate) fn demote_with_gpc_ladder(&mut self, ladder: &[u16]) -> Option<u16> {
+        let floor = *ladder.last()?;
         let current = if self.gpc_ndiv != 0 {
             self.gpc_ndiv
         } else {
-            // If unprofiled/defaulted and faulted, try capping at safe floor (if allowed).
-            floor
+            self.family.safe_gpc_ndiv()
         };
         if current > floor {
             self.record_bad_gpc(current);
         }
-        let candidate = self
-            .family
-            .next_lower_gpc(current, pmu_volt_enabled)
-            .unwrap_or(floor);
+        let candidate = GpuFamily::next_lower(ladder, current).unwrap_or(floor);
         let allowed_next = if self.is_gpc_allowed(candidate) {
             Some(candidate)
         } else {
-            self.family
-                .gpc_ladder(pmu_volt_enabled)
+            ladder
                 .iter()
                 .copied()
                 .find(|&n| n <= candidate && self.is_gpc_allowed(n))

@@ -547,7 +547,7 @@ impl EccSnapshot {
     }
 }
 
-struct NvmlApi {
+pub(crate) struct NvmlApi {
     shutdown: NvmlShutdownFn,
     dev_by_bus: NvmlDevByBusFn,
     total_ecc: NvmlTotalEccFn,
@@ -556,7 +556,17 @@ struct NvmlApi {
 }
 
 impl NvmlApi {
-    fn open() -> Option<Self> {
+    pub(crate) fn ecc_clean(&self, bdf: &str) -> bool {
+        matches!(
+            self.read_volatile_ecc(bdf),
+            Some(EccSnapshot {
+                corrected: Some(0),
+                uncorrected: Some(0),
+            })
+        )
+    }
+
+    pub(crate) fn open() -> Option<Self> {
         let lib = DlHandle::open(c"libnvidia-ml.so.1")?;
         let init: NvmlInitFn = unsafe { lib.load_sym(b"nvmlInit_v2\0")? };
         let shutdown: NvmlShutdownFn = unsafe { lib.load_sym(b"nvmlShutdown\0")? };
