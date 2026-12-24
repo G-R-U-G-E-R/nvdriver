@@ -1,4 +1,32 @@
 extern crate std;
+
+#[test]
+fn logger_mapping_must_be_unique_and_owned() {
+    let b = crate::dma::Backing {
+        token: 7,
+        cpu_token: 7,
+        bytes: LOGGER_BYTES,
+        alignment: PAGE,
+        coherent: true,
+    };
+    let m = crate::dma::DeviceMapping {
+        token: 7,
+        address: 0x1234_5000,
+        bytes: LOGGER_BYTES,
+    };
+    let mut space = Space::new(0x1000, 64);
+    assert!(space.logger_init(&b, &m).is_none());
+    let own = Some((m.address, LOGGER_BYTES));
+    space.record(VA_START, 2, own).unwrap();
+    assert_eq!(
+        crate::le::idx::u64(&space.logger_init(&b, &m).unwrap(), 20),
+        VA_START
+    );
+    let wrong = crate::dma::DeviceMapping { token: 8, ..m };
+    assert!(space.logger_init(&b, &wrong).is_none());
+    space.record(VA_START + 2 * PAGE, 2, own).unwrap();
+    assert!(space.logger_init(&b, &m).is_none());
+}
 use super::*;
 use crate::gpu::gmmu_fault_buffer_size as fault_size;
 use crate::gpu::registers::RegisterIo;

@@ -139,7 +139,11 @@ pub enum Memory {
 struct Range {
     va: u64,
     pages: u64,
+    system: Option<(u64, u64)>,
 }
+
+/// Logical size of the PMU logger allocation (`_nv052320rm`).
+pub const LOGGER_BYTES: u64 = 0x19d0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Pending {
@@ -614,13 +618,17 @@ impl Space {
         bar2_setup::flush_bus(io).map_err(status)
     }
 
-    fn record(&mut self, va: u64, count: u64) -> Result<(), NvStatus> {
+    fn record(&mut self, va: u64, count: u64, system: Option<(u64, u64)>) -> Result<(), NvStatus> {
         let slot = self
             .ranges
             .iter()
             .position(Option::is_none)
             .ok_or(NvStatus::NOT_SUPPORTED)?;
-        self.ranges[slot] = Some(Range { va, pages: count });
+        self.ranges[slot] = Some(Range {
+            va,
+            pages: count,
+            system,
+        });
         Ok(())
     }
 
@@ -644,7 +652,7 @@ impl Space {
             pending.va,
             count,
         )?;
-        self.record(pending.va, count)?;
+        self.record(pending.va, count, None)?;
         self.pending = None;
         Ok(NvStatus::OK)
     }
@@ -678,8 +686,48 @@ impl Space {
             return Ok(Err(status));
         }
         self.entries(io, plan, Memory::System, address, va, count)?;
-        self.record(va, count)?;
+        self.record(va, count, Some((address, bytes)))?;
         Ok(Ok(va))
+    }
+
+    /// `_nv052314rm` / `_nv052316rm`. Require a unique live mapping of
+    /// the coherent allocation. Neither CPU pointers nor raw DMA addresses
+    /// may be passed as the PMU virtual address.
+    pub fn logger_init(
+        &self,
+        backing: &crate::dma::Backing,
+        mapping: &crate::dma::DeviceMapping,
+    ) -> Option<[u8; 64]> {
+        self.usable().ok()?;
+        if self.removed
+            || !backing.coherent
+            || backing.token == 0
+            || backing.token != mapping.token
+            || backing.bytes != LOGGER_BYTES
+            || mapping.bytes != LOGGER_BYTES
+        {
+            return None;
+        }
+        let mut owned = self.ranges.iter().flatten().filter(|r| {
+            r.system == Some((mapping.address, mapping.bytes)) && r.pages == pages(LOGGER_BYTES)
+        });
+        let va = owned.next()?.va;
+        if owned.next().is_some() {
+            return None;
+        }
+        const FIRST: u32 = 120 * 16;
+        const SECOND: u32 = 72 * 64;
+        const _: () = assert!((FIRST + SECOND) as u64 <= LOGGER_BYTES);
+        let mut rpc = [0; 64];
+        rpc[1] = 4;
+        crate::le::idx::put_u64(&mut rpc, 20, va);
+        let dma = (super::pmu_ls_start::DMA_INDEX_VIRTUAL << 29) | LOGGER_BYTES as u32;
+        crate::le::idx::put_u32(&mut rpc, 28, dma);
+        crate::le::idx::put_u32(&mut rpc, 40, FIRST);
+        rpc[48] = 1;
+        crate::le::idx::put_u32(&mut rpc, 52, FIRST);
+        crate::le::idx::put_u32(&mut rpc, 56, SECOND);
+        Some(rpc)
     }
 
     /// The CPU mapping of the whole surface (_nv052575rm -> _nv018651rm).
