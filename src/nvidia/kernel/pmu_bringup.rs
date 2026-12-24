@@ -445,7 +445,7 @@ const REGION: (u32, u32) = (1, 0);
 /// The second surface of the PMU (`_nv052618rm`) and the buffer of PMU
 /// InitLocked, both system memory.
 const SECOND_BYTES: u64 = 0x1_f5b0;
-const BUFFER_BYTES: u64 = 0x19d0;
+const BUFFER_BYTES: u64 = pmu_bar2::LOGGER_BYTES;
 /// Page levels of the PMU address space alive at once: the root, three
 /// directories and the page tables `pmu_bar2` keeps.
 const LEVELS: usize = 4 + pmu_bar2::TABLES;
