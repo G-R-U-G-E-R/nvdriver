@@ -574,6 +574,26 @@ impl PowerCapGovernor {
         }
     }
 
+    /// One fresh sample with an independently observed clock. A lower firmware
+    /// or VF ceiling can leave the vote far above the actual frequency. If we
+    /// are over budget, step down from the lower of the two, never below the
+    /// floor supplied by the clock owner. A zero target still disables boost.
+    pub fn tick_with_readback(
+        &mut self,
+        limit_mw: u32,
+        target_ndiv: u16,
+        applied_ndiv: u16,
+        measured_mw: u32,
+    ) -> u16 {
+        if measured_mw > limit_mw && limit_mw != 0 {
+            if self.closed_loop_cap == 0 {
+                self.closed_loop_cap = target_ndiv;
+            }
+            self.clamp_closed_loop_cap(applied_ndiv.max(self.floor_ndiv));
+        }
+        self.tick(limit_mw, target_ndiv, Some(measured_mw))
+    }
+
     /// Computes the effective GPC NAFLL NDIV cap for this tick (200 ms at 5 Hz).
     pub fn tick(&mut self, limit_mw: u32, target_ndiv: u16, hw_power_mw: Option<u32>) -> u16 {
         if target_ndiv <= self.floor_ndiv || limit_mw == 0 {
@@ -1078,6 +1098,29 @@ mod tests {
             80
         );
         assert_eq!(inverted.compute_pwm_hi(50), 540);
+    }
+
+    #[test]
+    fn power_cap_governor_uses_actual_clock_and_respects_the_owner_floor() {
+        // [Replacement hardware] 03:00.0 on d086457: FP16 averaged 125754 mW with
+        // a 100 W request, 555 MHz observed, boost disabled. Readback alone
+        // cannot enforce that limit when the clock owner cannot go lower.
+        let mut boot = PowerCapGovernor::new(300_000, 74, 172);
+        assert_eq!(boot.tick_with_readback(100_000, 0, 74, 125_754), 0);
+        assert_eq!(boot.tick_with_readback(100_000, 74, 74, 125_754), 74);
+        assert_eq!(boot.tick_with_readback(100_000, 172, 74, 125_754), 74);
+
+        // [A] A different clock owner with a validated lower P0 floor can
+        // react on the first sample, even with an outstanding 1290 MHz vote.
+        let mut native = PowerCapGovernor::new(300_000, 18, 172);
+        assert_eq!(native.tick_with_readback(100_000, 172, 74, 125_754), 68);
+        assert_eq!(native.tick_with_readback(100_000, 172, 74, 125_754), 62);
+        assert_eq!(native.tick_with_readback(100_000, 172, 62, 95_000), 62);
+        assert_eq!(native.tick_with_readback(300_000, 172, 62, 95_000), 68);
+        assert_eq!(native.tick_with_readback(100_000, 172, 19, 125_754), 18);
+        assert_eq!(native.tick_with_readback(0, 172, 18, 125_754), 172);
+        assert_eq!(native.tick_with_readback(100_000, 0, 74, 125_754), 0);
+        assert_eq!(native.tick_with_readback(100_000, 172, 74, 125_754), 68);
     }
 
     #[test]
