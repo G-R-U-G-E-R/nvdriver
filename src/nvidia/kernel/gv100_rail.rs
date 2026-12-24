@@ -52,6 +52,7 @@ impl Board for PmuIo<'_, '_> {
         };
         compatible()
             && !live.returning
+            && !live.hbm.cleanup_due()
             && rm::hbm_instability_epoch(live.gpu) == live.epoch
             && !rm::hbm_clock_unknown(live.gpu)
     }
@@ -165,19 +166,32 @@ fn program_memory(io: &mut PmuIo<'_, '_>, raise: bool, activity: u32) -> Option<
     if raise && !rm::sxm2_factory_guard(gpu, 0, base.0) {
         return None;
     }
-    let changed = live.hbm.change(
-        io.registers,
-        target,
-        |regs, phase| {
-            let fresh = phase == HbmWritePhase::Rollback
-                || (rm::hbm_instability_epoch(gpu) == epoch
-                    && effective_v100_hbm_ndiv(regs.pci_token()) == request
-                    && clk::read_control_temperature(regs).is_some_and(|c| c < 70));
-            fresh && rm::gpu_activity_epoch(gpu) == activity
-        },
-        // SAFETY: bounded PLL polling with the node and register locks held.
-        |us| unsafe { nv_rs_os_busy_us(us) },
-    );
+    let changed = if !raise && !live.hbm.restore_due() && live.hbm.cleanup_due() {
+        // The factory clock is already verified. Only finish the interrupted
+        // counter release; do not program the PLL a second time.
+        live.hbm.retry_cleanup(io.registers)
+    } else {
+        live.hbm.change(
+            io.registers,
+            target,
+            |regs, phase| {
+                let fresh = phase == HbmWritePhase::Rollback
+                    || (rm::hbm_instability_epoch(gpu) == epoch
+                        && effective_v100_hbm_ndiv(regs.pci_token()) == request
+                        && clk::read_control_temperature(regs).is_some_and(|c| c < 70));
+                fresh && rm::gpu_activity_epoch(gpu) == activity
+            },
+            // SAFETY: bounded PLL polling with the node and register locks held.
+            |us| unsafe { nv_rs_os_busy_us(us) },
+        )
+    };
+    if changed.is_some() {
+        live.memory = target;
+    }
+    if live.hbm.cleanup_due() {
+        live.returning = true;
+        return None;
+    }
     if !live.hbm.restore_due() && !rm::sxm2_factory_guard(gpu, base.0, 0) {
         return None;
     }
@@ -186,7 +200,6 @@ fn program_memory(io: &mut PmuIo<'_, '_>, raise: bool, activity: u32) -> Option<
         return Some(());
     }
     changed?;
-    live.memory = target;
     live.returning = false;
     io.parts.notes.note(0x5050_6033, target.khz());
     if raise && effective_v100_hbm_ndiv(io.registers.pci_token()) != request {
@@ -200,7 +213,7 @@ fn program_memory(io: &mut PmuIo<'_, '_>, raise: bool, activity: u32) -> Option<
 #[inline(never)]
 fn watch_memory(io: &mut PmuIo<'_, '_>, force: bool) -> Option<()> {
     let live = field!(io, rail_live).as_mut()?;
-    if !live.hbm.restore_due() {
+    if !live.hbm.restore_due() && !live.hbm.cleanup_due() {
         return Some(());
     }
     if !live.returning {
@@ -256,11 +269,21 @@ fn prepare<'a>(
     ) {
         return None;
     }
-    let hbm = hbm_clock::Sxm2Memory::survey(io.registers)?;
+    // SAFETY: the register guard pins the current GPU and its PCI token.
+    let gpu = unsafe { nv_rs_pci_gpu_id(io.registers.pci_token()) };
+    if gpu == u32::MAX || rm::hbm_clock_unknown(gpu) || rm::hbm_sched_held_mask(gpu) != 0
+        || requested_limit(gpu) != 300_000 || !rm::reserve_hbm_instability_slot(gpu)
+        || !rm::sxm2_factory_guard(gpu, 0, 0)
+    {
+        return None;
+    }
+    let boot = rm::sxm2_boot(gpu)?;
+    let spent = boot.spent();
+    let hbm = hbm_clock::Sxm2Memory::survey(io.registers, boot)?;
     let memory = hbm.factory()?;
     let request = effective_v100_hbm_ndiv(io.registers.pci_token());
     let profile = Sxm2Profile::from_rom_with_hbm(
-        rom, cap.bit, cap.base, cap.expansion, memory, request.ndiv,
+        rom, cap.bit, cap.base, cap.expansion, memory, if spent { 0 } else { request.ndiv },
     )?;
     let adc = gv100_adc_fuses::read_adc_calibration(io.registers).ok()?;
     let baseline = clk::snapshot_gv100_p0_baseline(io.registers)?;
@@ -272,14 +295,6 @@ fn prepare<'a>(
     let (backing, mapping) = (*field!(io, buffer))?;
     let logger = field!(io, space).logger_init(&backing, &mapping)?;
     if *field!(io, buffer_va) != Some(nv_rs_core::le::idx::u64(&logger, 20)) {
-        return None;
-    }
-    // SAFETY: the register guard pins the current GPU and its PCI token.
-    let gpu = unsafe { nv_rs_pci_gpu_id(io.registers.pci_token()) };
-    if gpu == u32::MAX || rm::hbm_clock_unknown(gpu) || rm::hbm_sched_held_mask(gpu) != 0
-        || requested_limit(gpu) != 300_000 || !rm::reserve_hbm_instability_slot(gpu)
-        || !rm::sxm2_factory_guard(gpu, 0, 0)
-    {
         return None;
     }
     *field!(io, rail_live) = Some(Live {
@@ -335,9 +350,14 @@ pub(super) fn run(
     io: &mut PmuIo<'_, '_>,
     hold: &mut impl FnMut(&mut PmuIo<'_, '_>, &mut dyn FnMut(&mut LockedGpuRegisters)),
 ) -> bool {
-    let result = run_checked(io, hold);
+    let mut result = run_checked(io, hold);
     if field!(io, rail_live).is_some() && watch_memory(io, true).is_none() {
+        result = None;
         io.parts.notes.note(0x5050_60ff, 3);
+        if field!(io, rail_live).as_ref().is_some_and(|s| s.hbm.cleanup_due()) {
+            // The retained factory guard also fences a subsequent probe.
+            io.parts.notes.note(0x5050_60fa, 4);
+        }
         if let Some(live) = field!(io, rail_live).as_ref()
             && live.hbm.restore_due()
         {

@@ -1425,18 +1425,34 @@ impl HbmSession {
     }
 }
 
+/// SD-134: the runtime owner retains one of these per GPU across surveys.
+/// Only the first successful factory survey can issue a promotion permit.
+#[derive(Default)]
+pub struct Sxm2Boot(core::sync::atomic::AtomicBool);
+
+impl Sxm2Boot {
+    pub const fn new() -> Self {
+        Self(core::sync::atomic::AtomicBool::new(false))
+    }
+
+    pub fn spent(&self) -> bool {
+        self.0.load(core::sync::atomic::Ordering::Acquire)
+    }
+}
+
 /// SD-134: no live upward request. An attempted raise consumes the sole
 /// permission, even on failure. Only the exact saved coefficient can be
 /// retried, never an intermediate backoff step or the failed OC.
 pub struct Sxm2Memory {
     session: HbmSession,
+    lease: super::pmu_pmgr::IdleLease,
     attempted: bool,
     busy_before_raise: u8,
     restore_due: bool,
 }
 
 impl Sxm2Memory {
-    pub fn survey(io: &mut impl RegisterIo) -> Option<Self> {
+    pub fn survey(io: &mut impl RegisterIo, boot: &Sxm2Boot) -> Option<Self> {
         let (session, _) = HbmSession::begin(io, 0, |_| {});
         if session.write_inhibited()
             || session.enabled_fbpa_mask != Some(u16::MAX)
@@ -1446,7 +1462,8 @@ impl Sxm2Memory {
         }
         Some(Self {
             session,
-            attempted: false,
+            lease: super::pmu_pmgr::IdleLease::Free,
+            attempted: boot.0.swap(true, core::sync::atomic::Ordering::AcqRel),
             busy_before_raise: 0,
             restore_due: false,
         })
@@ -1460,8 +1477,19 @@ impl Sxm2Memory {
         self.restore_due
     }
 
+    /// Independent of PLL verification. A successful factory readback may
+    /// still require a later release, with no second coefficient write.
+    pub fn cleanup_due(&self) -> bool {
+        self.lease != super::pmu_pmgr::IdleLease::Free
+    }
+
+    /// Same exclusive owner and scheduling guards as `change`.
+    pub fn retry_cleanup(&mut self, io: &mut impl RegisterIo) -> Option<()> {
+        super::pmu_pmgr::Sxm2IdleWindow::release(io, &mut self.lease)
+    }
+
     pub fn busy_before_raise(&self) -> bool {
-        self.busy_before_raise != 0 && self.verified() && !self.restore_due
+        self.busy_before_raise != 0 && self.verified() && !self.restore_due && !self.cleanup_due()
     }
 
     pub fn busy_mask(&self) -> u8 {
@@ -1474,6 +1502,8 @@ impl Sxm2Memory {
 
     /// Caller holds RM admission and has paused all runlists. Recheck raw
     /// counters after the final survey, including for a deferred rollback.
+    /// The result describes the clock only. Check `cleanup_due` separately
+    /// before releasing ownership, even if the change returned `None`.
     pub fn change<R: RegisterIo>(
         &mut self,
         io: &mut R,
@@ -1484,6 +1514,7 @@ impl Sxm2Memory {
         let base = self.factory()?;
         self.busy_before_raise = 0;
         if target == base {
+            self.retry_cleanup(io)?;
             if !self.restore_due {
                 return None;
             }
@@ -1503,13 +1534,10 @@ impl Sxm2Memory {
             self.busy_before_raise = 8;
             return None;
         }
-        let window = super::pmu_pmgr::Sxm2IdleWindow::begin(io)?;
+        let window = super::pmu_pmgr::Sxm2IdleWindow::begin(io, &mut self.lease)?;
         delay(100);
         let result = self.change_in_window(io, target, &window, permitted, delay);
-        if !window.finish(io) {
-            self.busy_before_raise = 0;
-            return None;
-        }
+        let _ = self.retry_cleanup(io);
         result
     }
 
@@ -3161,6 +3189,11 @@ mod tests {
     use nv_rs_abi::NvStatus;
 
     struct MockGv100 {
+        reference: u32,
+        reference_step: u32,
+        fail_after: Option<(u32, u32)>,
+        fail_next: bool,
+        resets: usize,
         mask4: u32,
         ctrl4: u32,
         raw_gr: u32,
@@ -3179,6 +3212,11 @@ mod tests {
         fn new(ndiv: u8) -> Self {
             let c = HbmCoeff(0x0001_0002 | ((ndiv as u32) << 8)).0;
             Self {
+                reference: 0,
+                reference_step: 100_000,
+                fail_after: None,
+                fail_next: false,
+                resets: 0,
                 mask4: 0,
                 ctrl4: 0,
                 raw_gr: 0,
@@ -3198,8 +3236,15 @@ mod tests {
 
     impl RegisterIo for MockGv100 {
         fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+            if core::mem::take(&mut self.fail_next) {
+                return Err(NvStatus::INVALID_ARGUMENT);
+            }
             match offset {
-                0x10_a508 => return Ok(100_000),
+                0x10_a508 => {
+                    let current = self.reference;
+                    self.reference = current.wrapping_add(self.reference_step);
+                    return Ok(current);
+                }
                 0x10_a50c => return Ok(3),
                 0x10_a514 => return Ok(0x0038_0001),
                 0x10_aa3c => return Ok(0x0070_0000),
@@ -3237,10 +3282,20 @@ mod tests {
         }
 
         fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+            if self.fail_after == Some((offset, value)) {
+                self.fail_after = None;
+                self.fail_next = true;
+            }
             match offset {
                 0x10_a544 => self.mask4 = value,
                 0x10_a54c => self.ctrl4 = value,
-                0x10_a548 => assert_eq!(value, 0x8000_0000),
+                0x10_a548 => {
+                    assert_eq!(value, 0x8000_0000);
+                    self.resets += 1;
+                    if self.ctrl4 == 0 {
+                        self.raw_fb = 0;
+                    }
+                }
                 _ => self.writes += 1,
             }
             if offset == HBMPLL_COEFF_MC {
@@ -3255,13 +3310,80 @@ mod tests {
     }
 
     #[test]
+    fn sxm2_setup_and_release_failures_do_not_strand_rollback() {
+        for fault in [
+            (0x10_a544, 0x80),
+            (0x10_a54c, 2),
+            (0x10_a54c, 0),
+            (0x10_a544, 0),
+        ] {
+            let mut gpu = MockGv100::new(65);
+            let boot = Sxm2Boot::new();
+            let mut mem = Sxm2Memory::survey(&mut gpu, &boot).unwrap();
+            let base = mem.factory().unwrap();
+            let high = base.with_ndiv(74);
+            mem.change(&mut gpu, high, |_, _| true, |_| {}).unwrap();
+            gpu.fail_after = Some(fault);
+            let restored = mem.change(&mut gpu, base, |_, _| true, |_| {}).is_some();
+            assert_eq!(restored, fault.1 == 0);
+            assert_eq!(mem.restore_due(), !restored);
+            assert!(mem.cleanup_due());
+            if restored {
+                mem.retry_cleanup(&mut gpu).unwrap();
+            } else {
+                mem.change(&mut gpu, base, |_, _| true, |_| {}).unwrap();
+            }
+            assert_eq!((gpu.mask4, gpu.ctrl4, gpu.writes), (0, 0, 2));
+            assert!(!mem.cleanup_due() && !mem.restore_due() && mem.verified());
+            let mut fresh = Sxm2Memory::survey(&mut gpu, &boot).unwrap();
+            assert!(fresh.change(&mut gpu, high, |_, _| true, |_| {}).is_none());
+            assert_eq!(gpu.writes, 2);
+        }
+    }
+
+    #[test]
+    fn sxm2_release_does_not_take_a_changed_slot() {
+        let mut gpu = MockGv100::new(65);
+        let mut mem = Sxm2Memory::survey(&mut gpu, &Sxm2Boot::new()).unwrap();
+        let base = mem.factory().unwrap();
+        gpu.fail_after = Some((0x10_a54c, 0));
+        mem.change(&mut gpu, base.with_ndiv(74), |_, _| true, |_| {})
+            .unwrap();
+        assert!(mem.cleanup_due() && mem.restore_due());
+        gpu.mask4 = 0x20;
+        assert!(mem.change(&mut gpu, base, |_, _| true, |_| {}).is_none());
+        assert_eq!((gpu.mask4, gpu.resets, gpu.writes), (0x20, 1, 1));
+        gpu.mask4 = 0x80;
+        mem.change(&mut gpu, base, |_, _| true, |_| {}).unwrap();
+        assert_eq!(gpu.writes, 2);
+    }
+
+    #[test]
+    fn sxm2_requires_reference_progress_and_consumes_refused_attempt() {
+        for (start, delta) in [(0, 99), (100_000, 0), (0x7fff_ffff, 1000)] {
+            let mut gpu = MockGv100::new(65);
+            gpu.reference = start;
+            gpu.reference_step = delta;
+            let boot = Sxm2Boot::new();
+            let mut mem = Sxm2Memory::survey(&mut gpu, &boot).unwrap();
+            let high = mem.factory().unwrap().with_ndiv(74);
+            assert!(mem.change(&mut gpu, high, |_, _| true, |_| {}).is_none());
+            assert_eq!((gpu.mask4, gpu.ctrl4, gpu.writes), (0, 0, 0));
+            gpu.reference_step = 100_000;
+            let mut again = Sxm2Memory::survey(&mut gpu, &boot).unwrap();
+            assert!(again.change(&mut gpu, high, |_, _| true, |_| {}).is_none());
+            assert_eq!(gpu.writes, 0);
+        }
+    }
+
+    #[test]
     fn sxm2_hbm_does_not_take_another_counter_or_ignore_copy_activity() {
         for (mask, gr, fb, reason) in [(0x80, 0, 0, 8), (0, 1, 0, 1), (0, 0, 26166, 2)] {
             let mut gpu = MockGv100::new(65);
             gpu.mask4 = mask;
             gpu.raw_gr = gr;
             gpu.raw_fb = fb;
-            let mut mem = Sxm2Memory::survey(&mut gpu).unwrap();
+            let mut mem = Sxm2Memory::survey(&mut gpu, &Sxm2Boot::new()).unwrap();
             let high = mem.factory().unwrap().with_ndiv(74);
             assert!(mem.change(&mut gpu, high, |_, _| true, |_| {}).is_none());
             assert_eq!(mem.busy_mask(), reason);
@@ -3273,7 +3395,7 @@ mod tests {
     fn sxm2_hbm_busy_before_raise_distinguishes_traffic_from_loss_of_contact() {
         for raw in [1, 0xbad0_0000, u32::MAX] {
             let mut gpu = MockGv100::new(65);
-            let mut mem = Sxm2Memory::survey(&mut gpu).unwrap();
+            let mut mem = Sxm2Memory::survey(&mut gpu, &Sxm2Boot::new()).unwrap();
             let high = mem.factory().unwrap().with_ndiv(74);
             gpu.raw_fb = raw;
             assert!(mem.change(&mut gpu, high, |_, _| true, |_| {}).is_none());
@@ -3288,7 +3410,7 @@ mod tests {
     #[test]
     fn sxm2_hbm_busy_rollback_stays_pending_and_cannot_promote_twice() {
         let mut gpu = MockGv100::new(65);
-        let mut mem = Sxm2Memory::survey(&mut gpu).unwrap();
+        let mut mem = Sxm2Memory::survey(&mut gpu, &Sxm2Boot::new()).unwrap();
         let base = mem.factory().unwrap();
         let high = base.with_ndiv(82);
         gpu.raw_combined = 2085; // BAR0 survey while FB-only is idle

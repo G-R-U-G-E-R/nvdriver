@@ -589,7 +589,14 @@ impl PowerCapGovernor {
             if self.closed_loop_cap == 0 {
                 self.closed_loop_cap = target_ndiv;
             }
-            self.clamp_closed_loop_cap(applied_ndiv.max(self.floor_ndiv));
+            // Zero is also tick's uninitialized sentinel. For a zero floor
+            // and zero readback, pass the floor as target so tick cannot
+            // re-seed the vote from a higher request while over budget.
+            let observed = applied_ndiv.max(self.floor_ndiv);
+            if observed == 0 {
+                return self.tick(limit_mw, 0, Some(measured_mw));
+            }
+            self.clamp_closed_loop_cap(observed);
         }
         self.tick(limit_mw, target_ndiv, Some(measured_mw))
     }
@@ -1098,6 +1105,20 @@ mod tests {
             80
         );
         assert_eq!(inverted.compute_pwm_hi(50), 540);
+    }
+
+    #[test]
+    fn over_budget_zero_readback_cannot_reseed_a_high_vote() {
+        for initial in [0, 172] {
+            let mut gov = PowerCapGovernor::new(300_000, 0, initial);
+            for _ in 0..2 {
+                assert_eq!(gov.tick_with_readback(100_000, 172, 0, 125_754), 0);
+                assert_eq!(gov.closed_loop_cap(), 0);
+            }
+            let mut positive = PowerCapGovernor::new(300_000, 18, initial);
+            assert_eq!(positive.tick_with_readback(100_000, 172, 0, 125_754), 18);
+            assert_eq!(positive.tick_with_readback(100_000, 0, 0, 125_754), 0);
+        }
     }
 
     #[test]

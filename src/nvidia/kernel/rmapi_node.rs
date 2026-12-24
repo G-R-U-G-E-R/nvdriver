@@ -6750,6 +6750,7 @@ struct HbmInstabilitySlot {
     sched_guard_mask: AtomicU32,
     /// Exact saved coefficient while an SXM2 boot raise still needs rollback.
     sxm2_factory: AtomicU32,
+    sxm2_boot: nv_rs_core::gpu::hbm_clock::Sxm2Boot,
     clock_unknown: core::sync::atomic::AtomicBool,
 }
 
@@ -6762,6 +6763,7 @@ impl HbmInstabilitySlot {
             sched_pause_mask: AtomicU32::new(0),
             sched_guard_mask: AtomicU32::new(0),
             sxm2_factory: AtomicU32::new(0),
+            sxm2_boot: nv_rs_core::gpu::hbm_clock::Sxm2Boot::new(),
             clock_unknown: core::sync::atomic::AtomicBool::new(false),
         }
     }
@@ -6826,6 +6828,7 @@ fn reset_hbm_instability_slot(gpu_id: u32) {
             // guards and resurvey/restore before permitting workloads or reclocking.
             if slot.clock_unknown.load(Ordering::Acquire)
                 || slot.sxm2_factory.load(Ordering::Acquire) != 0
+                || slot.sxm2_boot.spent()
                 || slot.sched_pause_mask.load(Ordering::Acquire) != 0
                 || slot.sched_guard_mask.load(Ordering::Acquire) != 0
             {
@@ -6850,6 +6853,12 @@ fn reset_hbm_instability_slot(gpu_id: u32) {
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) fn reserve_hbm_instability_slot(gpu_id: u32) -> bool {
     hbm_instability_slot(gpu_id, true).is_some()
+}
+
+/// A new runtime on the same GPU must not issue a second boot permit.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn sxm2_boot(gpu_id: u32) -> Option<&'static nv_rs_core::gpu::hbm_clock::Sxm2Boot> {
+    hbm_instability_slot(gpu_id, false).map(|s| &s.sxm2_boot)
 }
 
 /// Only the owning GPU's locked worker can arm or discharge the obligation.

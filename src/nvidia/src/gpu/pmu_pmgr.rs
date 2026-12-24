@@ -721,7 +721,20 @@ fn idle_count(regs: &mut impl RegisterIo, index: u32) -> Option<u32> {
 /// Under exclusive RM admission and a verified suspension of all runlists,
 /// borrow the stock GV100 FB-only slot for one guarded PLL transaction.
 #[must_use]
-pub(super) struct Sxm2IdleWindow(());
+pub(super) struct Sxm2IdleWindow(u32);
+
+/// A slot is reserved by the same runtime owner across retries. A posted
+/// write may have taken effect even if its completion was not observed.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum IdleLease {
+    Free,
+    MaskPosted,
+    ControlPosted,
+    Active,
+    StopPosted,
+    Stopped,
+    ClearPosted,
+}
 
 impl Sxm2IdleWindow {
     const SLOT: u32 = 4;
@@ -756,28 +769,23 @@ impl Sxm2IdleWindow {
         Some(idle_count(regs, Self::SLOT)? == 0)
     }
 
-    pub(super) fn begin(regs: &mut impl RegisterIo) -> Option<Self> {
-        if !Self::free(regs)? {
+    pub(super) fn begin(regs: &mut impl RegisterIo, lease: &mut IdleLease) -> Option<Self> {
+        if *lease != IdleLease::Free || !Self::free(regs)? {
             return None;
         }
+        *lease = IdleLease::MaskPosted;
         regs.write32(Self::MASK, IDLE_MASK_FB_ONLY).ok()?;
         if !Self::configured(regs, IDLE_MASK_FB_ONLY, 0) {
             return None;
         }
-        if regs.write32(Self::CTRL, PMU_IDLE_CTRL_BUSY).is_err()
-            || !Self::configured(regs, IDLE_MASK_FB_ONLY, PMU_IDLE_CTRL_BUSY)
-        {
-            if Self::configured(regs, IDLE_MASK_FB_ONLY, 0) {
-                let _ = regs.write32(Self::MASK, 0);
-            }
+        *lease = IdleLease::ControlPosted;
+        regs.write32(Self::CTRL, PMU_IDLE_CTRL_BUSY).ok()?;
+        if !Self::configured(regs, IDLE_MASK_FB_ONLY, PMU_IDLE_CTRL_BUSY) {
             return None;
         }
-        let window = Self(());
-        if regs.write32(Self::COUNT, PMU_IDLE_COUNT_RESET).is_err() {
-            let _ = window.finish(regs);
-            return None;
-        }
-        Some(window)
+        *lease = IdleLease::Active;
+        regs.write32(Self::COUNT, PMU_IDLE_COUNT_RESET).ok()?;
+        Some(Self(idle_count(regs, 0)?))
     }
 
     /// Validate the observed masks again before accepting zero counts. Require
@@ -789,7 +797,7 @@ impl Sxm2IdleWindow {
             || regs.read32(PMU_IDLE_MASK_1_BASE + PMU_IDLE_MASK_1_STRIDE) != Ok(IDLE_MASK_1_GR)
             || regs.read32(PMU_IDLE_MASK_2_BASE + PMU_IDLE_MASK_2_STRIDE) != Ok(IDLE_MASK_2_GR)
             || regs.read32(PMU_IDLE_CTRL_BASE + PMU_IDLE_STRIDE) != Ok(PMU_IDLE_CTRL_BUSY)
-            || idle_count(regs, 0)? < 100
+            || idle_count(regs, 0)?.checked_sub(self.0)? < 100
         {
             return None;
         }
@@ -798,13 +806,43 @@ impl Sxm2IdleWindow {
         Some(u8::from(gr != 0) | (u8::from(fb != 0) << 1))
     }
 
-    pub(super) fn finish(self, regs: &mut impl RegisterIo) -> bool {
-        Self::configured(regs, IDLE_MASK_FB_ONLY, PMU_IDLE_CTRL_BUSY)
-            && regs.write32(Self::CTRL, 0).is_ok()
-            && regs.read32(Self::CTRL) == Ok(0)
-            && regs.write32(Self::MASK, 0).is_ok()
-            && regs.write32(Self::COUNT, PMU_IDLE_COUNT_RESET).is_ok()
-            && Self::free(regs) == Some(true)
+    /// Only resume a stage that this owner actually posted. In particular
+    /// a failed read is never evidence that a different configuration is OK.
+    pub(super) fn release(regs: &mut impl RegisterIo, lease: &mut IdleLease) -> Option<()> {
+        use IdleLease::*;
+        if *lease == Free {
+            return Some(());
+        }
+        let mask = regs.read32(Self::MASK).ok()?;
+        if mask == 0 && matches!(*lease, MaskPosted | ClearPosted) {
+            Self::free(regs)?.then_some(())?;
+            *lease = Free;
+            return Some(());
+        }
+        if mask != IDLE_MASK_FB_ONLY {
+            return None;
+        }
+        let ctrl = regs.read32(Self::CTRL).ok()?;
+        match (*lease, ctrl) {
+            (ControlPosted | Active | StopPosted, PMU_IDLE_CTRL_BUSY) => {
+                Self::configured(regs, mask, ctrl).then_some(())?;
+                *lease = StopPosted;
+                regs.write32(Self::CTRL, 0).ok()?;
+            }
+            (MaskPosted | ControlPosted | StopPosted | Stopped | ClearPosted, 0) => {}
+            _ => return None,
+        }
+        Self::configured(regs, mask, 0).then_some(())?;
+        // Reset while the slot is still identifiable. Never erase counts
+        // after dropping the mask, even if the last read must be retried.
+        *lease = Stopped;
+        regs.write32(Self::COUNT, PMU_IDLE_COUNT_RESET).ok()?;
+        (idle_count(regs, Self::SLOT)? == 0).then_some(())?;
+        *lease = ClearPosted;
+        regs.write32(Self::MASK, 0).ok()?;
+        Self::free(regs)?.then_some(())?;
+        *lease = Free;
+        Some(())
     }
 }
 
