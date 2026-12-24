@@ -83,6 +83,8 @@ use nv_rs_core::gpu::{gv100_pmu_tables, rom, rom_bit, RuntimeVariant};
 unsafe extern "C" {
     fn nv_rs_os_busy_us(microseconds: u32);
     #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_os_sleep_us(microseconds: u32);
+    #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_runtime_engines() -> bool;
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_rmapi_node_trylock() -> i32;
@@ -170,6 +172,7 @@ unsafe extern "C" {
     );
     fn nv_rs_pmgr_power_log(gpu_id: u32, load_st: u32, poll_st: u32, ch0_mw: u32, ch7_mw: u32);
     fn nv_rs_v100_pmu_power() -> bool;
+    fn nv_rs_gv100_sxm2_rail() -> bool;
     fn nv_rs_pmu_power_log(gpu_id: u32, stage: u32, a: u32, b: u32, c: u32);
     fn nv_rs_nvlink_enabled() -> bool;
     fn nv_rs_nvlink_boot_log(
@@ -652,6 +655,8 @@ struct Persist {
     /// `runtime_pmu_power_bringup`, and dropped by `cleanup` if that never ran.
     #[cfg(not(nv_rs_edu_guest))]
     pmu_vbios: Option<PmuVbios>,
+    #[cfg(not(nv_rs_edu_guest))]
+    rail_live: Option<sxm2::Live>,
     /// Heap-backed runtime tick state so `run_runtime_engines` stays strictly <= 1,024 bytes.
     #[cfg(not(nv_rs_edu_guest))]
     tick_aux: core::mem::MaybeUninit<TickAux>,
@@ -697,6 +702,7 @@ impl Persist {
                 (&raw mut (*place).volt_pacing).write(pmu_volt::VoltAskPacing::new());
                 (&raw mut (*place).status_shape).write(None);
                 (&raw mut (*place).pmu_vbios).write(None);
+                (&raw mut (*place).rail_live).write(None);
             }
             Self::initialise_rpc_scratch(place);
         }
@@ -826,6 +832,10 @@ struct PmuIo<'a, 'b> {
     parts: &'a mut Parts<'b>,
 }
 
+#[cfg(not(nv_rs_edu_guest))]
+#[path = "gv100_rail.rs"]
+mod sxm2;
+
 impl PmuIo<'_, '_> {
     fn unavailable<T>(&mut self, service: u32) -> Result<T, NvStatus> {
         let first = field!(self, service);
@@ -913,6 +923,14 @@ impl PmuIo<'_, '_> {
     /// BAR2 offset of a byte of the mapped surface.
     fn surface_at(&mut self, offset: u32, bytes: usize) -> Result<u32, NvStatus> {
         let fixed = self.parts.fixed;
+        // Resolve the original mapping under the register lock on each Rail
+        // access, including command publication, receive and status copy-out.
+        #[cfg(not(nv_rs_edu_guest))]
+        if let Some(live) = field!(self, rail_live).as_ref() {
+            let claim = live.surface;
+            let base = field!(self, space).claimed_surface_offset(claim).ok_or(NvStatus(0x40))?;
+            return pmu_surface_at(base, fixed.surface_bytes, offset, bytes);
+        }
         let base = field!(self, space).surface_offset().ok_or(NvStatus(0x40))?;
         pmu_surface_at(base, fixed.surface_bytes, offset, bytes)
     }
@@ -2993,6 +3011,60 @@ fn run_runtime_engines(
                                 // GV100 recovery record waited for this die, claim it now.
                                 io.registers.try_claim_retained_gv100_recovery();
 
+                                let mut hold = |io: &mut PmuIo<'_, '_>, on_tick: &mut dyn FnMut(&mut LockedGpuRegisters)| {
+                                    let mut on_hshub_update = |regs: &mut LockedGpuRegisters,
+                                                               c0: u32,
+                                                               c1: u32,
+                                                               c2: u32,
+                                                               c6: u32|
+                                     -> bool {
+                                        runtime_hshub_update(regs, parts_ptr, c0, c1, c2, c6)
+                                    };
+                                    if runtime_prepare_ce_and_video(io, nvlink_ready, skip_nvdec, runtime_result) {
+                                        *runtime_result = crate::bar1_bringup::run_runtime_hold(
+                                            io.registers,
+                                            plan,
+                                            computed,
+                                            default_us,
+                                            main_ctx_size,
+                                            nvlink_ready,
+                                            &loaded.golden,
+                                            &mut on_gr_reset,
+                                            on_tick,
+                                            &mut on_hshub_update,
+                                        );
+                                    }
+                                    if nvlink_ready {
+                                        nv_rs_core::gpu::nvlink_gv100::restore_gv100_ce_pce2lce_default(
+                                            io.registers,
+                                        );
+                                    }
+                                    if nvlink_ready
+                                        && io.registers.read32(0x001f_bc00).unwrap_or(
+                                            nv_rs_core::gpu::nvlink_gv100::HSHUB_CONFIG0_ALL_PCIE,
+                                        ) != nv_rs_core::gpu::nvlink_gv100::HSHUB_CONFIG0_ALL_PCIE
+                                    {
+                                        let c6 = io.registers.read32(0x001f_bc18).unwrap_or(0);
+                                        let _ = on_hshub_update(
+                                            io.registers,
+                                            nv_rs_core::gpu::nvlink_gv100::HSHUB_CONFIG0_ALL_PCIE,
+                                            0,
+                                            0,
+                                            c6,
+                                        );
+                                    }
+                                };
+                                // SAFETY: immutable module parameter, valid for the driver's lifetime.
+                                if unsafe { nv_rs_gv100_sxm2_rail() } {
+                                    // Select before touching I2C, boost, idle or HBM. A refused
+                                    // start must never fall through to a second clock owner.
+                                    if !sxm2::run(io, &mut hold) {
+                                        *runtime_result = Err(RuntimeHoldError::Startup(-5));
+                                    }
+                                    runtime_video_unload(io.registers, io.parts.records);
+                                    return;
+                                }
+
                                 // 2) Probe live hardware board power via GV100 PMGR HW I2C INA3221
                                 //    (scan active pull-up ports 0 & 2, 7-bit addrs 0x40..=0x43) and
                                 //    upload VFE + PMGR BOARDOBJGRP tables (`runtime_pmu_power_bringup`)
@@ -4746,53 +4818,7 @@ fn run_runtime_engines(
                                         );
                                     }
                                 };
-                                let mut on_hshub_update = |regs: &mut LockedGpuRegisters,
-                                                           c0: u32,
-                                                           c1: u32,
-                                                           c2: u32,
-                                                           c6: u32|
-                                 -> bool {
-                                    runtime_hshub_update(regs, parts_ptr, c0, c1, c2, c6)
-                                };
-                                let ce_ready = runtime_prepare_ce_and_video(
-                                    io,
-                                    nvlink_ready,
-                                    skip_nvdec,
-                                    runtime_result,
-                                );
-                                if ce_ready {
-                                    *runtime_result = crate::bar1_bringup::run_runtime_hold(
-                                        io.registers,
-                                        plan,
-                                        computed,
-                                        default_us,
-                                        main_ctx_size,
-                                        nvlink_ready,
-                                        &loaded.golden,
-                                        &mut on_gr_reset,
-                                        &mut on_tick,
-                                        &mut on_hshub_update,
-                                    );
-                                }
-                                if nvlink_ready {
-                                    nv_rs_core::gpu::nvlink_gv100::restore_gv100_ce_pce2lce_default(
-                                        io.registers,
-                                    );
-                                }
-                                if nvlink_ready
-                                    && io.registers.read32(0x001f_bc00).unwrap_or(
-                                        nv_rs_core::gpu::nvlink_gv100::HSHUB_CONFIG0_ALL_PCIE,
-                                    ) != nv_rs_core::gpu::nvlink_gv100::HSHUB_CONFIG0_ALL_PCIE
-                                {
-                                    let c6 = io.registers.read32(0x001f_bc18).unwrap_or(0);
-                                    let _ = on_hshub_update(
-                                        io.registers,
-                                        nv_rs_core::gpu::nvlink_gv100::HSHUB_CONFIG0_ALL_PCIE,
-                                        0,
-                                        0,
-                                        c6,
-                                    );
-                                }
+                                hold(io, &mut on_tick);
                                 runtime_hbm_teardown(io.registers, &mut tick_aux.hbm_session);
                                 #[cfg(not(nv_rs_edu_guest))]
                                 crate::rmapi_node::set_live_pstate_low_power(
@@ -5485,12 +5511,18 @@ fn poll_and_publish_ecc(
     prev_dbe: u64,
     known: &mut nv_rs_core::gpu::hbm_clock::SubpDbe,
 ) -> (u64, u64, u32) {
-    let ecc = nv_rs_core::gpu::hbm_clock::poll_gv100_fbpa_ecc(regs);
-    unsafe {
-        crate::rmapi_node::update_live_ecc(regs.pci_token(), &ecc);
-    }
+    let ecc = publish_ecc_snapshot(regs);
     let risen = if ecc.total_dbe > prev_dbe { ecc.take_risen_dbe(known) } else { 0 };
     (ecc.total_sbe, ecc.total_dbe, risen)
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn publish_ecc_snapshot(regs: &mut LockedGpuRegisters) -> nv_rs_core::gpu::hbm_clock::FbpaEccSnapshot {
+    let ecc = nv_rs_core::gpu::hbm_clock::poll_gv100_fbpa_ecc(regs);
+    // SAFETY: the register guard pins the PCI token. Both runtime callers
+    // publish outside the RM node lock; update_live_ecc uses try_acquire.
+    unsafe { crate::rmapi_node::update_live_ecc(regs.pci_token(), &ecc) };
+    ecc
 }
 
 /// Restores GV100 P0 clocks and PMU LOGIC rail voltage in V/F-safe 3-phase order on teardown:

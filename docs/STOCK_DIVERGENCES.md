@@ -24,6 +24,72 @@ a new entry starts at SD-26.
 
 ## PMU and FBQ
 
+### SD-132: wait for the SXM2 PERF change notification to retire
+
+- **Stock [A/O]:** `_nv015019rm` posts `13/0a` without a caller callback.
+  `_nv052433rm` copies only a private header on this path. All 24 captured
+  retirements on the four boards had flags 3 and a nonzero final timing word.
+- **Replacement:** `pmu_fbq::Transport` requires matching private retirement
+  before committing a governor vote. Stop on ambiguous completion.
+- **Why:** the posted status byte alone cannot establish completion.
+- **Stock's likely reason:** the caller needs no synchronous result.
+- **Suspect it when:** a controller stays held despite correct readback.
+- **Status:** intentional, opt-in SXM2 path only.
+
+### SD-136: fixed-rail clock transactions on GV100 SXM2
+
+- **Stock [A/O]:** the captured sequence brackets changes with `0d/0a`,
+  reason 4 (`_nv020700rm`), checks voltage, orders `0e/02` and `0d/0b`
+  according to direction and posts `11/02` for both channels before release.
+  `_nv052383rm` consults per-channel state before posting.
+- **Replacement:** `gv100_sxm2::transition` admits only plans covered by the
+  observed rail, never requests voltage changes and does not synthesize
+  channel state. Unit 11 traffic excludes this owner. Check two divider
+  samples before PERF and one after. A PERF event (`_nv050826rm` /
+  `_nv015017rm`) before publication invalidates the plan; a later one
+  informs the next decision. Verify the same rail, memory, VF generation,
+  thermal tier and host requests. Only this owner may submit while active.
+  Recheck generation around a copy of the needed prefix of the 0x50110-byte
+  window (`_nv020035rm`, SD-107), limiting periodic BAR2 traffic.
+- **Why:** do not assume successful voltage sequencing. At 100 W a two-step
+  recovery skipped an intermediate frequency. After crossing the limit,
+  approach the last over-budget divider from below; require 32 accepted
+  adjacent votes before retry and two more before further increases. A
+  budget change clears this history. These are host policy constants.
+- **Stock's likely reason:** full sequencing coordinates voltage and clocks.
+- **Suspect it when:** recovery pauses, a second owner is refused or a
+  valid-looking VF copy is rejected after a generation change.
+- **Status:** experimental. Captures do not establish that omitting stock
+  channel commands is equivalent to stock behavior.
+
+### SD-133: match the PG503 power policy to the board tables
+
+- **Stock [A/O]:** `_nv013040rm` and PMGR constructors handle multiple
+  topologies. Both PG503-0201 captures place TGP ROM row 2 in slot 16 with
+  FE/FD. PG503-0203 uses slot 4. All four class 0x28 poll masks at +0x1c
+  include channel 1 (class 0x27 slot 6, BA1XHW type 9), giving 0x83.
+- **Replacement:** `gv100_pmu_tables::Sxm2Groups` checks source tables and
+  TGP bounds before using measured slot, monitor, VPSTATE and I2C defaults.
+  CRCs identify revisions only. See SD-74 for generic polling behavior.
+- **Why:** reusing a generic layout can target a different policy.
+- **Stock's likely reason:** the full board constructors resolve these links.
+- **Suspect it when:** a new ROM is refused or a TGP client is missing.
+- **Status:** restricted to the two observed layouts.
+
+### SD-135: optional second P0 MCLK point on PG503
+
+- **Stock [A/O]:** `_nv020035rm` configures CLK VF windows. Four captures
+  show a single MCLK point (program 3, equation 0x29, 877 MHz), then DISP.
+- **Replacement:** `pmu_clk_groups` may extend only P0's MCLK maximum, keep
+  slot 128 for factory and add slot 129 under program 3. Shift the three
+  display ranges and require a matching PMU status layout and rail floor.
+  PG503-0201 is capped at NDIV 74 after corrected ECC at higher steps.
+- **Why:** preserve a distinct factory point and avoid identifying a point
+  by frequency alone. See SD-131 and SD-134 for the transition guards.
+- **Stock's likely reason:** stock stays within qualified memory timings.
+- **Suspect it when:** VF snapshots are rejected, clocks differ or ECC rises.
+- **Status:** experimental host policy. The extra point is absent from stock.
+
 ### SD-28 — Stricter `FAN_LOAD` reply validation (full caller copy and clean MSGQ framing)
 
 - **Stock**: 580.178.04 `nv-kernel.o_binary` (`_nv013403rm` `0x5736fc`–`0x573708`, `_nv028644rm` `0x574006`/`0x574015`, `_nv052433rm` `0xa07828`/`0xa07b60`, `_nv052461rm` `0xa06515`/`0xa065ab`, `_nv013281rm` `0x45d7e9`). After a synchronous post, `_nv052461rm` maps caller byte `+5` (`0` -> `OK`, `0x04`/`0x13` -> `0x65`, `0x15` -> `0x2a` -> `0x56`) without requiring a full caller copy (`flags & 2 != 0` copies `0x10` bytes into private scratch and leaves outbound `0` at `+5`) or clean MSGQ framing: `_nv013403rm` logs number/checksum mismatches (rejoining copy and retirement) and checks `length + 4` against element capacity (`0x5736fc`–`0x573708`), while `_nv028644rm` checks `unit >= 0x22` (`0x574006`) and `unit != 0 && bytes > 0x30` (`0x574015`), stopping queue drain without failing an earlier matched reply in the same pass.

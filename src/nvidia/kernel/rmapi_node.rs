@@ -6748,6 +6748,8 @@ struct HbmInstabilitySlot {
     /// or `clock_unknown` is true (including bits originally disabled by RC/CE so RC
     /// cannot re-enable a runlist before the HBM clock is verified).
     sched_guard_mask: AtomicU32,
+    /// Exact saved coefficient while an SXM2 boot raise still needs rollback.
+    sxm2_factory: AtomicU32,
     clock_unknown: core::sync::atomic::AtomicBool,
 }
 
@@ -6759,6 +6761,7 @@ impl HbmInstabilitySlot {
             reason_mask: AtomicU32::new(0),
             sched_pause_mask: AtomicU32::new(0),
             sched_guard_mask: AtomicU32::new(0),
+            sxm2_factory: AtomicU32::new(0),
             clock_unknown: core::sync::atomic::AtomicBool::new(false),
         }
     }
@@ -6822,6 +6825,7 @@ fn reset_hbm_instability_slot(gpu_id: u32) {
             // reset between removal and re-probe, the next probe must inherit these
             // guards and resurvey/restore before permitting workloads or reclocking.
             if slot.clock_unknown.load(Ordering::Acquire)
+                || slot.sxm2_factory.load(Ordering::Acquire) != 0
                 || slot.sched_pause_mask.load(Ordering::Acquire) != 0
                 || slot.sched_guard_mask.load(Ordering::Acquire) != 0
             {
@@ -6846,6 +6850,14 @@ fn reset_hbm_instability_slot(gpu_id: u32) {
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) fn reserve_hbm_instability_slot(gpu_id: u32) -> bool {
     hbm_instability_slot(gpu_id, true).is_some()
+}
+
+/// Only the owning GPU's locked worker can arm or discharge the obligation.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn sxm2_factory_guard(gpu_id: u32, from: u32, to: u32) -> bool {
+    hbm_instability_slot(gpu_id, false).is_some_and(|s| {
+        s.sxm2_factory.compare_exchange(from, to, Ordering::AcqRel, Ordering::Acquire).is_ok()
+    })
 }
 
 #[inline]

@@ -88,7 +88,7 @@ pub const TEMP_WARM_EXIT_C: u32 = 71;
 pub const TEMP_HOT_ENTER_C: u32 = 81;
 pub const TEMP_HOT_EXIT_C: u32 = 76;
 
-const RAMP_STEP_NDIV: u16 = 16;
+pub(super) const RAMP_STEP_NDIV: u16 = 16;
 const RAMP_DELAY_US: u32 = 500;
 const VR_SETTLE_US: u32 = 2_000;
 const VID_POLL_LIMIT: u32 = 1_000;
@@ -132,7 +132,7 @@ pub const fn khz_to_gpc_ndiv(khz: u32) -> u16 {
 
 /// Rounds a GV100 GPC floor frequency UP to the lowest NAFLL NDIV `>= khz` (clamped).
 #[inline]
-const fn ceil_khz_to_gpc_ndiv(khz: u32) -> u16 {
+pub(super) const fn ceil_khz_to_gpc_ndiv(khz: u32) -> u16 {
     clamp_gpc_ndiv(khz.saturating_add(7_499) / 7_500)
 }
 
@@ -734,6 +734,13 @@ pub fn read_gv100_gpc_nafll_ndiv<R: RegisterIo>(regs: &mut R) -> Option<u16> {
 /// attempt lowers a clock or writes `VID0_PWM` before failing, teardown can still restore
 /// the untouched hardware state and a later successful retry inherits the true baseline.
 pub fn snapshot_gv100_p0_baseline<R: RegisterIo>(regs: &mut R) -> Option<SavedP0State> {
+    read_locked_p0(regs, false)
+}
+
+pub(super) fn read_locked_p0<R: RegisterIo>(
+    regs: &mut R,
+    require_request: bool,
+) -> Option<SavedP0State> {
     if rd(regs, PMC_BOOT_0) != BOOT0_GV100 {
         return None;
     }
@@ -745,7 +752,7 @@ pub fn snapshot_gv100_p0_baseline<R: RegisterIo>(regs: &mut R) -> Option<SavedP0
             return None;
         }
         let req = rd(regs, NAFLLS[i] + NAFLL_OFF_SW_FREQ_REQ);
-        if is_bus_error(req) {
+        if is_bus_error(req) || (require_request && req & 4 == 0) {
             return None;
         }
         orig_ndiv[i] = ((req >> 4) & 0x1ff) as u16;
@@ -791,6 +798,17 @@ pub enum P0BoostStatus {
 }
 
 const NAFLLS: [u32; 4] = [NAFLL_XBAR, NAFLL_NVD, NAFLL_SYS, NAFLL_GPC];
+
+pub fn read_control_temperature(regs: &mut impl RegisterIo) -> Option<u32> {
+    let tsense = rd(
+        regs,
+        super::thermal_power::NV_THERM_TEMP1_SENSOR_TSENSE_BASE,
+    );
+    let i2cs = rd(regs, THERM_TEMP_C);
+    let temp = super::thermal_power::NvTemp::from_control_sensors(tsense, i2cs)?;
+    let whole_c = temp.whole_celsius();
+    (whole_c > 0).then_some(whole_c as u32)
+}
 const VID_DUTY_UNKNOWN: u32 = u32::MAX;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -820,7 +838,7 @@ pub enum P0RestoreOutcome {
 /// 1x grid level `L(n) = floor(7500 * n / 1000)`, matching stock 580.178.04 `_nv014137rm`
 /// (`0x1cca18`, `((n * 405) / 27) >> 1`).
 #[inline]
-const fn ndiv_to_1x_mhz(ndiv: u16) -> u16 {
+pub(super) const fn ndiv_to_1x_mhz(ndiv: u16) -> u16 {
     (ndiv_to_khz(ndiv) / 1_000) as u16
 }
 
@@ -832,7 +850,7 @@ const fn ndiv_to_1x_mhz(ndiv: u16) -> u16 {
 /// `floor(7500 * n / 1000) <= freq_mhz`, clamping index `0` to `1` (`0x1cc8f7`/`0x1cc972`)
 /// when `freq_mhz < 7`.
 #[inline]
-const fn quantize_1x_mhz_to_ndiv_floor_min1(freq_mhz: u16) -> u16 {
+pub(super) const fn quantize_1x_mhz_to_ndiv_floor_min1(freq_mhz: u16) -> u16 {
     let q = ((freq_mhz as u32) * 2 + 1) / 15;
     if q == 0 {
         1
@@ -882,7 +900,7 @@ impl BoardClockCal {
     };
 
     #[inline]
-    const fn scale_fabric_from_master_mhz(
+    pub(super) const fn scale_fabric_from_master_mhz(
         self,
         g: u16,
         master_mhz: u16,
@@ -1356,17 +1374,7 @@ pub fn thermal_tick_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
     state: &mut SavedP0State,
     mut delay_us: D,
 ) -> Option<(u32, u32)> {
-    let tsense = rd(
-        regs,
-        super::thermal_power::NV_THERM_TEMP1_SENSOR_TSENSE_BASE,
-    );
-    let i2cs = rd(regs, THERM_TEMP_C);
-    let temp = super::thermal_power::NvTemp::from_control_sensors(tsense, i2cs)?;
-    let whole_c = temp.whole_celsius();
-    if whole_c <= 0 {
-        return None;
-    }
-    let temp_c = whole_c as u32;
+    let temp_c = read_control_temperature(regs)?;
     let next_tier = match state.tier {
         ThermalTier::Full => {
             if temp_c >= TEMP_HOT_ENTER_C {
