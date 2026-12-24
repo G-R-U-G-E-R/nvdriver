@@ -1534,9 +1534,9 @@ impl Sxm2Memory {
             self.busy_before_raise = 8;
             return None;
         }
-        let window = super::pmu_pmgr::Sxm2IdleWindow::begin(io, &mut self.lease)?;
+        let mut window = super::pmu_pmgr::Sxm2IdleWindow::begin(io, &mut self.lease)?;
         delay(100);
-        let result = self.change_in_window(io, target, &window, permitted, delay);
+        let result = self.change_in_window(io, target, &mut window, permitted, delay);
         let _ = self.retry_cleanup(io);
         result
     }
@@ -1546,7 +1546,7 @@ impl Sxm2Memory {
         &mut self,
         io: &mut R,
         target: HbmCoeff,
-        window: &super::pmu_pmgr::Sxm2IdleWindow,
+        window: &mut super::pmu_pmgr::Sxm2IdleWindow,
         mut permitted: impl FnMut(&mut R, HbmWritePhase) -> bool,
         delay: impl FnMut(u32),
     ) -> Option<()> {
@@ -3356,6 +3356,21 @@ mod tests {
         gpu.mask4 = 0x80;
         mem.change(&mut gpu, base, |_, _| true, |_| {}).unwrap();
         assert_eq!(gpu.writes, 2);
+    }
+
+    #[test]
+    fn sxm2_rollback_cannot_reuse_target_reference_progress() {
+        use crate::gpu::pmu_pmgr::{IdleLease, Sxm2IdleWindow};
+        let mut gpu = MockGv100::new(65);
+        let mut lease = IdleLease::Free;
+        gpu.reference_step = 100;
+        let mut window = Sxm2IdleWindow::begin(&mut gpu, &mut lease).unwrap();
+        gpu.reference_step = 0;
+        assert_eq!(window.busy(&mut gpu), Some(0));
+        assert_eq!(window.busy(&mut gpu), None);
+        gpu.reference += 100;
+        assert_eq!(window.busy(&mut gpu), Some(0));
+        Sxm2IdleWindow::release(&mut gpu, &mut lease).unwrap();
     }
 
     #[test]

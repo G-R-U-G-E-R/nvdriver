@@ -790,17 +790,23 @@ impl Sxm2IdleWindow {
 
     /// Validate the observed masks again before accepting zero counts. Require
     /// the reference counter to be ticking as well. Bit 0 = GR/CE, bit 1 = FB.
-    pub(super) fn busy(&self, regs: &mut impl RegisterIo) -> Option<u8> {
+    pub(super) fn busy(&mut self, regs: &mut impl RegisterIo) -> Option<u8> {
         if !Self::configured(regs, IDLE_MASK_FB_ONLY, PMU_IDLE_CTRL_BUSY)
             || regs.read32(PMU_IDLE_CTRL_BASE) != Ok(PMU_IDLE_CTRL_ALWAYS)
             || regs.read32(PMU_IDLE_MASK_BASE + PMU_IDLE_STRIDE) != Ok(IDLE_MASK_GR)
             || regs.read32(PMU_IDLE_MASK_1_BASE + PMU_IDLE_MASK_1_STRIDE) != Ok(IDLE_MASK_1_GR)
             || regs.read32(PMU_IDLE_MASK_2_BASE + PMU_IDLE_MASK_2_STRIDE) != Ok(IDLE_MASK_2_GR)
             || regs.read32(PMU_IDLE_CTRL_BASE + PMU_IDLE_STRIDE) != Ok(PMU_IDLE_CTRL_BUSY)
-            || idle_count(regs, 0)?.checked_sub(self.0)? < 100
         {
             return None;
         }
+        // An immediate rollback in this same window needs fresh progress
+        // since the target gate. Keep GR and FB counts cumulative.
+        let now = idle_count(regs, 0)?;
+        if now.checked_sub(self.0)? < 100 {
+            return None;
+        }
+        self.0 = now;
         let gr = idle_count(regs, 1)?;
         let fb = idle_count(regs, Self::SLOT)?;
         Some(u8::from(gr != 0) | (u8::from(fb != 0) << 1))
