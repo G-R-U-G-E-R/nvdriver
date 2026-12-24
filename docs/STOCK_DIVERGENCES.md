@@ -103,17 +103,22 @@ a new entry starts at SD-26.
 - **Stock [A/O]:** `_nv050960rm` reads a 31-bit count and resets it with bit 31.
   The GV100 capture has an FB-only mask (`0x80`) at `0x10a544`. Stock stays
   within its qualified memory timings; this is not evidence of stock overclocking.
-- **Replacement:** `Sxm2Memory` in `hbm_clock.rs` allows one boot attempt and
-  a guarded return to the exact saved coefficient. Under RM admission with
+- **nvdriver:** the caller retains one `Sxm2Boot` per GPU for the lifetime
+  of the loaded driver. Its first valid survey takes the only promotion
+  permit. Re-survey never renews it. Under RM admission with
   every runlist paused, `Sxm2IdleWindow` in `pmu_pmgr.rs` borrows slot 4 only
-  if clear. It requires a running reference, intact masks and zero GR/CE,
-  PGRAPH and FB activity. Slot 2 and its PCIe bit stay intact (SD-67).
+  if clear. It requires at least 100 new reference cycles, intact masks and
+  zero GR/CE, PGRAPH and FB activity. Slot 2 stays intact (SD-67). The
+  owner must reserve slot 4 across retries and check `cleanup_due` separately
+  from factory restoration. Only a matching interrupted stage may resume.
 - **Why:** the driver's own PCIe reads appear as activity in slot 2. On four
   V100-SXM2 boards adjacent reads added about 32 cycles. On one 16 GiB board
   slot 4 was quiet for 48/48 adjacent pairs and detected 10/10 host/device
   copies of 16 MiB. This does not establish coverage of every DMA source.
-- **Stock's likely reason:** count framebuffer use separately from host traffic.
+- **Stock's likely reason:** Guess: count framebuffer use separately from host traffic.
 - **Suspect it when:** a busy window defers rollback or leaves memory at factory.
+- **Code:** `src/nvidia/src/gpu/hbm_clock.rs` (`Sxm2Memory`, `Sxm2Boot`),
+  `src/nvidia/src/gpu/pmu_pmgr.rs` (`Sxm2IdleWindow`, `IdleLease`).
 - **Status:** experimental primitive; no change to the generic idle requirement.
 
 ### SD-67: the GV100 memory idle counter also counts PCIe activity
