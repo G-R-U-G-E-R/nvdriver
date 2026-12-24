@@ -78,7 +78,8 @@ pub const IDLE_MASK_1_GR: u32 = 0x0070_0000;
 pub const IDLE_MASK_2_GR: u32 = 0x0000_0007;
 /// Bit 7 is FB / LTC memory busy, bit 29 is PCIE. stock divergence SD-67: stock's GV100 memory
 /// counter has bit 7 only. This counter also gates HBM PLL writes, so bit 29 stays.
-pub const IDLE_MASK_FB: u32 = 0x2000_0080;
+const IDLE_MASK_FB_ONLY: u32 = 0x80;
+pub const IDLE_MASK_FB: u32 = 0x2000_0000 | IDLE_MASK_FB_ONLY;
 
 /// Parsed summary of a single VBIOS `BIT 'P'` `P[10]` Power Device entry (v2.0).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -700,16 +701,111 @@ pub fn sample_hw_idle_counters<R: RegisterIo>(regs: &mut R) -> Option<HwIdleSamp
 /// Non-destructive check that both live GR and FB/LTC hardware busy counters have recorded
 /// zero busy cycles since the last counter reset.
 pub fn hw_idle_counters_zero<R: RegisterIo>(regs: &mut R) -> bool {
-    let Ok(raw_gr) = regs.read32(PMU_IDLE_COUNT_BASE + PMU_IDLE_STRIDE) else {
-        return false;
-    };
-    let Ok(raw_fb) = regs.read32(PMU_IDLE_COUNT_BASE + 2 * PMU_IDLE_STRIDE) else {
-        return false;
-    };
-    if is_bad_read(raw_gr) || is_bad_read(raw_fb) {
-        return false;
+    checked_idle_counters_zero(regs) == Some(true)
+}
+
+pub(super) fn checked_idle_counters_zero(regs: &mut impl RegisterIo) -> Option<bool> {
+    let gr = idle_count(regs, 1)?;
+    let fb = idle_count(regs, 2)?;
+    Some(gr == 0 && fb == 0)
+}
+
+fn idle_count(regs: &mut impl RegisterIo, index: u32) -> Option<u32> {
+    let raw = regs
+        .read32(PMU_IDLE_COUNT_BASE + index * PMU_IDLE_STRIDE)
+        .ok()?;
+    (!is_bad_read(raw)).then_some(raw & PMU_IDLE_COUNT_MASK)
+}
+
+/// SD-67 and SD-134: PCIe status reads increment the combined counter themselves.
+/// Under exclusive RM admission and a verified suspension of all runlists,
+/// borrow the stock GV100 FB-only slot for one guarded PLL transaction.
+#[must_use]
+pub(super) struct Sxm2IdleWindow(());
+
+impl Sxm2IdleWindow {
+    const SLOT: u32 = 4;
+    const MASK: u32 = PMU_IDLE_MASK_BASE + Self::SLOT * PMU_IDLE_STRIDE;
+    const CTRL: u32 = PMU_IDLE_CTRL_BASE + Self::SLOT * PMU_IDLE_STRIDE;
+    const COUNT: u32 = PMU_IDLE_COUNT_BASE + Self::SLOT * PMU_IDLE_STRIDE;
+
+    fn configured(regs: &mut impl RegisterIo, mask: u32, ctrl: u32) -> bool {
+        regs.read32(Self::MASK) == Ok(mask)
+            && regs.read32(Self::CTRL) == Ok(ctrl)
+            && regs.read32(PMU_IDLE_MASK_1_BASE + Self::SLOT * PMU_IDLE_MASK_1_STRIDE) == Ok(0)
+            && regs.read32(PMU_IDLE_MASK_2_BASE + Self::SLOT * PMU_IDLE_MASK_2_STRIDE) == Ok(0)
     }
-    (raw_gr & PMU_IDLE_COUNT_MASK) == 0 && (raw_fb & PMU_IDLE_COUNT_MASK) == 0
+
+    /// No borrowing an active, configured or dirty slot. In particular, never
+    /// reset a pre-existing owner's counts to try to manufacture an idle GPU.
+    pub(super) fn free(regs: &mut impl RegisterIo) -> Option<bool> {
+        for at in [
+            Self::MASK,
+            Self::CTRL,
+            PMU_IDLE_MASK_1_BASE + Self::SLOT * PMU_IDLE_MASK_1_STRIDE,
+            PMU_IDLE_MASK_2_BASE + Self::SLOT * PMU_IDLE_MASK_2_STRIDE,
+        ] {
+            let word = regs.read32(at).ok()?;
+            if is_bad_read(word) {
+                return None;
+            }
+            if word != 0 {
+                return Some(false);
+            }
+        }
+        Some(idle_count(regs, Self::SLOT)? == 0)
+    }
+
+    pub(super) fn begin(regs: &mut impl RegisterIo) -> Option<Self> {
+        if !Self::free(regs)? {
+            return None;
+        }
+        regs.write32(Self::MASK, IDLE_MASK_FB_ONLY).ok()?;
+        if !Self::configured(regs, IDLE_MASK_FB_ONLY, 0) {
+            return None;
+        }
+        if regs.write32(Self::CTRL, PMU_IDLE_CTRL_BUSY).is_err()
+            || !Self::configured(regs, IDLE_MASK_FB_ONLY, PMU_IDLE_CTRL_BUSY)
+        {
+            if Self::configured(regs, IDLE_MASK_FB_ONLY, 0) {
+                let _ = regs.write32(Self::MASK, 0);
+            }
+            return None;
+        }
+        let window = Self(());
+        if regs.write32(Self::COUNT, PMU_IDLE_COUNT_RESET).is_err() {
+            let _ = window.finish(regs);
+            return None;
+        }
+        Some(window)
+    }
+
+    /// Validate the observed masks again before accepting zero counts. Require
+    /// the reference counter to be ticking as well. Bit 0 = GR/CE, bit 1 = FB.
+    pub(super) fn busy(&self, regs: &mut impl RegisterIo) -> Option<u8> {
+        if !Self::configured(regs, IDLE_MASK_FB_ONLY, PMU_IDLE_CTRL_BUSY)
+            || regs.read32(PMU_IDLE_CTRL_BASE) != Ok(PMU_IDLE_CTRL_ALWAYS)
+            || regs.read32(PMU_IDLE_MASK_BASE + PMU_IDLE_STRIDE) != Ok(IDLE_MASK_GR)
+            || regs.read32(PMU_IDLE_MASK_1_BASE + PMU_IDLE_MASK_1_STRIDE) != Ok(IDLE_MASK_1_GR)
+            || regs.read32(PMU_IDLE_MASK_2_BASE + PMU_IDLE_MASK_2_STRIDE) != Ok(IDLE_MASK_2_GR)
+            || regs.read32(PMU_IDLE_CTRL_BASE + PMU_IDLE_STRIDE) != Ok(PMU_IDLE_CTRL_BUSY)
+            || idle_count(regs, 0)? < 100
+        {
+            return None;
+        }
+        let gr = idle_count(regs, 1)?;
+        let fb = idle_count(regs, Self::SLOT)?;
+        Some(u8::from(gr != 0) | (u8::from(fb != 0) << 1))
+    }
+
+    pub(super) fn finish(self, regs: &mut impl RegisterIo) -> bool {
+        Self::configured(regs, IDLE_MASK_FB_ONLY, PMU_IDLE_CTRL_BUSY)
+            && regs.write32(Self::CTRL, 0).is_ok()
+            && regs.read32(Self::CTRL) == Ok(0)
+            && regs.write32(Self::MASK, 0).is_ok()
+            && regs.write32(Self::COUNT, PMU_IDLE_COUNT_RESET).is_ok()
+            && Self::free(regs) == Some(true)
+    }
 }
 
 /// Samples GV100 hardware PMU idle counters and resets them for the next interval.
