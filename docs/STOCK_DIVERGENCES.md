@@ -113,16 +113,18 @@ a new entry starts at SD-26.
 
 - **Stock [A]:** `_nv027770rm` / `_nv027771rm` visit hardware engines.
   `_nv028277rm` selects a runlist bit at `0x2630` via KernelFifo+0x1b8.
-- **Replacement:** `fifo::load::hbm_runlist_mask` requires a completed
+- **nvdriver:** `fifo::load::hbm_runlist_mask` requires a completed
   table, deduplicates hardware owners and refuses sparse or out-of-range
   mappings. `pause_hbm_pfifo_sched` guards the group under RM admission,
   requires exact readback and retains only newly disabled bits for release.
 - **Why:** memory timing is shared across engines. On four PG503 boards
   the owner IDs were 0..12. On a 16 GiB board `0xffff` read back as
   `0x1fff`, blocking the transition before the PLL write.
-- **Stock's likely reason:** engine-specific operations need only the
+- **Stock's likely reason:** Guess: engine-specific operations need only the
   affected owner, not a simultaneous stop for a host memory transition.
 - **Suspect it when:** an HBM pause is refused or a scheduler hold remains.
+- **Code:** `src/nvidia/src/fifo/load.rs` (`hbm_runlist_mask`, `pause_hbm_runlists`),
+  `src/nvidia/kernel/pmu_bringup.rs` (`pause_hbm_pfifo_sched`, `restore_hbm_pfifo_sched`).
 - **Status:** intentional group pause; this alone does not establish FB idle.
 
 ### SD-74 — GV100 class 0x28 polling membership comes from the ROM
