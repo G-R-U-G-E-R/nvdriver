@@ -306,6 +306,51 @@ fn runlist_count(records: &[EngineRecord]) -> Result<u32, NvStatus> {
     Ok(count + 1)
 }
 
+/// SD-131: `_nv027770rm` walks engines, `_nv028277rm` changes the bit
+/// selected by KernelFifo+1b8. Multiple engines may share one owner. The
+/// number of table records (including SOFTWARE) is not a register width.
+/// Refuse incomplete, sparse and out-of-range maps for an HBM pause.
+pub fn hbm_runlist_mask(records: &[EngineRecord]) -> Option<u32> {
+    let engines = hardware_engine_count(records).ok()?;
+    let mut mask = 0u32;
+    for i in 0..engines {
+        let row = translate(records, Selector::Index(i as u32), Column::RUNLIST).ok()?;
+        if row.non_host_specific || row.value >= 16 {
+            return None;
+        }
+        mask |= 1 << row.value;
+    }
+    (mask != 0 && mask & (mask + 1) == 0).then_some(mask)
+}
+
+/// Called under the node and register locks. Record newly owned bits before
+/// verification, so a failed readback cannot lose the restore obligation.
+pub fn pause_hbm_runlists(
+    io: &mut impl RegisterIo,
+    mask: u32,
+    retain: impl FnOnce(u32),
+) -> (Option<u32>, bool) {
+    use crate::gpu::bar0_poll::is_pri_fault_word;
+    if mask == 0 || mask > u32::from(u16::MAX) {
+        return (None, false);
+    }
+    let saved = io
+        .read32(SCHEDULING_DISABLE)
+        .ok()
+        .filter(|&v| !is_pri_fault_word(v));
+    let Some(prev) = saved else {
+        return (None, false);
+    };
+    let paused = prev | mask;
+    if is_pri_fault_word(paused)
+        || (paused != prev && io.write32(SCHEDULING_DISABLE, paused).is_err())
+    {
+        return (saved, false);
+    }
+    retain(mask & !prev);
+    (saved, io.read32(SCHEDULING_DISABLE) == Ok(paused))
+}
+
 fn restricted<S: Services>(services: &mut S, gpu: &GpuFlags, runlist: u32) -> Result<(), NvStatus> {
     if gpu.policy_applies() && services.restricted(runlist)? {
         return Err(NvStatus::NOT_SUPPORTED);
