@@ -636,6 +636,51 @@ fn submit_rejects_unsupported_descriptor_before_acquiring_lpwr() {
 }
 
 #[test]
+fn hbm_pause_requires_every_owner_and_retains_only_its_bits() {
+    for (mask, readback, ok) in [
+        (0xffff, 0x1fff, false), // failed 03:00.0 boot
+        (0x1fff, 0x1fff, true),
+        (0x1fff, 0x0fff, false),
+        (0x1fff, 0x1ffe, false),
+        (0x1fff, u32::MAX, false),
+    ] {
+        let mut model = Model::new();
+        model.reads.insert(SCHEDULING_DISABLE, vec![0x40, readback]);
+        let mut owned = None;
+        assert_eq!(
+            pause_hbm_runlists(&mut model, mask, |bits| owned = Some(bits)),
+            (Some(0x40), ok)
+        );
+        assert_eq!(owned, Some(mask & !0x40));
+        assert_eq!(model.events[1], format!("w:2630:{mask:x}"));
+    }
+}
+
+#[test]
+fn hbm_runlists_use_hardware_ids_and_refuse_incomplete_tables() {
+    let engine = |id: u32| {
+        let mut b = [0; 100];
+        b[12..16].copy_from_slice(&id.to_le_bytes());
+        b[48] = 1;
+        EngineRecord::from_bytes(&b).unwrap()
+    };
+    let mut sw = [0; 100];
+    sw[..4].copy_from_slice(&0x95a6_f500u32.to_le_bytes());
+    let software = EngineRecord::from_bytes(&sw).unwrap();
+    let mut records: Vec<_> = (0..13).rev().map(engine).collect();
+    records.extend([engine(0), engine(1)]);
+    assert_eq!(hbm_runlist_mask(&records), None);
+    records.push(software);
+    assert_eq!(hbm_runlist_mask(&records), Some(0x1fff));
+    assert_eq!(hbm_runlist_mask(&[software]), None);
+    records[1] = engine(0);
+    assert_eq!(hbm_runlist_mask(&records), None);
+    for id in [16, 32, u32::MAX] {
+        assert_eq!(hbm_runlist_mask(&[engine(0), engine(id), software]), None);
+    }
+}
+
+#[test]
 #[ignore = "requires the hash-pinned original FIFO load oracle"]
 fn compare_original_fifo_load() {
     let path = std::env::var_os("NV_RS_FIFO_LOAD_ORACLE").expect("generate the oracle first");
@@ -650,6 +695,7 @@ fn compare_original_fifo_load() {
                 records = table(rest);
                 assert_eq!(records.len(), 16);
                 assert_eq!(runlist_count(&records), Ok(13));
+                assert_eq!(hbm_runlist_mask(&records), Some(0x1fff));
             }
             "L" | "V" => {
                 let mut case = case(&records, &fields);

@@ -229,11 +229,50 @@ const NOTE_FUSE_150: u32 = 0x504d_001c;
 /// Failed to restore `NV_PFIFO_SCHED_DISABLE` (`0x2630`) after pausing it for an HBM step.
 #[cfg(not(nv_rs_edu_guest))]
 const NOTE_HBM_PFIFO_RESTORE_FAIL: u32 = 0x504d_001d;
-/// All 16 GV100 runlists (`0..=15`) in `NV_PFIFO_SCHED_DISABLE` (`0x2630`). Keeping bits
-/// `31:16` clear avoids colliding with the PCI bus-error sentinel `u32::MAX` checked by
-/// `LiveEngine::deactivate`.
 #[cfg(not(nv_rs_edu_guest))]
-const GV100_HBM_PAUSE_SCHED_MASK: u32 = 0x0000_ffff;
+use nv_rs_core::fifo::load::{hbm_runlist_mask, SCHEDULING_DISABLE};
+
+/// Caller holds the node and register locks. Record only newly paused bits,
+/// but guard every runlist until the coefficient is verified again.
+#[cfg(not(nv_rs_edu_guest))]
+fn pause_hbm_pfifo_sched(regs: &mut impl RegisterIo, gpu: u32, mask: u32) -> (Option<u32>, bool) {
+    use crate::rmapi_node as rm;
+    let existing = rm::hbm_sched_pause_mask(gpu);
+    if existing & !mask != 0 {
+        return (None, false);
+    }
+    nv_rs_core::fifo::load::pause_hbm_runlists(regs, mask, |added| {
+        if added != 0 {
+            rm::set_hbm_sched_pause_mask(gpu, existing | added);
+        }
+        rm::set_hbm_sched_guard_mask(gpu, mask);
+    })
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn drain_hbm_work(regs: &mut impl RegisterIo, max_polls: u32) -> Option<(bool, u32, bool)> {
+    let mut last = 0;
+    for _ in 0..max_polls {
+        last = regs.read32(nv_rs_core::gpu::ctxsw_dump::NV_PGRAPH_STATUS).ok()?;
+        // A lost bus precludes further register accesses, including a
+        // scheduler restore. Preserve the existing pause mask for recovery.
+        if last == u32::MAX {
+            return None;
+        }
+        if nv_rs_core::gpu::bar0_poll::is_pri_fault_word(last) {
+            return Some((false, last, true));
+        }
+        if last == 0 {
+            pmu_pmgr::reset_hw_idle_counters(regs);
+        }
+        // SAFETY: bounded polling under the register lock, no sleeping.
+        unsafe { nv_rs_os_busy_us(100) };
+        if last == 0 {
+            return Some((true, last, false));
+        }
+    }
+    Some((false, last, false))
+}
 
 #[cfg(not(nv_rs_edu_guest))]
 fn restore_hbm_pfifo_sched(
@@ -261,7 +300,7 @@ fn restore_hbm_pfifo_sched(
         if attempt > 0 {
             unsafe { nv_rs_os_busy_us(50) };
         }
-        let Ok(cur) = io.read32(0x2630) else {
+        let Ok(cur) = io.read32(SCHEDULING_DISABLE) else {
             continue;
         };
         if nv_rs_core::gpu::bar0_poll::is_pri_fault_word(cur) {
@@ -273,8 +312,8 @@ fn restore_hbm_pfifo_sched(
             break;
         }
         let want = cur & !still_set;
-        if io.write32(0x2630, want).is_ok() {
-            if let Ok(after) = io.read32(0x2630) {
+        if io.write32(SCHEDULING_DISABLE, want).is_ok() {
+            if let Ok(after) = io.read32(SCHEDULING_DISABLE) {
                 if !nv_rs_core::gpu::bar0_poll::is_pri_fault_word(after) {
                     // Retain only HBM-owned bits that actually remained set in hardware.
                     remaining &= after;
@@ -3059,6 +3098,7 @@ fn run_runtime_engines(
                                 // through `tick_aux` for the remainder of `run_runtime_engines`.
                                 let tick_aux: &mut TickAux =
                                     unsafe { (*io.parts.persist.as_ptr()).tick_aux.assume_init_mut() };
+                                let hbm_mask = hbm_runlist_mask(io.parts.records).unwrap_or(0);
                                 let mut on_tick = |regs: &mut LockedGpuRegisters| {
                                     let this_gpu_id = unsafe { nv_rs_pci_gpu_id(regs.pci_token()) };
                                     let (gpc_lock, cur_lock_epoch) =
@@ -3504,7 +3544,7 @@ fn run_runtime_engines(
                                         unsafe { nv_rs_rmapi_node_unlock() };
                                     }
                                     // Hold RMAPI admission (`nv_rs_rmapi_node_trylock`) and pause
-                                    // all 16 GV100 runlists in `NV_PFIFO_SCHED_DISABLE` (`0x2630`)
+                                    // every discovered runlist in `NV_PFIFO_SCHED_DISABLE` (`0x2630`)
                                     // across the survey + PLL write + lock + readback window so
                                     // neither RMAPI work nor direct userspace doorbells can start
                                     // VRAM traffic while `HBMPLL_COEFF_MC` is being reprogrammed.
@@ -3557,48 +3597,7 @@ fn run_runtime_engines(
                                             }
                                             None
                                         } else {
-                                            let existing_owned =
-                                                crate::rmapi_node::hbm_sched_pause_mask(
-                                                    this_gpu_id,
-                                                );
-                                            let saved_sched = regs
-                                                .read32(0x2630)
-                                                .ok()
-                                                .filter(|&v| {
-                                                    !nv_rs_core::gpu::bar0_poll::is_pri_fault_word(
-                                                        v,
-                                                    )
-                                                });
-                                            let paused = if let Some(prev) = saved_sched {
-                                                let added_bits =
-                                                    GV100_HBM_PAUSE_SCHED_MASK & !prev;
-                                                let pause_val = prev | added_bits;
-                                                if nv_rs_core::gpu::bar0_poll::is_pri_fault_word(
-                                                    pause_val,
-                                                ) {
-                                                    false
-                                                } else if added_bits == 0 {
-                                                    crate::rmapi_node::set_hbm_sched_guard_mask(
-                                                        this_gpu_id,
-                                                        GV100_HBM_PAUSE_SCHED_MASK,
-                                                    );
-                                                    true
-                                                } else if regs.write32(0x2630, pause_val).is_ok() {
-                                                    crate::rmapi_node::set_hbm_sched_pause_mask(
-                                                        this_gpu_id,
-                                                        existing_owned | added_bits,
-                                                    );
-                                                    crate::rmapi_node::set_hbm_sched_guard_mask(
-                                                        this_gpu_id,
-                                                        GV100_HBM_PAUSE_SCHED_MASK,
-                                                    );
-                                                    regs.read32(0x2630) == Ok(pause_val)
-                                                } else {
-                                                    false
-                                                }
-                                            } else {
-                                                false
-                                            };
+                                            let (saved_sched, paused) = pause_hbm_pfifo_sched(regs, this_gpu_id, hbm_mask);
                                             let mut last_pgraph_status = 0u32;
                                             let mut pgraph_read_failed = false;
                                             let drained = if paused && active_quiesce {
@@ -3613,32 +3612,9 @@ fn run_runtime_engines(
                                                     } else {
                                                         500
                                                     };
-                                                let mut ok = false;
-                                                for _ in 0..max_polls {
-                                                    let Ok(st) = regs.read32(
-                                                        nv_rs_core::gpu::ctxsw_dump::NV_PGRAPH_STATUS,
-                                                    ) else {
-                                                        last_pgraph_status = u32::MAX;
-                                                        pgraph_read_failed = true;
-                                                        break;
-                                                    };
-                                                    last_pgraph_status = st;
-                                                    if nv_rs_core::gpu::bar0_poll::is_pri_fault_word(
-                                                        st,
-                                                    ) {
-                                                        pgraph_read_failed = true;
-                                                        break;
-                                                    }
-                                                    if st == 0 {
-                                                        ok = true;
-                                                        break;
-                                                    }
-                                                    unsafe { nv_rs_os_busy_us(100) };
-                                                }
-                                                if ok {
-                                                    pmu_pmgr::reset_hw_idle_counters(regs);
-                                                    unsafe { nv_rs_os_busy_us(100) };
-                                                }
+                                                let ok;
+                                                (ok, last_pgraph_status, pgraph_read_failed) =
+                                                    drain_hbm_work(regs, max_polls).unwrap_or((false, u32::MAX, true));
                                                 ok
                                             } else {
                                                 paused
@@ -3699,7 +3675,7 @@ fn run_runtime_engines(
                                                 this_gpu_id,
                                                 clock_unknown,
                                             );
-                                            if !clock_unknown {
+                                            if !clock_unknown && last_pgraph_status != u32::MAX {
                                                 restore_hbm_pfifo_sched(
                                                     regs,
                                                     pci_token,
