@@ -53,10 +53,14 @@ stop tuning. Drivers without these switches retain the standard policy.
   or less. A new client or missing telemetry interrupts the wait.
 - The default state file is `/var/lib/nvdriver/profiles-sxm2.conf`. Keep
   explicit `--state-file` or `NVDRIVER_TUNE_STATE` paths distinct between
-  modes. Rail commands lock the shared `/var/lib/nvdriver` directory before
+  modes. Rail commands lock the private `/var/lib/nvdriver/.rail-owner`
+  directory (0700, owned by the service user) before
   their individual profile locks, including with a custom state file. Use the
   same directory mount for all instances. Restart `watch` after changing
-  driver mode or losing kernel-log coverage. A live SM fault on the lowest
+  driver mode or losing kernel-log coverage. A bounded batch with more
+  readable messages defers certification; watch retains its cursor and
+  retries outstanding demotions before exiting on actual coverage loss.
+  A live SM fault on the lowest
   Rail rung revokes certification and explicitly requests boot P0 (NDIV
   parameter 0); this does not certify the boot clock as fault-free.
 

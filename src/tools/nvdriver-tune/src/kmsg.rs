@@ -168,6 +168,7 @@ pub fn parse_kmsg_line(raw: &str) -> Option<FaultEvent> {
 pub struct KmsgTail {
     file: File,
     gap: bool,
+    deferred: bool,
 }
 
 impl KmsgTail {
@@ -177,7 +178,11 @@ impl KmsgTail {
             .custom_flags(O_NONBLOCK)
             .open("/dev/kmsg")?;
         file.seek(SeekFrom::End(0))?;
-        Ok(Self { file, gap: false })
+        Ok(Self {
+            file,
+            gap: false,
+            deferred: false,
+        })
     }
 
     /// Once the reader loses coverage, later reads cannot fill the gap.
@@ -185,17 +190,29 @@ impl KmsgTail {
         !self.gap
     }
 
-    /// Drains all currently queued `/dev/kmsg` records without blocking.
-    pub fn drain_events(&mut self) -> Vec<FaultEvent> {
-        Self::drain(&mut self.file, &mut self.gap)
+    pub fn deferred(&self) -> bool {
+        self.deferred
     }
 
-    fn drain(reader: &mut impl Read, gap: &mut bool) -> Vec<FaultEvent> {
+    pub fn caught_up(&self) -> bool {
+        self.continuous() && !self.deferred
+    }
+
+    /// Drains all currently queued `/dev/kmsg` records without blocking.
+    pub fn drain_events(&mut self) -> Vec<FaultEvent> {
+        Self::drain(&mut self.file, &mut self.gap, &mut self.deferred)
+    }
+
+    fn drain(reader: &mut impl Read, gap: &mut bool, deferred: &mut bool) -> Vec<FaultEvent> {
+        *deferred = false;
         let mut events = Vec::new();
         let mut buf = [0u8; 8192];
         for _ in 0..256 {
             match reader.read(&mut buf) {
-                Ok(0) => break,
+                Ok(0) => {
+                    *gap = true;
+                    return events;
+                }
                 Ok(n) => {
                     if let Ok(line) = std::str::from_utf8(&buf[..n]) {
                         if let Some(ev) = parse_kmsg_line(line) {
@@ -213,12 +230,15 @@ impl KmsgTail {
                     *gap = true;
                     continue;
                 }
-                Err(_) => break,
+                Err(_) => {
+                    *gap = true;
+                    return events;
+                }
             }
         }
-        // EOF, an I/O error or a backlog beyond our bounded drain means
-        // we did not reach a clean non-blocking end of the stream.
-        *gap = true;
+        // The budget is exhausted, not the stream. Keep this cursor for
+        // the next watch pass; a probe cannot certify until WouldBlock.
+        *deferred = true;
         events
     }
 }
@@ -240,15 +260,19 @@ mod tests {
             }
         }
         let mut gap = false;
-        KmsgTail::drain(&mut Stream(vec![]), &mut gap);
+        let mut deferred = false;
+        KmsgTail::drain(&mut Stream(vec![]), &mut gap, &mut deferred);
         assert!(!gap);
         let mut stream = Stream(vec![
             Ok(b"3,10,5,-;NVRM: Xid (PCI:0000:03:00.0): 13, test"),
             Err(io::Error::from_raw_os_error(32)),
         ]);
-        assert_eq!(KmsgTail::drain(&mut stream, &mut gap).len(), 1);
+        assert_eq!(
+            KmsgTail::drain(&mut stream, &mut gap, &mut deferred).len(),
+            1
+        );
         assert!(gap);
-        KmsgTail::drain(&mut stream, &mut gap);
+        KmsgTail::drain(&mut stream, &mut gap, &mut deferred);
         assert!(gap);
         for read in [
             Err(io::Error::other("lost")),
@@ -256,9 +280,23 @@ mod tests {
             Ok(&b"\xff"[..]),
         ] {
             let mut lost = false;
-            KmsgTail::drain(&mut Stream(vec![read]), &mut lost);
+            KmsgTail::drain(&mut Stream(vec![read]), &mut lost, &mut deferred);
             assert!(lost);
         }
+        let mut backlog = Stream(vec![Ok(
+            b"3,257,5,-;NVRM: Xid (PCI:0000:03:00.0): 13, test",
+        )]);
+        backlog
+            .0
+            .extend((0..256).map(|_| Ok(&b"3,1,1,-;normal"[..])));
+        let mut lost = false;
+        assert!(KmsgTail::drain(&mut backlog, &mut lost, &mut deferred).is_empty());
+        assert!(deferred && !lost);
+        assert_eq!(
+            KmsgTail::drain(&mut backlog, &mut lost, &mut deferred).len(),
+            1
+        );
+        assert!(!deferred && !lost);
     }
 
     #[test]

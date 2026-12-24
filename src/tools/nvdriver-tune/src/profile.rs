@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -1294,15 +1295,32 @@ pub struct StateLock {
 }
 
 impl StateLock {
-    /// Rail clocks are shared even when the profile stores are not. Lock a
-    /// stable directory inode first, never a profile replaced by rename.
+    /// Rail clocks are shared even when the profile stores are not. A
+    /// private directory cannot be replaced by an atomic profile rename.
     pub(crate) fn rail_owner() -> io::Result<Self> {
         Self::owner_in(Path::new(SXM2_STATE_PATH).parent().unwrap())
     }
 
     fn owner_in(dir: &Path) -> io::Result<Self> {
-        fs::create_dir_all(dir)?;
-        Self::lock(File::open(dir)?)
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o755)
+            .create(dir)?;
+        let uid = fs::metadata("/proc/self")?.uid();
+        let parent = fs::symlink_metadata(dir)?;
+        if !parent.is_dir() || parent.uid() != uid || parent.mode() & 0o022 != 0 {
+            return Err(io::Error::other("unsafe Rail state directory"));
+        }
+        let path = dir.join(".rail-owner");
+        match fs::DirBuilder::new().mode(0o700).create(&path) {
+            Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e),
+            _ => {}
+        }
+        let meta = fs::symlink_metadata(&path)?;
+        if !meta.is_dir() || meta.uid() != uid || meta.mode() & 0o077 != 0 {
+            return Err(io::Error::other("unsafe Rail owner lock"));
+        }
+        Self::lock(File::open(path)?)
     }
 
     pub fn acquire(state_path: &Path) -> io::Result<Self> {
@@ -1315,6 +1333,7 @@ impl StateLock {
         lock_os.push(".lock");
         let file = OpenOptions::new()
             .create(true)
+            .mode(0o600)
             .read(true)
             .write(true)
             .truncate(false)
@@ -1355,17 +1374,21 @@ mod tests {
     #[test]
     fn independent_profile_files_share_the_rail_owner_lock() {
         let dir = std::env::temp_dir().join(format!("rail-lock-{}", sys::current_pid()));
-        fs::create_dir(&dir).unwrap();
+        fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
         let owner = StateLock::owner_in(&dir).unwrap();
         let first = StateLock::acquire(&dir.join("first")).unwrap();
         let second = StateLock::acquire(&dir.join("second")).unwrap();
-        let contender = File::open(&dir).unwrap();
+        let contender = File::open(dir.join(".rail-owner")).unwrap();
+        assert_eq!(contender.metadata().unwrap().mode() & 0o077, 0);
         assert!(contender.try_lock().is_err());
         drop((first, second));
         assert!(contender.try_lock().is_err());
         drop(owner);
         contender.try_lock().unwrap();
         drop(contender);
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dir.join(".rail-owner"), fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(StateLock::owner_in(&dir).is_err());
         fs::remove_dir_all(dir).unwrap();
     }
 

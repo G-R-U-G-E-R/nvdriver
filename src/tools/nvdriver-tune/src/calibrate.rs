@@ -437,8 +437,7 @@ impl LinuxBackend {
             None
         };
         let ecc = if rail {
-            if self.ensure_kmsg().is_err() || !self.kmsg.as_ref().is_some_and(KmsgTail::continuous)
-            {
+            if self.ensure_kmsg().is_err() || !self.kmsg.as_ref().is_some_and(KmsgTail::caught_up) {
                 return ProbeOutcome::Unavailable;
             }
             let Some(nvml) = bench::NvmlApi::open() else {
@@ -517,7 +516,7 @@ impl LinuxBackend {
             if let Some(reason) = self.check_gpu_fault(&bdf, domain, multi_gv100) {
                 return ProbeOutcome::Failed { reason };
             }
-            if !self.kmsg.as_ref().is_some_and(KmsgTail::continuous) {
+            if !self.kmsg.as_ref().is_some_and(KmsgTail::caught_up) {
                 return ProbeOutcome::SetupError {
                     reason: "incomplete /dev/kmsg coverage".into(),
                 };
@@ -2643,6 +2642,19 @@ fn persist_and_apply_demotion<B: TuneBackend>(
     bdf: &str,
     next_ndiv: u16,
 ) -> io::Result<FaultApplyOutcome> {
+    // Use the target selected by the demotion itself. No fallible owner
+    // lookup after commit may turn a delivery retry into a second fault.
+    let target = if next_ndiv > 0 {
+        RestoreTarget::Set(next_ndiv)
+    } else if domain == ClockDomain::Gpc {
+        store
+            .profiles
+            .get(gpu_id)
+            .and_then(|p| p.pending_restore_gpc)
+            .unwrap_or(RestoreTarget::Remove)
+    } else {
+        RestoreTarget::Remove
+    };
     if let Some(prof) = store.profiles.get_mut(gpu_id) {
         match domain {
             ClockDomain::Hbm => prof.pending_sync_hbm = true,
@@ -2660,13 +2672,6 @@ fn persist_and_apply_demotion<B: TuneBackend>(
     }
     // Once saved durably, a sysfs failure returns `DurablePendingSync` so the watcher retries
     // sysfs synchronization of this target instead of re-interpreting the event a second time.
-    let target = if next_ndiv > 0
-        || (domain == ClockDomain::Gpc && backend.clock_mode()? == ClockMode::Sxm2Rail)
-    {
-        RestoreTarget::Set(next_ndiv)
-    } else {
-        RestoreTarget::Remove
-    };
     if let Err(e) = update_single_gpu_param(backend, param, bdf, target, false) {
         return Ok(FaultApplyOutcome::DurablePendingSync(e));
     }
@@ -3080,7 +3085,11 @@ pub fn watch_in_mode(
                 exhausted.join(", ")
             )));
         }
-        if last_cal_attempt.elapsed() >= cal_interval {
+        let rail_watch = initial_mode == ClockMode::Sxm2Rail && !dry_run;
+        let caught_up = !rail_watch || backend.kmsg.as_ref().is_some_and(KmsgTail::caught_up);
+        if (!rail_watch || (caught_up && retry_events.is_empty() && !needs_sysfs_resync))
+            && last_cal_attempt.elapsed() >= cal_interval
+        {
             if let Some(store) = dry_store.as_mut() {
                 let _ = calibrate_gpus(&mut backend, store, None, filter_gpu, false)?;
             } else {
@@ -3129,9 +3138,15 @@ pub fn watch_in_mode(
             }
         }
 
-        if initial_mode == ClockMode::Sxm2Rail
-            && !dry_run
-            && !backend.kmsg.as_ref().is_some_and(KmsgTail::continuous)
+        // The service opens at SEEK_END on restart. Never intentionally
+        // discard a readable backlog or a fault still awaiting commit.
+        if rail_watch
+            && can_restart_after_gap(
+                backend.kmsg.as_ref().is_some_and(KmsgTail::continuous),
+                backend.kmsg.as_ref().is_some_and(KmsgTail::deferred),
+                &retry_events,
+                needs_sysfs_resync,
+            )
         {
             return Err(io::Error::other(
                 "lost /dev/kmsg coverage; restart nvdriver-tune",
@@ -3139,6 +3154,15 @@ pub fn watch_in_mode(
         }
         thread::sleep(Duration::from_secs(1));
     }
+}
+
+fn can_restart_after_gap(
+    continuous: bool,
+    deferred: bool,
+    queue: &VecDeque<BoundFaultEvent>,
+    needs_sync: bool,
+) -> bool {
+    !continuous && !deferred && queue.is_empty() && !needs_sync
 }
 
 #[cfg(test)]
@@ -4047,6 +4071,41 @@ mod tests {
         );
 
         let _ = std::fs::remove_file(&tmp_state);
+    }
+
+    #[test]
+    fn coverage_loss_waits_for_bound_fault_and_pending_delivery() {
+        let bdf = "0000:03:00.0";
+        let mut b = MockBackend::with_v100(bdf, 33, 74, 172);
+        b.mode = ClockMode::Sxm2Rail;
+        let mut store = ProfileStore::new();
+        let id = b.gpus[0].id.clone();
+        let mut queue = VecDeque::new();
+        let mut sync = false;
+        b.kmsg.push(FaultEvent {
+            bdf: Some(bdf.into()),
+            gpu_id: None,
+            kmsg_ts_us: None,
+            kind: FaultKind::SmFault { xid: 13 },
+        });
+        drain_and_stamp_faults(&mut b, &store, &mut queue, None);
+        let dir = std::env::temp_dir().join(format!("rail-retry-{}", sys::current_pid()));
+        std::fs::create_dir(&dir).unwrap();
+        // A directory cannot be replaced by the profile rename.
+        process_retry_events(&mut b, &mut store, Some(&dir), &mut queue, &mut sync, None);
+        assert_eq!(queue.len(), 1);
+        assert!(!can_restart_after_gap(false, false, &queue, sync));
+        std::fs::remove_dir(dir).unwrap();
+        let mut reloaded = ProfileStore::new();
+        b.fail_next_write = Some(("v100_p0_gpc_ndiv_map".into(), true));
+        process_retry_events(&mut b, &mut reloaded, None, &mut queue, &mut sync, None);
+        assert!(sync && queue.is_empty());
+        assert!(!can_restart_after_gap(false, false, &queue, sync));
+        process_retry_events(&mut b, &mut reloaded, None, &mut queue, &mut sync, None);
+        assert_eq!(reloaded.profiles[&id].demotions, 1);
+        assert!(!can_restart_after_gap(false, true, &queue, sync));
+        assert!(!can_restart_after_gap(true, false, &queue, sync));
+        assert!(can_restart_after_gap(false, false, &queue, sync));
     }
 
     #[test]
