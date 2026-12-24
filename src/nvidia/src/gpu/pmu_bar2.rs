@@ -804,6 +804,9 @@ impl Space {
             .position(|range| range.is_some_and(|range| range.va == va))
             .ok_or(NvStatus::INVALID_ARGUMENT)?;
         let range = self.ranges[slot].ok_or(NvStatus::INVALID_ARGUMENT)?;
+        // Even a failed first clear can invalidate PTEs. Keep the range for
+        // a teardown retry, but stop serving logger VAs or new placements.
+        self.removed = true;
         // The surface is the first VA range. Revoke before any removal I/O
         // so a partially failed unmap cannot leave a usable host claim.
         if va == VA_START {
@@ -851,7 +854,6 @@ impl Space {
             }
         }
         self.ranges[slot] = None;
-        self.removed = true;
         if self.in_use() {
             bar2_setup::flush_page_read(io, plan).map_err(status)?;
             self.invalidate(io)?;
