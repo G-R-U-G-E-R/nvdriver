@@ -437,7 +437,8 @@ impl LinuxBackend {
             None
         };
         let ecc = if rail {
-            if self.ensure_kmsg().is_err() {
+            if self.ensure_kmsg().is_err() || !self.kmsg.as_ref().is_some_and(KmsgTail::continuous)
+            {
                 return ProbeOutcome::Unavailable;
             }
             let Some(nvml) = bench::NvmlApi::open() else {
@@ -478,7 +479,10 @@ impl LinuxBackend {
             && matches!(
                 (&domain, &outcome),
                 (ClockDomain::Hbm, ProbeOutcome::Passed { .. })
-                    | (ClockDomain::Gpc, ProbeOutcome::ClockNotApplied { .. })
+                    | (
+                        ClockDomain::Gpc,
+                        ProbeOutcome::ClockNotApplied { .. } | ProbeOutcome::Failed { .. }
+                    )
             )
             && !settle_probe_util(
                 || {
@@ -490,7 +494,12 @@ impl LinuxBackend {
                 || thread::sleep(Duration::from_millis(100)),
             )
         {
-            return ProbeOutcome::YieldedBusy;
+            // A completed fault must still be recorded if another client
+            // arrives during settling. The next rung has its own idle gate.
+            return match outcome {
+                ProbeOutcome::Failed { .. } => outcome,
+                _ => ProbeOutcome::YieldedBusy,
+            };
         }
         if matches!(outcome, ProbeOutcome::Passed { .. })
             && ecc.is_some_and(|nvml| !nvml.ecc_clean(&bdf))
@@ -498,6 +507,21 @@ impl LinuxBackend {
             return ProbeOutcome::SetupError {
                 reason: "missing or nonzero final ECC counters".into(),
             };
+        }
+        if rail
+            && matches!(
+                outcome,
+                ProbeOutcome::Passed { .. } | ProbeOutcome::ClockNotApplied { .. }
+            )
+        {
+            if let Some(reason) = self.check_gpu_fault(&bdf, domain, multi_gv100) {
+                return ProbeOutcome::Failed { reason };
+            }
+            if !self.kmsg.as_ref().is_some_and(KmsgTail::continuous) {
+                return ProbeOutcome::SetupError {
+                    reason: "incomplete /dev/kmsg coverage".into(),
+                };
+            }
         }
         outcome
     }
@@ -596,9 +620,9 @@ pub fn verify_current<B: TuneBackend>(
         ));
     }
     let sm = check("GPC", backend.probe_gpc(gpu, gpc, multi))?;
-    let (final_hbm, _) = rail_clocks(gpu, backend.read_hwmon(&gpu.bdf)).ok_or_else(sample)?;
-    if final_hbm != hbm {
-        return Err(io::Error::other("HBM changed during GPC probe"));
+    let final_clocks = rail_clocks(gpu, backend.read_hwmon(&gpu.bdf)).ok_or_else(sample)?;
+    if final_clocks != (hbm, gpc) || backend.clock_mode()? != mode {
+        return Err(io::Error::other("clocks or owner changed during GPC probe"));
     }
     println!(
         "{} verified_hbm_ndiv={hbm} verified_gpc_ndiv={gpc} hbm_gbps={bw:.1} sm_gflops={sm:.1}",
@@ -2745,14 +2769,21 @@ fn handle_fault_event_detailed_bound<B: TuneBackend>(
                     .profiles
                     .entry(gpu.id.clone())
                     .or_insert_with(|| GpuProfile::new_for_gpu(gpu));
-                prof.demote_with_gpc_ladder(mode.gpc_ladder(gpu.family, pmu_volt))
+                prof.demote_with_gpc_ladder(
+                    mode.gpc_ladder(gpu.family, pmu_volt),
+                    mode.is_rail(gpu.family),
+                )
             };
             if let Some(next) = next_opt {
-                eprintln!(
-                    "nvdriver-tune: live Xid {xid} on {} -> demoting GPC NDIV to {next} ({:.1} MHz)",
-                    gpu.bdf,
-                    gpu.family.gpc_ndiv_to_mhz(next)
-                );
+                if next == 0 && mode.is_rail(gpu.family) {
+                    eprintln!("nvdriver-tune: live Xid {xid} on {} -> no certified GPC rung, requesting boot P0", gpu.bdf);
+                } else {
+                    eprintln!(
+                        "nvdriver-tune: live Xid {xid} on {} -> demoting GPC NDIV to {next} ({:.1} MHz)",
+                        gpu.bdf,
+                        gpu.family.gpc_ndiv_to_mhz(next)
+                    );
+                }
                 return persist_and_apply_demotion(
                     backend,
                     store,
@@ -2984,13 +3015,47 @@ fn process_retry_events<B: TuneBackend>(
     }
 }
 
+fn check_owner(actual: ClockMode, expected: ClockMode) -> io::Result<()> {
+    if actual != expected {
+        return Err(io::Error::other(
+            "clock owner changed; restart nvdriver-tune",
+        ));
+    }
+    Ok(())
+}
+
+/// All real Rail CLI operations take the same owner lock before their
+/// profile lock. Check mode again after both potentially blocking waits.
+pub fn lock_operation(
+    state_path: &Path,
+    mode: ClockMode,
+) -> io::Result<(Option<StateLock>, StateLock)> {
+    let owner = (mode == ClockMode::Sxm2Rail)
+        .then(StateLock::rail_owner)
+        .transpose()?;
+    let profile = StateLock::acquire(state_path)?;
+    check_owner(ClockMode::detect(Path::new(SYSFS_PARAMS_DIR))?, mode)?;
+    Ok((owner, profile))
+}
+
 pub fn run_watch_loop(
     state_path: &Path,
     dry_run: bool,
     filter_gpu: Option<&str>,
 ) -> io::Result<()> {
+    let mode = ClockMode::detect(Path::new(SYSFS_PARAMS_DIR))?;
+    watch_in_mode(state_path, dry_run, filter_gpu, mode)
+}
+
+/// Bind the profile path chosen by the CLI to the mode used to select it.
+pub fn watch_in_mode(
+    state_path: &Path,
+    dry_run: bool,
+    filter_gpu: Option<&str>,
+    initial_mode: ClockMode,
+) -> io::Result<()> {
     let mut backend = LinuxBackend::new(dry_run);
-    let initial_mode = backend.clock_mode()?;
+    check_owner(backend.clock_mode()?, initial_mode)?;
     if !dry_run {
         backend.ensure_kmsg()?;
     }
@@ -3007,11 +3072,7 @@ pub fn run_watch_loop(
     let mut needs_sysfs_resync = false;
 
     loop {
-        if backend.clock_mode()? != initial_mode {
-            return Err(io::Error::other(
-                "clock owner changed; restart nvdriver-tune",
-            ));
-        }
+        check_owner(backend.clock_mode()?, initial_mode)?;
         let exhausted = bench::exhausted_teardown_gpus();
         if !exhausted.is_empty() {
             return Err(io::Error::other(format!(
@@ -3023,7 +3084,7 @@ pub fn run_watch_loop(
             if let Some(store) = dry_store.as_mut() {
                 let _ = calibrate_gpus(&mut backend, store, None, filter_gpu, false)?;
             } else {
-                let _lock = StateLock::acquire(state_path)?;
+                let _lock = lock_operation(state_path, initial_mode)?;
                 let mut store = ProfileStore::load(state_path)?;
                 let _ = calibrate_gpus(
                     &mut backend,
@@ -3053,7 +3114,7 @@ pub fn run_watch_loop(
                 );
             }
         } else {
-            let _lock = StateLock::acquire(state_path)?;
+            let _lock = lock_operation(state_path, initial_mode)?;
             let mut store = ProfileStore::load(state_path)?;
             drain_and_stamp_faults(&mut backend, &store, &mut retry_events, filter_gpu);
             if !retry_events.is_empty() || needs_sysfs_resync {
@@ -3068,6 +3129,14 @@ pub fn run_watch_loop(
             }
         }
 
+        if initial_mode == ClockMode::Sxm2Rail
+            && !dry_run
+            && !backend.kmsg.as_ref().is_some_and(KmsgTail::continuous)
+        {
+            return Err(io::Error::other(
+                "lost /dev/kmsg coverage; restart nvdriver-tune",
+            ));
+        }
         thread::sleep(Duration::from_secs(1));
     }
 }
@@ -3368,6 +3437,55 @@ mod tests {
     }
 
     #[test]
+    fn a_mode_change_invalidates_the_selected_profile_store() {
+        use ClockMode::{Standard, Sxm2Rail};
+        for (old, new) in [(Standard, Sxm2Rail), (Sxm2Rail, Standard)] {
+            assert!(check_owner(old, old).is_ok());
+            assert!(check_owner(new, old).is_err());
+        }
+    }
+
+    #[test]
+    fn rail_live_floor_fault_persists_boot_p0_even_if_delivery_fails() {
+        let bdf = "0000:03:00.0";
+        let param = "v100_p0_gpc_ndiv_map";
+        let mut b = MockBackend::with_v100(bdf, 33, 74, 74);
+        b.mode = ClockMode::Sxm2Rail;
+        let mut store = ProfileStore::new();
+        let id = b.gpus[0].id.clone();
+        assert_eq!(
+            calibrate_gpus(&mut b, &mut store, None, None, false)
+                .unwrap()
+                .calibrated_gpus,
+            1
+        );
+        assert_eq!(store.profiles[&id].gpc_ndiv, 74);
+        let event = FaultEvent {
+            bdf: Some(bdf.into()),
+            gpu_id: None,
+            kmsg_ts_us: None,
+            kind: FaultKind::SmFault { xid: 13 },
+        };
+        b.fail_next_write = Some((param.into(), true));
+        let path = std::env::temp_dir().join(format!("rail-floor-{}", sys::current_pid()));
+        assert!(matches!(
+            handle_fault_event_detailed(&mut b, &mut store, Some(&path), &event, None).unwrap(),
+            FaultApplyOutcome::DurablePendingSync(_)
+        ));
+        let mut loaded = ProfileStore::load(&path).unwrap();
+        let p = &loaded.profiles[&id];
+        assert_eq!(p.status, ProfileStatus::Failed);
+        assert_eq!((p.gpc_ndiv, p.gpc_min_bad_ndiv), (0, 74));
+        assert_eq!(p.pending_restore_gpc, Some(RestoreTarget::Set(0)));
+        reconcile_and_apply(&mut b, &mut loaded, Some(&path)).unwrap();
+        assert_eq!(b.maps[param].exact_value(bdf), Some(0));
+        b.maps.clear();
+        reconcile_and_apply(&mut b, &mut loaded, None).unwrap();
+        assert_eq!(b.maps[param].exact_value(bdf), Some(0));
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn rail_exhaustion_does_not_restore_auto_boost() {
         let bdf = "0000:03:00.0";
         let mut b = MockBackend::with_v100(bdf, 33, 74, 0);
@@ -3440,6 +3558,13 @@ mod tests {
                 b.probes,
                 [(ClockDomain::Hbm, ndiv), (ClockDomain::Gpc, 163)]
             );
+            b.probes.clear();
+            b.hwmon.get_mut(bdf).unwrap().gpc_clock_mhz = Some(1200);
+            b.hwmon_seq
+                .borrow_mut()
+                .insert(bdf.into(), [sample, sample].into());
+            assert!(verify_current(&mut b, bdf, false).is_err());
+            assert_eq!(b.probes.len(), 2);
             b.probes.clear();
             b.hwmon.get_mut(bdf).unwrap().mem_clock_mhz = Some(877);
             b.hwmon_seq.borrow_mut().insert(bdf.into(), [sample].into());

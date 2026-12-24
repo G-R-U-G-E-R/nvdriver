@@ -397,17 +397,17 @@ impl GpuProfile {
     /// Returns `Some(new_ndiv)` if the stored ceiling changed (`Some(0)` means no allowed rung
     /// remains and any per-BDF override should be removed).
     pub fn demote_gpc(&mut self, pmu_volt_enabled: bool) -> Option<u16> {
-        self.demote_with_gpc_ladder(self.family.gpc_ladder(pmu_volt_enabled))
+        self.demote_with_gpc_ladder(self.family.gpc_ladder(pmu_volt_enabled), false)
     }
 
-    pub(crate) fn demote_with_gpc_ladder(&mut self, ladder: &[u16]) -> Option<u16> {
+    pub(crate) fn demote_with_gpc_ladder(&mut self, ladder: &[u16], rail: bool) -> Option<u16> {
         let floor = *ladder.last()?;
         let current = if self.gpc_ndiv != 0 {
             self.gpc_ndiv
         } else {
             self.family.safe_gpc_ndiv()
         };
-        if current > floor {
+        if current > floor || rail {
             self.record_bad_gpc(current);
         }
         let candidate = GpuFamily::next_lower(ladder, current).unwrap_or(floor);
@@ -437,7 +437,11 @@ impl GpuProfile {
                     return None;
                 }
                 self.gpc_ndiv = 0;
-                self.pending_restore_gpc = Some(RestoreTarget::Remove);
+                self.pending_restore_gpc = Some(if rail {
+                    RestoreTarget::Set(0)
+                } else {
+                    RestoreTarget::Remove
+                });
                 self.status = ProfileStatus::Failed;
                 self.demotions = self.demotions.saturating_add(1);
                 self.updated_epoch = now_epoch();
@@ -1290,6 +1294,17 @@ pub struct StateLock {
 }
 
 impl StateLock {
+    /// Rail clocks are shared even when the profile stores are not. Lock a
+    /// stable directory inode first, never a profile replaced by rename.
+    pub(crate) fn rail_owner() -> io::Result<Self> {
+        Self::owner_in(Path::new(SXM2_STATE_PATH).parent().unwrap())
+    }
+
+    fn owner_in(dir: &Path) -> io::Result<Self> {
+        fs::create_dir_all(dir)?;
+        Self::lock(File::open(dir)?)
+    }
+
     pub fn acquire(state_path: &Path) -> io::Result<Self> {
         let parent = match state_path.parent() {
             Some(p) if !p.as_os_str().is_empty() => p,
@@ -1304,6 +1319,11 @@ impl StateLock {
             .write(true)
             .truncate(false)
             .open(PathBuf::from(lock_os))?;
+        Self::lock(file)
+    }
+
+    fn lock(file: File) -> io::Result<Self> {
+        // SAFETY: the owned file keeps this descriptor live until unlock.
         let rc = unsafe { sys::flock(file.as_raw_fd(), sys::LOCK_EX) };
         if rc != 0 {
             return Err(io::Error::last_os_error());
@@ -1314,6 +1334,7 @@ impl StateLock {
 
 impl Drop for StateLock {
     fn drop(&mut self) {
+        // SAFETY: the lock file is still owned until this guard is dropped.
         unsafe {
             let _ = sys::flock(self.file.as_raw_fd(), sys::LOCK_UN);
         }
@@ -1330,6 +1351,23 @@ pub fn now_epoch() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn independent_profile_files_share_the_rail_owner_lock() {
+        let dir = std::env::temp_dir().join(format!("rail-lock-{}", sys::current_pid()));
+        fs::create_dir(&dir).unwrap();
+        let owner = StateLock::owner_in(&dir).unwrap();
+        let first = StateLock::acquire(&dir.join("first")).unwrap();
+        let second = StateLock::acquire(&dir.join("second")).unwrap();
+        let contender = File::open(&dir).unwrap();
+        assert!(contender.try_lock().is_err());
+        drop((first, second));
+        assert!(contender.try_lock().is_err());
+        drop(owner);
+        contender.try_lock().unwrap();
+        drop(contender);
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     fn sample_gpu() -> DiscoveredGpu {
         DiscoveredGpu {

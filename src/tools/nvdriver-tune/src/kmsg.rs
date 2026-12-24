@@ -167,6 +167,7 @@ pub fn parse_kmsg_line(raw: &str) -> Option<FaultEvent> {
 /// Non-blocking `/dev/kmsg` tailer positioned at `SEEK_END` when opened.
 pub struct KmsgTail {
     file: File,
+    gap: bool,
 }
 
 impl KmsgTail {
@@ -175,32 +176,49 @@ impl KmsgTail {
             .read(true)
             .custom_flags(O_NONBLOCK)
             .open("/dev/kmsg")?;
-        let _ = file.seek(SeekFrom::End(0));
-        Ok(Self { file })
+        file.seek(SeekFrom::End(0))?;
+        Ok(Self { file, gap: false })
+    }
+
+    /// Once the reader loses coverage, later reads cannot fill the gap.
+    pub fn continuous(&self) -> bool {
+        !self.gap
     }
 
     /// Drains all currently queued `/dev/kmsg` records without blocking.
     pub fn drain_events(&mut self) -> Vec<FaultEvent> {
+        Self::drain(&mut self.file, &mut self.gap)
+    }
+
+    fn drain(reader: &mut impl Read, gap: &mut bool) -> Vec<FaultEvent> {
         let mut events = Vec::new();
-        let mut buf = [0u8; 4096];
+        let mut buf = [0u8; 8192];
         for _ in 0..256 {
-            match self.file.read(&mut buf) {
+            match reader.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => {
                     if let Ok(line) = std::str::from_utf8(&buf[..n]) {
                         if let Some(ev) = parse_kmsg_line(line) {
                             events.push(ev);
                         }
+                    } else {
+                        *gap = true;
                     }
                 }
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                Err(e) if e.raw_os_error() == Some(32) => {
-                    // EPIPE: ring buffer wrapped; kernel automatically advances cursor on next read.
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return events,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == io::ErrorKind::BrokenPipe => {
+                    // EPIPE advances the cursor. Preserve any subsequent faults
+                    // for watch, but never certify a probe spanning this gap.
+                    *gap = true;
                     continue;
                 }
                 Err(_) => break,
             }
         }
+        // EOF, an I/O error or a backlog beyond our bounded drain means
+        // we did not reach a clean non-blocking end of the stream.
+        *gap = true;
         events
     }
 }
@@ -208,6 +226,40 @@ impl KmsgTail {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn monitor_loss_is_sticky_and_does_not_discard_faults() {
+        struct Stream(Vec<io::Result<&'static [u8]>>);
+        impl Read for Stream {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                let mut record = self
+                    .0
+                    .pop()
+                    .unwrap_or(Err(io::ErrorKind::WouldBlock.into()))?;
+                record.read(buf)
+            }
+        }
+        let mut gap = false;
+        KmsgTail::drain(&mut Stream(vec![]), &mut gap);
+        assert!(!gap);
+        let mut stream = Stream(vec![
+            Ok(b"3,10,5,-;NVRM: Xid (PCI:0000:03:00.0): 13, test"),
+            Err(io::Error::from_raw_os_error(32)),
+        ]);
+        assert_eq!(KmsgTail::drain(&mut stream, &mut gap).len(), 1);
+        assert!(gap);
+        KmsgTail::drain(&mut stream, &mut gap);
+        assert!(gap);
+        for read in [
+            Err(io::Error::other("lost")),
+            Ok(&b""[..]),
+            Ok(&b"\xff"[..]),
+        ] {
+            let mut lost = false;
+            KmsgTail::drain(&mut Stream(vec![read]), &mut lost);
+            assert!(lost);
+        }
+    }
 
     #[test]
     fn parses_sm_ecc_xid48_and_xid13() {

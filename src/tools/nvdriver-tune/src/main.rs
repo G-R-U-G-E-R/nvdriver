@@ -6,11 +6,11 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use nvdriver_tune::calibrate::{
-    calibrate_gpus, matches_gpu_filter, reconcile_and_apply_filtered, reset_profiles,
-    run_watch_loop, verify_current, LinuxBackend, TuneBackend,
+    calibrate_gpus, lock_operation, matches_gpu_filter, reconcile_and_apply_filtered,
+    reset_profiles, verify_current, watch_in_mode, LinuxBackend, TuneBackend,
 };
 use nvdriver_tune::gpu::normalize_bdf;
-use nvdriver_tune::profile::{ProfileStore, StateLock, DEFAULT_STATE_PATH, SXM2_STATE_PATH};
+use nvdriver_tune::profile::{ProfileStore, DEFAULT_STATE_PATH, SXM2_STATE_PATH};
 use nvdriver_tune::sysfs::{ClockMode, SYSFS_PARAMS_DIR};
 
 const DEFAULT_POLICY_PATH: &str = "/etc/default/nvdriver-tune";
@@ -145,17 +145,6 @@ fn cmd_status(state_path: &Path, mode: ClockMode, filter: Option<&str>) -> ExitC
 }
 
 fn cmd_reset(state_path: &Path, filter: Option<&str>, dry_run: bool) -> ExitCode {
-    let _lock = if dry_run {
-        None
-    } else {
-        match StateLock::acquire(state_path) {
-            Ok(l) => Some(l),
-            Err(e) => {
-                eprintln!("nvdriver-tune: lock failed: {e}");
-                return ExitCode::FAILURE;
-            }
-        }
-    };
     let mut store = match ProfileStore::load(state_path) {
         Ok(s) => s,
         Err(e) => {
@@ -236,6 +225,9 @@ fn main() -> ExitCode {
 
     if auto_tune_disabled() && matches!(cmd.as_str(), "apply" | "calibrate" | "watch" | "verify") {
         eprintln!("nvdriver-tune: disabled via NVDRIVER_AUTO_TUNE=0");
+        if cmd == "verify" {
+            return ExitCode::FAILURE;
+        }
         return ExitCode::SUCCESS;
     }
 
@@ -252,19 +244,26 @@ fn main() -> ExitCode {
             ClockMode::Sxm2Rail => SXM2_STATE_PATH,
         })
     });
+    if cmd == "verify" && (filter_gpu.is_none() || force) {
+        eprintln!("nvdriver-tune: verify requires --gpu BDF|ID and rejects --force");
+        return ExitCode::from(2);
+    }
+    let _locks = if !dry_run && matches!(cmd.as_str(), "verify" | "reset" | "apply" | "calibrate") {
+        match lock_operation(&state_path, mode) {
+            Ok(locks) => Some(locks),
+            Err(e) => {
+                eprintln!("nvdriver-tune: lock failed: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        None
+    };
     match cmd.as_str() {
         "status" => cmd_status(&state_path, mode, filter_gpu.as_deref()),
         "verify" => {
-            let Some(target) = filter_gpu.as_deref().filter(|_| !force) else {
-                eprintln!("nvdriver-tune: verify requires --gpu BDF|ID and rejects --force");
-                return ExitCode::from(2);
-            };
-            let result = (|| {
-                let _lock = (!dry_run)
-                    .then(|| StateLock::acquire(&state_path))
-                    .transpose()?;
-                verify_current(&mut LinuxBackend::new(dry_run), target, dry_run)
-            })();
+            let target = filter_gpu.as_deref().expect("validated verify target");
+            let result = verify_current(&mut LinuxBackend::new(dry_run), target, dry_run);
             match result {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => {
@@ -275,17 +274,6 @@ fn main() -> ExitCode {
         }
         "reset" => cmd_reset(&state_path, filter_gpu.as_deref(), dry_run),
         "apply" => {
-            let _lock = if dry_run {
-                None
-            } else {
-                match StateLock::acquire(&state_path) {
-                    Ok(l) => Some(l),
-                    Err(e) => {
-                        eprintln!("nvdriver-tune: lock failed: {e}");
-                        return ExitCode::FAILURE;
-                    }
-                }
-            };
             let mut store = match ProfileStore::load(&state_path) {
                 Ok(s) => s,
                 Err(e) => {
@@ -315,17 +303,6 @@ fn main() -> ExitCode {
             }
         }
         "calibrate" => {
-            let _lock = if dry_run {
-                None
-            } else {
-                match StateLock::acquire(&state_path) {
-                    Ok(l) => Some(l),
-                    Err(e) => {
-                        eprintln!("nvdriver-tune: lock failed: {e}");
-                        return ExitCode::FAILURE;
-                    }
-                }
-            };
             let mut store = match ProfileStore::load(&state_path) {
                 Ok(s) => s,
                 Err(e) => {
@@ -358,7 +335,7 @@ fn main() -> ExitCode {
                 }
             }
         }
-        "watch" => match run_watch_loop(&state_path, dry_run, filter_gpu.as_deref()) {
+        "watch" => match watch_in_mode(&state_path, dry_run, filter_gpu.as_deref(), mode) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
                 eprintln!("nvdriver-tune: watch failed: {e}");

@@ -53,13 +53,20 @@ stop tuning. Drivers without these switches retain the standard policy.
   or less. A new client or missing telemetry interrupts the wait.
 - The default state file is `/var/lib/nvdriver/profiles-sxm2.conf`. Keep
   explicit `--state-file` or `NVDRIVER_TUNE_STATE` paths distinct between
-  modes. Restart `watch` after changing driver mode.
+  modes. Rail commands lock the shared `/var/lib/nvdriver` directory before
+  their individual profile locks, including with a custom state file. Use the
+  same directory mount for all instances. Restart `watch` after changing
+  driver mode or losing kernel-log coverage. A live SM fault on the lowest
+  Rail rung revokes certification and explicitly requests boot P0 (NDIV
+  parameter 0); this does not certify the boot clock as fault-free.
 
 For a manually configured GPU, `verify` tests the **current** HBM and GPC
 using the existing CUDA probes. It requires one idle GPU with a stable ID.
 It takes the tuner lock but does not apply or save a profile. `--dry-run`
 only reports the selected hardware and clock readings. A changing GPC can
-produce an inconclusive result even if the device is healthy.
+produce an inconclusive result even if the device is healthy. A disabled
+`verify` exits unsuccessfully. A kernel-log gap or a final clock mismatch
+also precludes verification.
 
 ```sh
 nvdriver-tune status --gpu 0000:03:00.0
