@@ -56,9 +56,17 @@ stop tuning. Drivers without these switches retain the standard policy.
   modes. Rail commands take a host-local read/write lock at
   `/run/nvdriver-tune/.rail-owner/owner.lock` (0600 in a private 0700
   directory) before the selected profile lock. Share `/run` across instances.
-  Restart `watch` after changing driver mode. A log gap invalidates the probe;
-  watch keeps the same cursor and waits for a new complete drain. It reports
+  Restart `watch` after changing driver mode. A log gap revokes the selected
+  Rail ceilings and requests boot P0. Watch keeps the same cursor and waits
+  for a new complete drain. It reports
   sustained backlog or lost coverage at most once per minute.
+- A Rail watcher marks each selected profile `rail_watch_open` before
+  consuming faults. If interrupted (including a service stop), the next
+  watcher cannot recover unread evidence from the old cursor. It persists
+  boot P0 for those profiles before applying clocks. Inspect the GPU and
+  use explicit recalibration before trusting a higher ceiling again.
+  SM records already readable at a successful or uncertain map write
+  also require boot P0: they cannot prove the new rung failed.
 - On exhausted CUDA teardown, watch saves queued Rail SM demotions for later
   delivery, without further GPU access. It tries the profile write up to three
   times. If persistence cannot be confirmed, it exits with an explicit error

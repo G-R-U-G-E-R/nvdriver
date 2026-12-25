@@ -142,6 +142,8 @@ pub struct GpuProfile {
     pub pending_confirm_hbm_boot_id: Option<String>,
     /// True when a GPC demotion was persisted durably before sysfs application succeeded.
     pub pending_sync_gpc: bool,
+    /// Rail watch may have consumed an SM record not yet committed to disk.
+    pub rail_watch_open: bool,
     /// Old PCI BDFs whose kernel map entries must be retired after this card moved slots;
     /// each entry is retained until both HBM and GPC map retirements succeed.
     pub pending_retire_bdfs: Vec<String>,
@@ -174,6 +176,7 @@ impl GpuProfile {
             pending_confirm_hbm_baseline: 0,
             pending_confirm_hbm_boot_id: None,
             pending_sync_gpc: false,
+            rail_watch_open: false,
             pending_retire_bdfs: Vec::new(),
             demotions: 0,
             updated_epoch: now_epoch(),
@@ -743,6 +746,7 @@ impl ProfileStore {
                         pending_confirm_hbm_baseline: 0,
                         pending_confirm_hbm_boot_id: None,
                         pending_sync_gpc: false,
+                        rail_watch_open: false,
                         pending_retire_bdfs: Vec::new(),
                         demotions: 0,
                         updated_epoch: 0,
@@ -1026,6 +1030,9 @@ impl ProfileStore {
                 "pending_sync_gpc" => {
                     prof.pending_sync_gpc = parse_bool_field(val, line_no, "pending_sync_gpc")?;
                 }
+                "rail_watch_open" => {
+                    prof.rail_watch_open = parse_bool_field(val, line_no, key)?;
+                }
                 "pending_retire_bdf" | "pending_retire_bdfs" => {
                     for part in val.split(',') {
                         let b = part.trim();
@@ -1207,6 +1214,9 @@ impl ProfileStore {
             }
             if p.pending_sync_gpc {
                 out.push_str("pending_sync_gpc = true\n");
+            }
+            if p.rail_watch_open {
+                out.push_str("rail_watch_open = true\n");
             }
             if !p.pending_retire_bdfs.is_empty() {
                 out.push_str(&format!(
