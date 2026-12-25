@@ -560,6 +560,8 @@ impl PowerPolicyState {
 ///   according to `limit_mw / max_tdp_mw`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PowerCapGovernor {
+    /// A zero readback vote is a real cap, unlike the constructor sentinel.
+    zero_vote: bool,
     max_tdp_mw: u32,
     floor_ndiv: u16,
     closed_loop_cap: u16,
@@ -568,47 +570,22 @@ pub struct PowerCapGovernor {
 impl PowerCapGovernor {
     pub const fn new(max_tdp_mw: u32, floor_ndiv: u16, initial_ndiv: u16) -> Self {
         Self {
+            zero_vote: false,
             max_tdp_mw,
             floor_ndiv,
             closed_loop_cap: initial_ndiv,
         }
     }
 
-    /// One fresh sample with an independently observed clock. A lower firmware
-    /// or VF ceiling can leave the vote far above the actual frequency. If we
-    /// are over budget, step down from the lower of the two, never below the
-    /// floor supplied by the clock owner. A zero target still disables boost.
-    pub fn tick_with_readback(
-        &mut self,
-        limit_mw: u32,
-        target_ndiv: u16,
-        applied_ndiv: u16,
-        measured_mw: u32,
-    ) -> u16 {
-        if measured_mw > limit_mw && limit_mw != 0 {
-            if self.closed_loop_cap == 0 {
-                self.closed_loop_cap = target_ndiv;
-            }
-            // Zero is also tick's uninitialized sentinel. For a zero floor
-            // and zero readback, pass the floor as target so tick cannot
-            // re-seed the vote from a higher request while over budget.
-            let observed = applied_ndiv.max(self.floor_ndiv);
-            if observed == 0 {
-                return self.tick(limit_mw, 0, Some(measured_mw));
-            }
-            self.clamp_closed_loop_cap(observed);
-        }
-        self.tick(limit_mw, target_ndiv, Some(measured_mw))
-    }
-
     /// Computes the effective GPC NAFLL NDIV cap for this tick (200 ms at 5 Hz).
     pub fn tick(&mut self, limit_mw: u32, target_ndiv: u16, hw_power_mw: Option<u32>) -> u16 {
         if target_ndiv <= self.floor_ndiv || limit_mw == 0 {
+            self.zero_vote = false;
             self.closed_loop_cap = target_ndiv;
             return target_ndiv;
         }
         if let Some(mw) = hw_power_mw {
-            if self.closed_loop_cap == 0 || self.closed_loop_cap > target_ndiv {
+            if self.needs_seed() || self.closed_loop_cap > target_ndiv {
                 self.closed_loop_cap = target_ndiv;
             }
             if mw > limit_mw {
@@ -623,9 +600,11 @@ impl PowerCapGovernor {
                 let step = (headroom_mw / 15_000).clamp(2, 6) as u16;
                 self.closed_loop_cap = self.closed_loop_cap.saturating_add(step).min(target_ndiv);
             }
+            self.zero_vote &= self.closed_loop_cap == 0;
             return self.closed_loop_cap;
         }
         // Open-loop fallback when no live I2C/PMU power sensor is present.
+        self.zero_vote = false;
         if limit_mw >= self.max_tdp_mw {
             self.closed_loop_cap = target_ndiv;
             return target_ndiv;
@@ -639,6 +618,34 @@ impl PowerCapGovernor {
             .saturating_add(((ndiv_span * avail_mw) / span_mw) as u16);
         self.closed_loop_cap = cap.clamp(self.floor_ndiv, target_ndiv);
         self.closed_loop_cap
+    }
+
+    fn needs_seed(&self) -> bool {
+        self.closed_loop_cap == 0 && !self.zero_vote
+    }
+
+    /// One fresh sample with an independently observed clock. A lower firmware
+    /// or VF ceiling can leave the vote far above the actual frequency. If we
+    /// are over budget, step down from the lower of the two, never below the
+    /// floor supplied by the clock owner. A zero target still disables boost.
+    pub fn tick_with_readback(
+        &mut self,
+        limit_mw: u32,
+        target_ndiv: u16,
+        applied_ndiv: u16,
+        measured_mw: u32,
+    ) -> u16 {
+        if measured_mw > limit_mw && limit_mw != 0 {
+            if self.needs_seed() {
+                self.closed_loop_cap = target_ndiv;
+            }
+            self.clamp_closed_loop_cap(applied_ndiv.max(self.floor_ndiv));
+            self.zero_vote = self.closed_loop_cap == 0;
+        }
+        let cap = self.tick(limit_mw, target_ndiv, Some(measured_mw));
+        // The downstep itself can also reach zero from a positive readback.
+        self.zero_vote = cap == 0 && target_ndiv != 0 && limit_mw != 0;
+        cap
     }
 
     /// Returns the current closed-loop GPC NDIV ceiling enforced by the board-power governor.
@@ -1105,6 +1112,23 @@ mod tests {
             80
         );
         assert_eq!(inverted.compute_pwm_hi(50), 540);
+    }
+
+    #[test]
+    fn zero_readback_holds_then_recovers_one_step_at_a_time() {
+        for observed in [0, 3] {
+            let mut gov = PowerCapGovernor::new(300_000, 0, 172);
+            assert_eq!(gov.tick_with_readback(100_000, 172, observed, 125_754), 0);
+            assert_eq!(gov.tick_with_readback(100_000, 172, 0, 95_000), 0);
+            assert_eq!(gov.tick_with_readback(100_000, 172, 0, 90_000), 0);
+            assert_eq!(gov.tick_with_readback(100_000, 172, 0, 70_000), 2);
+            assert_eq!(gov.tick_with_readback(100_000, 172, 2, 0), 8);
+            assert_eq!(gov.tick_with_readback(100_000, 172, 0, 120_000), 0);
+            assert_eq!(gov.tick_with_readback(0, 172, 0, 95_000), 172);
+            assert_eq!(gov.tick_with_readback(100_000, 172, 0, 120_000), 0);
+            assert_eq!(gov.tick_with_readback(100_000, 0, 0, 95_000), 0);
+            assert_eq!(gov.tick_with_readback(100_000, 172, 0, 95_000), 172);
+        }
     }
 
     #[test]
