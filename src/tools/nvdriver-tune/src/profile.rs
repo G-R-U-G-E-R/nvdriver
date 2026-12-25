@@ -1295,10 +1295,9 @@ pub struct StateLock {
 }
 
 impl StateLock {
-    /// Rail clocks are shared even when the profile stores are not. A
-    /// private directory cannot be replaced by an atomic profile rename.
+    /// Rail clocks are host-local even when a profile is on network storage.
     pub(crate) fn rail_owner() -> io::Result<Self> {
-        Self::owner_in(Path::new(SXM2_STATE_PATH).parent().unwrap())
+        Self::owner_in(Path::new("/run/nvdriver-tune"))
     }
 
     fn owner_in(dir: &Path) -> io::Result<Self> {
@@ -1320,7 +1319,19 @@ impl StateLock {
         if !meta.is_dir() || meta.uid() != uid || meta.mode() & 0o077 != 0 {
             return Err(io::Error::other("unsafe Rail owner lock"));
         }
-        Self::lock(File::open(path)?)
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(0x20000) // Linux O_NOFOLLOW
+            .open(path.join("owner.lock"))?;
+        let meta = file.metadata()?;
+        if !meta.is_file() || meta.uid() != uid || meta.mode() & 0o077 != 0 || meta.nlink() != 1 {
+            return Err(io::Error::other("unsafe Rail lock file"));
+        }
+        Self::lock(file)
     }
 
     pub fn acquire(state_path: &Path) -> io::Result<Self> {
@@ -1378,7 +1389,7 @@ mod tests {
         let owner = StateLock::owner_in(&dir).unwrap();
         let first = StateLock::acquire(&dir.join("first")).unwrap();
         let second = StateLock::acquire(&dir.join("second")).unwrap();
-        let contender = File::open(dir.join(".rail-owner")).unwrap();
+        let contender = File::open(dir.join(".rail-owner/owner.lock")).unwrap();
         assert_eq!(contender.metadata().unwrap().mode() & 0o077, 0);
         assert!(contender.try_lock().is_err());
         drop((first, second));

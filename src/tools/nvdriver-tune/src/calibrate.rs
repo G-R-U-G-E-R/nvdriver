@@ -514,7 +514,9 @@ impl LinuxBackend {
             )
         {
             if let Some(reason) = self.check_gpu_fault(&bdf, domain, multi_gv100) {
-                return ProbeOutcome::Failed { reason };
+                // A late event invalidates an inconclusive trial, but is
+                // not evidence that the requested divider ever ran.
+                return late_probe_fault(outcome, reason);
             }
             if !self.kmsg.as_ref().is_some_and(KmsgTail::caught_up) {
                 return ProbeOutcome::SetupError {
@@ -523,6 +525,13 @@ impl LinuxBackend {
             }
         }
         outcome
+    }
+}
+
+fn late_probe_fault(outcome: ProbeOutcome, reason: String) -> ProbeOutcome {
+    match outcome {
+        ProbeOutcome::ClockNotApplied { .. } => ProbeOutcome::SetupError { reason },
+        _ => ProbeOutcome::Failed { reason },
     }
 }
 
@@ -2925,7 +2934,7 @@ pub fn handle_fault_event<B: TuneBackend>(
 /// across moves, never demotes a replacement occupant, and cannot reverse or corrupt a reset
 /// even if calibration later rebuilds that GPU's profile.
 struct BoundFaultEvent {
-    gpu_id: String,
+    gpu: DiscoveredGpu,
     event: FaultEvent,
     observed_reset_gen: u64,
 }
@@ -2958,7 +2967,7 @@ fn drain_and_stamp_faults<B: TuneBackend>(
                 }
                 let observed_reset_gen = store.effective_reset_gen(&gpu.id);
                 retry_events.push_back(BoundFaultEvent {
-                    gpu_id: gpu.id.clone(),
+                    gpu: gpu.clone(),
                     event,
                     observed_reset_gen,
                 });
@@ -2985,11 +2994,11 @@ fn process_retry_events<B: TuneBackend>(
         }
     }
     while let Some(item) = retry_events.pop_front() {
-        let cur_gpu_gen = store.effective_reset_gen(&item.gpu_id);
+        let cur_gpu_gen = store.effective_reset_gen(&item.gpu.id);
         if cur_gpu_gen != item.observed_reset_gen {
             eprintln!(
                 "nvdriver-tune: discarding pre-reset deferred fault for {} (gpu_reset_gen {} -> {})",
-                item.gpu_id, item.observed_reset_gen, cur_gpu_gen
+                item.gpu.id, item.observed_reset_gen, cur_gpu_gen
             );
             continue;
         }
@@ -2999,7 +3008,7 @@ fn process_retry_events<B: TuneBackend>(
             persist_path,
             &item.event,
             filter_gpu,
-            Some(&item.gpu_id),
+            Some(&item.gpu.id),
         ) {
             Ok(FaultApplyOutcome::Applied | FaultApplyOutcome::Unchanged) => {}
             Ok(FaultApplyOutcome::DurablePendingSync(e)) => {
@@ -3018,6 +3027,66 @@ fn process_retry_events<B: TuneBackend>(
             }
         }
     }
+}
+
+/// CUDA teardown has exhausted its retries. Commit already-bound Rail SM
+/// faults as pending delivery without opening a device or writing sysfs.
+/// The caller holds the mode and profile locks. Reload once, compute the
+/// decision once, then retry only persistence (never the demotion).
+fn commit_before_exit(
+    path: &Path,
+    queue: &VecDeque<BoundFaultEvent>,
+    locks: &ManualOverrides,
+    boot: Option<&str>,
+) -> io::Result<()> {
+    let mut store = ProfileStore::load(path)?;
+    let mut dirty = false;
+    for item in queue {
+        let gpu = &item.gpu;
+        if gpu.family != GpuFamily::Gv100
+            || !matches!(item.event.kind, FaultKind::SmFault { .. })
+            || store.effective_reset_gen(&gpu.id) != item.observed_reset_gen
+            || is_fault_before_reset(&store, &gpu.id, &item.event, boot)
+            || locks.is_locked(
+                Some("v100_p0_gpc_ndiv"),
+                gpu.family.gpc_map_param(),
+                &gpu.bdf,
+            )
+        {
+            continue;
+        }
+        let p = store
+            .profiles
+            .entry(gpu.id.clone())
+            .or_insert_with(|| GpuProfile::new_for_gpu(gpu));
+        if p.demote_with_gpc_ladder(ClockMode::Sxm2Rail.gpc_ladder(gpu.family, false), true)
+            .is_some()
+        {
+            p.pending_sync_gpc = true;
+            dirty = true;
+        }
+    }
+    if !dirty {
+        return Ok(());
+    }
+    for attempt in 1..=3 {
+        match store.save_atomic_classified(path) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.committed_rename => {
+                // The new state is visible. Retry only the directory sync.
+                let parent = path
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or(Path::new("."));
+                return std::fs::File::open(parent)?.sync_all().map_err(|err| {
+                    io::Error::other(format!("profile committed but sync failed: {err}"))
+                });
+            }
+            Err(e) if attempt == 3 => return Err(e.io_error),
+            Err(_) => thread::sleep(Duration::from_millis(100)),
+        }
+    }
+    unreachable!()
 }
 
 fn check_owner(actual: ClockMode, expected: ClockMode) -> io::Result<()> {
@@ -3075,17 +3144,32 @@ pub fn watch_in_mode(
     let cal_interval = Duration::from_secs(30);
     let mut retry_events: VecDeque<BoundFaultEvent> = VecDeque::new();
     let mut needs_sysfs_resync = false;
+    let mut last_warning = None::<Instant>;
+    let rail_watch = initial_mode == ClockMode::Sxm2Rail && !dry_run;
 
     loop {
         check_owner(backend.clock_mode()?, initial_mode)?;
         let exhausted = bench::exhausted_teardown_gpus();
         if !exhausted.is_empty() {
+            if rail_watch && !retry_events.is_empty() {
+                let saved = lock_operation(state_path, initial_mode).and_then(|_locks| {
+                    commit_before_exit(
+                        state_path,
+                        &retry_events,
+                        &backend.manual_overrides(),
+                        backend.current_boot_id().as_deref(),
+                    )
+                });
+                if let Err(e) = saved {
+                    let ids: BTreeSet<_> = retry_events.iter().map(|item| &item.gpu.id).collect();
+                    return Err(io::Error::other(format!("CUDA teardown exhausted on {exhausted:?}; cannot confirm pending fault persistence for {ids:?}: {e}; inspect the profiles before reuse")));
+                }
+            }
             return Err(io::Error::other(format!(
                 "unconfirmed CUDA context teardown exhausted retries on {}; exiting so service can restart cleanly",
                 exhausted.join(", ")
             )));
         }
-        let rail_watch = initial_mode == ClockMode::Sxm2Rail && !dry_run;
         let caught_up = !rail_watch || backend.kmsg.as_ref().is_some_and(KmsgTail::caught_up);
         if (!rail_watch || (caught_up && retry_events.is_empty() && !needs_sysfs_resync))
             && last_cal_attempt.elapsed() >= cal_interval
@@ -3138,31 +3222,30 @@ pub fn watch_in_mode(
             }
         }
 
-        // The service opens at SEEK_END on restart. Never intentionally
-        // discard a readable backlog or a fault still awaiting commit.
-        if rail_watch
-            && can_restart_after_gap(
-                backend.kmsg.as_ref().is_some_and(KmsgTail::continuous),
-                backend.kmsg.as_ref().is_some_and(KmsgTail::deferred),
-                &retry_events,
-                needs_sysfs_resync,
-            )
-        {
-            return Err(io::Error::other(
-                "lost /dev/kmsg coverage; restart nvdriver-tune",
-            ));
+        if rail_watch {
+            let tail = backend
+                .kmsg
+                .as_mut()
+                .ok_or_else(|| io::Error::other("missing /dev/kmsg"))?;
+            if !tail.caught_up()
+                && last_warning.is_none_or(|t| t.elapsed() >= Duration::from_secs(60))
+            {
+                eprintln!(
+                    "nvdriver-tune: Rail calibration paused: kernel log {}",
+                    if tail.continuous() {
+                        "backlog"
+                    } else {
+                        "coverage lost"
+                    }
+                );
+                last_warning = Some(Instant::now());
+            }
+            if !tail.continuous() {
+                tail.start_watch_interval();
+            }
         }
         thread::sleep(Duration::from_secs(1));
     }
-}
-
-fn can_restart_after_gap(
-    continuous: bool,
-    deferred: bool,
-    queue: &VecDeque<BoundFaultEvent>,
-    needs_sync: bool,
-) -> bool {
-    !continuous && !deferred && queue.is_empty() && !needs_sync
 }
 
 #[cfg(test)]
@@ -4074,7 +4157,23 @@ mod tests {
     }
 
     #[test]
-    fn coverage_loss_waits_for_bound_fault_and_pending_delivery() {
+    fn late_fault_does_not_certify_or_blacklist_an_unobserved_rung() {
+        let missed = ProbeOutcome::ClockNotApplied {
+            requested_mhz: 1290.0,
+            observed_mhz: Some(1215),
+        };
+        assert!(matches!(
+            late_probe_fault(missed, "Xid".into()),
+            ProbeOutcome::SetupError { .. }
+        ));
+        assert!(matches!(
+            late_probe_fault(ProbeOutcome::Passed { metric: 1.0 }, "Xid".into()),
+            ProbeOutcome::Failed { .. }
+        ));
+    }
+
+    #[test]
+    fn teardown_commits_a_queued_rail_fault_without_live_delivery() {
         let bdf = "0000:03:00.0";
         let mut b = MockBackend::with_v100(bdf, 33, 74, 172);
         b.mode = ClockMode::Sxm2Rail;
@@ -4094,18 +4193,23 @@ mod tests {
         // A directory cannot be replaced by the profile rename.
         process_retry_events(&mut b, &mut store, Some(&dir), &mut queue, &mut sync, None);
         assert_eq!(queue.len(), 1);
-        assert!(!can_restart_after_gap(false, false, &queue, sync));
-        std::fs::remove_dir(dir).unwrap();
-        let mut reloaded = ProfileStore::new();
-        b.fail_next_write = Some(("v100_p0_gpc_ndiv_map".into(), true));
-        process_retry_events(&mut b, &mut reloaded, None, &mut queue, &mut sync, None);
-        assert!(sync && queue.is_empty());
-        assert!(!can_restart_after_gap(false, false, &queue, sync));
-        process_retry_events(&mut b, &mut reloaded, None, &mut queue, &mut sync, None);
+        assert!(commit_before_exit(&dir, &queue, &b.overrides, None).is_err());
+        let path = dir.join("profile");
+        commit_before_exit(&path, &queue, &b.overrides, None).unwrap();
+        assert!(b.write_counts.is_empty());
+        let mut reloaded = ProfileStore::load(&path).unwrap();
+        assert!(reloaded.profiles[&id].pending_sync_gpc);
+        reconcile_and_apply(&mut b, &mut reloaded, None).unwrap();
         assert_eq!(reloaded.profiles[&id].demotions, 1);
-        assert!(!can_restart_after_gap(false, true, &queue, sync));
-        assert!(!can_restart_after_gap(true, false, &queue, sync));
-        assert!(can_restart_after_gap(false, false, &queue, sync));
+        assert_eq!(b.maps["v100_p0_gpc_ndiv_map"].exact_value(bdf), Some(168));
+        reloaded.global_reset_gen = 1;
+        reloaded.save_atomic(&path).unwrap();
+        commit_before_exit(&path, &queue, &b.overrides, None).unwrap();
+        assert_eq!(
+            ProfileStore::load(&path).unwrap().profiles[&id].demotions,
+            1
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -4116,7 +4220,7 @@ mod tests {
 
         backend.fail_next_write = Some(("v100_hbm_ndiv_map".into(), true));
         let mut retry_events = VecDeque::from([BoundFaultEvent {
-            gpu_id: "dsn:0000000000008899".into(),
+            gpu: backend.gpus[0].clone(),
             event: FaultEvent {
                 bdf: Some("0000:81:00.0".into()),
                 gpu_id: None,

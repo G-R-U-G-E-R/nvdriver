@@ -185,7 +185,7 @@ impl KmsgTail {
         })
     }
 
-    /// Once the reader loses coverage, later reads cannot fill the gap.
+    /// A probe cannot recover lost evidence by reading later records.
     pub fn continuous(&self) -> bool {
         !self.gap
     }
@@ -196,6 +196,13 @@ impl KmsgTail {
 
     pub fn caught_up(&self) -> bool {
         self.continuous() && !self.deferred
+    }
+
+    /// Start a new observation interval between probes, preserving the cursor.
+    /// Only a subsequent complete drain can qualify this new interval.
+    pub(crate) fn start_watch_interval(&mut self) {
+        self.gap = false;
+        self.deferred = true;
     }
 
     /// Drains all currently queued `/dev/kmsg` records without blocking.
