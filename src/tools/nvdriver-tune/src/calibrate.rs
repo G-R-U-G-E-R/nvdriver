@@ -1160,12 +1160,13 @@ fn apply_profiles_to_sysfs_inner<B: TuneBackend>(
         if overrides.is_locked(global_param, Some(param), canonical_bdf) {
             return Ok(());
         }
-        if mode.is_rail(family) && slot_outside_inventory(backend, gpus, canonical_bdf) {
-            return Err(io::Error::other(format!(
-                "cannot retire occupied or unknown PCI slot {canonical_bdf}"
-            )));
-        }
         load_map(param, initial, pending, backend)?;
+        if mode.is_rail(family) && slot_outside_inventory(backend, gpus, canonical_bdf) {
+            // Leave this slot unchanged. The final map check retains its
+            // intent only if the exact override still exists. Other cards
+            // must still be able to receive their boot-P0 recovery.
+            return Ok(());
+        }
         if successor_owner_for_slot(
             gpus,
             store,
@@ -2042,6 +2043,9 @@ pub fn reset_profiles<B: TuneBackend>(
                 continue;
             }
             if mode.is_rail(family) && slot_outside_inventory(backend, &discovered, bdf) {
+                if backend.read_sysfs_map(param)?.exact_value(bdf).is_none() {
+                    continue;
+                }
                 return Err(io::Error::other(format!(
                     "cannot reset occupied or unknown PCI slot {bdf}"
                 )));
@@ -3497,6 +3501,7 @@ fn commit_before_exit<B: TuneBackend>(
 ) -> io::Result<()> {
     let mut store = ProfileStore::load(path)?;
     arm_rail_watch(&mut store, path, &backend.discover_gpus(), filter, false)?;
+    let already_bound = queue.len();
     // Include the probe's preserved events and unread batches even when the
     // retry queue started empty. Bound shutdown under a continuous log flood.
     for _ in 0..16 {
@@ -3513,7 +3518,7 @@ fn commit_before_exit<B: TuneBackend>(
         dirty = revoke_lost_coverage(&mut store, &backend.discover_gpus(), filter);
     }
     let current = backend.discover_gpus();
-    for item in queue.iter() {
+    for (index, item) in queue.iter().enumerate() {
         let Some(gpu) = current.iter().find(|g| g.id == item.gpu.id) else {
             continue;
         };
@@ -3537,6 +3542,15 @@ fn commit_before_exit<B: TuneBackend>(
         // No clock delivery occurs in this loop. Once a target is pending,
         // further events cannot establish failure at that undelivered rung.
         if item.observed_gpc.is_some_and(|n| n != p.gpc_ndiv) || p.pending_restore_gpc.is_some() {
+            continue;
+        }
+        if index >= already_bound {
+            // An address first seen during teardown cannot prove who
+            // occupied the slot when the record was emitted. Contain the
+            // risk without blacklisting the current occupant's divider.
+            revoke_rail_gpc(p);
+            p.rail_watch_open = true;
+            dirty = true;
             continue;
         }
         if demote_sm(p, ClockMode::Sxm2Rail, false, &item.event.kind).is_some() {
@@ -4986,6 +5000,7 @@ mod tests {
         store.profiles.get_mut(&id).unwrap().pending_sync_gpc = true;
         store.save_atomic(&path).unwrap();
         b.kmsg.push(sm);
+        drain_and_stamp_faults(&mut b, &store, &mut queue, None, ClockMode::Sxm2Rail);
         commit_before_exit(&mut b, &path, &mut queue, None).unwrap();
         let saved = ProfileStore::load(&path).unwrap();
         let p = &saved.profiles[&id];
@@ -5314,6 +5329,58 @@ mod tests {
             1
         );
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn teardown_does_not_blacklist_a_new_slot_occupant_from_an_unread_xid() {
+        let bdf = "0000:03:00.0";
+        let mut b = MockBackend::with_v100(bdf, 33, 74, 172);
+        b.mode = ClockMode::Sxm2Rail;
+        b.kmsg.push(rail_event(bdf, FaultKind::SmFault { xid: 13 }));
+        b.gpus[0] = MockBackend::with_v100(bdf, 44, 74, 172).gpus.remove(0);
+        let mut store = ProfileStore::new();
+        let mut p = GpuProfile::new_for_gpu(&b.gpus[0]);
+        p.gpc_ndiv = 168;
+        p.status = ProfileStatus::Calibrated;
+        store.profiles.insert(p.id.clone(), p);
+        let path = std::env::temp_dir().join(format!("rail-reuse-{}", sys::current_pid()));
+        store.save_atomic(&path).unwrap();
+        commit_before_exit(&mut b, &path, &mut VecDeque::new(), None).unwrap();
+        let saved = ProfileStore::load(&path).unwrap();
+        let p = &saved.profiles[&b.gpus[0].id];
+        assert_eq!((p.gpc_ndiv, p.gpc_min_bad_ndiv, p.demotions), (0, 0, 0));
+        assert_eq!(p.pending_restore_gpc, Some(RestoreTarget::Set(0)));
+        assert!(b.write_counts.is_empty());
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn occupied_historical_slot_does_not_block_recovery_of_the_moved_card() {
+        let old = "0000:03:00.0";
+        let current = "0000:04:00.0";
+        let param = "v100_p0_gpc_ndiv_map";
+        for present in [false, true] {
+            let mut b = MockBackend::with_v100(current, 44, 74, 172);
+            b.mode = ClockMode::Sxm2Rail;
+            b.unbound.push(old.into());
+            let mut store = ProfileStore::new();
+            let mut p = GpuProfile::new_for_gpu(&b.gpus[0]);
+            p.last_bdf = old.into();
+            p.rail_watch_open = true;
+            p.gpc_ndiv = 168;
+            store.profiles.insert(p.id.clone(), p);
+            if present {
+                b.maps
+                    .insert(param.into(), BdfClockMap::parse("0000:03:00.0=152"));
+            }
+            reconcile_and_apply(&mut b, &mut store, None).unwrap();
+            assert_eq!(b.maps[param].exact_value(current), Some(0));
+            assert_eq!(b.maps[param].exact_value(old), present.then_some(152));
+            assert_eq!(
+                store.profiles[&b.gpus[0].id].pending_retire_bdfs.is_empty(),
+                !present
+            );
+        }
     }
 
     #[test]
