@@ -15,6 +15,8 @@ use crate::sys;
 pub const DEFAULT_STATE_PATH: &str = "/var/lib/nvdriver/profiles.conf";
 pub const SXM2_STATE_PATH: &str = "/var/lib/nvdriver/profiles-sxm2.conf";
 pub const SCHEMA_VERSION: u32 = 2;
+// Only an outstanding Rail watch needs the incompatible recovery key.
+const RAIL_WATCH_SCHEMA: u32 = 3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProfileStatus {
@@ -765,11 +767,11 @@ impl ProfileStore {
                     let ver = val.parse::<u32>().map_err(|_| {
                         parse_err(line_no, format!("invalid schema_version: {val:?}"))
                     })?;
-                    if ver != 1 && ver != SCHEMA_VERSION {
+                    if !(1..=RAIL_WATCH_SCHEMA).contains(&ver) {
                         return Err(parse_err(
                             line_no,
                             format!(
-                                "unsupported schema_version {ver} (supported: 1..={SCHEMA_VERSION})"
+                                "unsupported schema_version {ver} (supported: 1..={RAIL_WATCH_SCHEMA})"
                             ),
                         ));
                     }
@@ -1103,7 +1105,12 @@ impl ProfileStore {
     pub fn serialize(&self) -> String {
         let mut out = String::new();
         out.push_str("# Managed by nvdriver-tune (per-GPU silicon capability store)\n");
-        out.push_str(&format!("schema_version = {}\n", SCHEMA_VERSION));
+        let version = if self.profiles.values().any(|p| p.rail_watch_open) {
+            RAIL_WATCH_SCHEMA
+        } else {
+            SCHEMA_VERSION
+        };
+        out.push_str(&format!("schema_version = {version}\n"));
         if self.reset_gen > 0 {
             out.push_str(&format!("reset_gen = {}\n", self.reset_gen));
         }

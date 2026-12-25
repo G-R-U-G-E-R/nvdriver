@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use nvdriver_tune::calibrate::{
-    calibrate_gpus, lock_operation, matches_gpu_filter, reconcile_and_apply_filtered,
-    reset_profiles, verify_current, watch_in_mode, LinuxBackend, TuneBackend,
+    calibrate_gpus, matches_gpu_filter, reconcile_and_apply_filtered, reset_profiles,
+    verify_current, watch_in_mode, LinuxBackend, TuneBackend,
 };
 use nvdriver_tune::gpu::normalize_bdf;
 use nvdriver_tune::profile::{ProfileStore, StateLock, DEFAULT_STATE_PATH, SXM2_STATE_PATH};
@@ -265,10 +265,8 @@ fn main() -> ExitCode {
     let _locks = if !dry_run && matches!(cmd.as_str(), "verify" | "reset" | "apply" | "calibrate") {
         let acquire = if cmd == "verify" {
             nvdriver_tune::calibrate::lock_verification
-        } else if _session.is_some() {
-            nvdriver_tune::calibrate::lock_takeover
         } else {
-            lock_operation
+            nvdriver_tune::calibrate::lock_takeover
         };
         match acquire(&state_path, mode) {
             Ok(locks) => Some(locks),

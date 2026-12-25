@@ -3600,6 +3600,13 @@ fn check_watch_scope(
     gpus: &[DiscoveredGpu],
     filter: Option<&str>,
 ) -> io::Result<()> {
+    // Reset deletes the profile before delivering map cleanup. Until then
+    // the durable reset intent is the only evidence of the previous scope.
+    if let Some(entry) = store.pending_reset_bdfs.iter().find(|entry| {
+        entry.family == GpuFamily::Gv100 && !matches_pending_reset_filter(entry, gpus, filter)
+    }) {
+        return Err(io::Error::other(format!("unfinished Rail reset at {}; complete cleanup with the original scope before narrowing --gpu", entry.bdf)));
+    }
     if let Some(p) = store.profiles.values().find(|p| {
         p.family == GpuFamily::Gv100
             && p.rail_watch_open
@@ -5151,6 +5158,36 @@ mod tests {
         assert_eq!((p.gpc_ndiv, p.gpc_min_bad_ndiv), (0, 0));
         assert_eq!(p.pending_restore_gpc, Some(RestoreTarget::Set(0)));
         assert!(b.write_counts.is_empty());
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn interrupted_reset_outlives_the_watch_profile_until_cleanup() {
+        let a = "0000:03:00.0";
+        let bdf = "0000:04:00.0";
+        let param = "v100_p0_gpc_ndiv_map";
+        let mut b = MockBackend::with_v100(a, 33, 74, 172);
+        b.mode = ClockMode::Sxm2Rail;
+        b.gpus
+            .push(MockBackend::with_v100(bdf, 44, 74, 172).gpus.remove(0));
+        let id = b.gpus[1].id.clone();
+        let mut store = ProfileStore::new();
+        let path = std::env::temp_dir().join(format!("rail-scope-reset-{}", sys::current_pid()));
+        arm_rail_watch(&mut store, &path, &b.gpus, None, true).unwrap();
+        assert_eq!(ProfileStore::load(&path).unwrap().schema_version, 3);
+        b.maps
+            .insert(param.into(), BdfClockMap::parse("0000:04:00.0=172"));
+        b.fail_next_write = Some((param.into(), true));
+        assert!(reset_profiles(&mut b, &mut store, Some(&path), Some(&id)).is_err());
+        let mut saved = ProfileStore::load(&path).unwrap();
+        assert!(!saved.profiles.contains_key(&id));
+        assert_eq!(b.maps[param].exact_value(bdf), Some(172));
+        assert!(check_watch_scope(&saved, &b.gpus, Some(a)).is_err());
+        assert!(check_watch_scope(&saved, &b.gpus, None).is_ok());
+        reset_profiles(&mut b, &mut saved, Some(&path), Some(&id)).unwrap();
+        let clean = ProfileStore::load(&path).unwrap();
+        assert_eq!(b.maps[param].exact_value(bdf), None);
+        assert!(check_watch_scope(&clean, &b.gpus, Some(a)).is_ok());
         std::fs::remove_file(path).unwrap();
     }
 

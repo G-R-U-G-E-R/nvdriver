@@ -61,7 +61,7 @@ stop tuning. Drivers without these switches retain the standard policy.
   Do not remove the lock or replace the state file to switch stores while
   clocks remain live. Migrate only after recovery at the original path and
   a planned clean boot.
-  Before `watch`, `apply` or `calibrate`, inspect the entire loaded
+  Before `watch`, `apply`, `reset` or `calibrate`, inspect the entire loaded
   `v100_p0_gpc_ndiv_map`, including unselected GPUs. Every entry must parse
   and be 0 or 18–172. If incompatible, stop tuning, identify the owner of the
   manual setting, and have that owner correct it through their configuration
@@ -78,11 +78,21 @@ stop tuning. Drivers without these switches retain the standard policy.
   teardown), the next watcher, `apply` or `calibrate` records any interrupted
   GPC trial and persists boot P0 before applying clocks. Inspect the GPU and
   use explicit recalibration before trusting a higher ceiling again.
-  A replacement watcher cannot exclude a GPU with an open marker. Before
+  A replacement watcher cannot exclude a GPU with an open marker or
+  unfinished reset cleanup. Retry any failed reset with the original
+  selector and state file before changing the watch scope. Before
   narrowing `--gpu`, run `apply` on the previous scope using the original
   state file, and confirm the boot-P0 recovery succeeded.
   SM records already readable at a successful or uncertain map write
   also require boot P0: they cannot prove the new rung failed.
+- **Rollback:** Retain the Rail-aware executable and original state file.
+  An open watch requires schema 3; this tuner also reads earlier schema 2
+  files with the marker. A pre-Rail binary cannot perform that recovery.
+  Stop watch, finish pending resets, and use the Rail-aware `apply` on the
+  previous scope. Verify boot P0 for each affected card and confirm no
+  watch markers or pending writes remain before changing versions. If that
+  cannot be confirmed, use a planned clean boot with a compatible driver
+  and tuner. Do not copy Rail state to the standard profile path.
 - On exhausted CUDA teardown, watch saves queued Rail SM demotions for later
   delivery, without further GPU access. It tries the profile write up to three
   times. If persistence cannot be confirmed, it exits with an explicit error
