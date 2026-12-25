@@ -263,7 +263,12 @@ fn main() -> ExitCode {
         None
     };
     let _locks = if !dry_run && matches!(cmd.as_str(), "verify" | "reset" | "apply" | "calibrate") {
-        match lock_operation(&state_path, mode) {
+        let acquire = if cmd == "verify" {
+            nvdriver_tune::calibrate::lock_verification
+        } else {
+            lock_operation
+        };
+        match acquire(&state_path, mode) {
             Ok(locks) => Some(locks),
             Err(e) => {
                 eprintln!("nvdriver-tune: lock failed: {e}");
@@ -273,6 +278,12 @@ fn main() -> ExitCode {
     } else {
         None
     };
+    if _session.is_some() {
+        if let Err(e) = nvdriver_tune::calibrate::check_rail_takeover(&LinuxBackend::new(false)) {
+            eprintln!("nvdriver-tune: {e}");
+            return ExitCode::FAILURE;
+        }
+    }
     match cmd.as_str() {
         "status" => cmd_status(&state_path, mode, filter_gpu.as_deref()),
         "verify" => {

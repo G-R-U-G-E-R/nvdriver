@@ -2986,6 +2986,7 @@ fn handle_fault_event_detailed_bound<B: TuneBackend>(
                     .profiles
                     .entry(gpu.id.clone())
                     .or_insert_with(|| GpuProfile::new_for_gpu(gpu));
+                prof.rail_watch_open |= backend.watch_owns_faults() && mode.is_rail(gpu.family);
                 demote_sm(prof, mode, pmu_volt, &event.kind)
             };
             if let Some(next) = next_opt {
@@ -3174,12 +3175,7 @@ fn revoke_rail_gpc(p: &mut GpuProfile) {
 
 fn demote_sm(p: &mut GpuProfile, mode: ClockMode, volt: bool, fault: &FaultKind) -> Option<u16> {
     let rail = mode.is_rail(p.family);
-    if rail
-        && (matches!(fault, FaultKind::UnknownDelivery { .. })
-            || (p.gpc_ndiv == 0
-                && (p.status == ProfileStatus::Failed
-                    || matches!(fault, FaultKind::UnconfirmedSm { .. }))))
-    {
+    if rail && (p.gpc_ndiv == 0 || matches!(fault, FaultKind::UnknownDelivery { .. })) {
         revoke_rail_gpc(p);
         return Some(0);
     }
@@ -3455,6 +3451,7 @@ fn commit_before_exit<B: TuneBackend>(
     filter: Option<&str>,
 ) -> io::Result<()> {
     let mut store = ProfileStore::load(path)?;
+    arm_rail_watch(&mut store, path, &backend.discover_gpus(), filter, false)?;
     // Include the probe's preserved events and unread batches even when the
     // retry queue started empty. Bound shutdown under a continuous log flood.
     for _ in 0..16 {
@@ -3494,6 +3491,7 @@ fn commit_before_exit<B: TuneBackend>(
             continue;
         }
         if demote_sm(p, ClockMode::Sxm2Rail, false, &item.event.kind).is_some() {
+            p.rail_watch_open = true;
             p.pending_sync_gpc = true;
             dirty = true;
         }
@@ -3538,12 +3536,41 @@ pub fn lock_operation(
     state_path: &Path,
     mode: ClockMode,
 ) -> io::Result<(Option<StateLock>, StateLock)> {
+    let locks = lock_verification(state_path, mode)?;
+    if let Some(lock) = &locks.0 {
+        lock.bind_rail_store(state_path)?;
+    }
+    Ok(locks)
+}
+
+/// A read-only probe serializes with writers but does not choose a store.
+pub fn lock_verification(
+    state_path: &Path,
+    mode: ClockMode,
+) -> io::Result<(Option<StateLock>, StateLock)> {
     let owner = (mode == ClockMode::Sxm2Rail)
         .then(StateLock::rail_owner)
         .transpose()?;
     let profile = StateLock::acquire(state_path)?;
     check_owner(ClockMode::detect(Path::new(SYSFS_PARAMS_DIR))?, mode)?;
     Ok((owner, profile))
+}
+
+/// Even a filtered demotion rewrites the shared map. Reject incompatible
+/// entries before taking responsibility for monitoring any selected card.
+pub fn check_rail_takeover<B: TuneBackend>(backend: &B) -> io::Result<()> {
+    let param = GpuFamily::Gv100
+        .gpc_map_param()
+        .ok_or_else(|| io::Error::other("missing GV100 GPC map"))?;
+    let map = backend.read_sysfs_map(param)?;
+    ClockMode::Sxm2Rail.check_write(param, &map).map_err(|e| {
+        io::Error::new(
+            e.kind(),
+            format!(
+                "{e}; resolve incompatible manual overrides before takeover (docs/AUTO_TUNE.md)"
+            ),
+        )
+    })
 }
 
 pub fn run_watch_loop(
@@ -3584,6 +3611,7 @@ pub fn watch_in_mode(
     backend.rail_watch = rail_watch;
     if rail_watch {
         let _lock = lock_operation(state_path, initial_mode)?;
+        check_rail_takeover(&backend)?;
         let mut store = ProfileStore::load(state_path)?;
         arm_rail_watch(
             &mut store,
@@ -5018,6 +5046,10 @@ mod tests {
         b.mode = ClockMode::Sxm2Rail;
         let mut store = ProfileStore::new();
         let id = b.gpus[0].id.clone();
+        let mut p = GpuProfile::new_for_gpu(&b.gpus[0]);
+        p.status = ProfileStatus::Calibrated;
+        p.gpc_ndiv = 172;
+        store.profiles.insert(id.clone(), p);
         let mut queue = VecDeque::new();
         let mut sync = false;
         b.kmsg.push(FaultEvent {
@@ -5034,6 +5066,7 @@ mod tests {
         assert_eq!(queue.len(), 1);
         assert!(commit_before_exit(&mut b, &dir, &mut queue, None).is_err());
         let path = dir.join("profile");
+        store.save_atomic(&path).unwrap();
         b.kmsg.push(queue[0].event.clone());
         commit_before_exit(&mut b, &path, &mut queue, None).unwrap();
         assert_eq!(queue.len(), 2);
@@ -5042,9 +5075,11 @@ mod tests {
         let mut reloaded = ProfileStore::load(&path).unwrap();
         assert!(reloaded.profiles[&id].pending_sync_gpc);
         assert_eq!(reloaded.profiles[&id].gpc_min_bad_ndiv, 172);
+        assert_eq!(reloaded.profiles[&id].gpc_ndiv, 168);
+        assert!(reloaded.profiles[&id].rail_watch_open);
         reconcile_and_apply(&mut b, &mut reloaded, None).unwrap();
         assert_eq!(reloaded.profiles[&id].demotions, 1);
-        assert_eq!(b.maps["v100_p0_gpc_ndiv_map"].exact_value(bdf), Some(168));
+        assert_eq!(b.maps["v100_p0_gpc_ndiv_map"].exact_value(bdf), Some(0));
         reloaded.global_reset_gen = 1;
         reloaded.save_atomic(&path).unwrap();
         commit_before_exit(&mut b, &path, &mut queue, None).unwrap();
@@ -5069,9 +5104,26 @@ mod tests {
         let path = std::env::temp_dir().join(format!("rail-final-{}", sys::current_pid()));
         commit_before_exit(&mut b, &path, &mut VecDeque::new(), None).unwrap();
         let loaded = ProfileStore::load(&path).unwrap();
-        assert_eq!(loaded.profiles[&b.gpus[0].id].gpc_ndiv, 168);
+        let p = &loaded.profiles[&b.gpus[0].id];
+        assert!(p.rail_watch_open);
+        assert_eq!((p.gpc_ndiv, p.gpc_min_bad_ndiv), (0, 0));
+        assert_eq!(p.pending_restore_gpc, Some(RestoreTarget::Set(0)));
         assert!(b.write_counts.is_empty());
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn rail_takeover_refuses_an_incompatible_sibling_without_modifying_it() {
+        let mut b = MockBackend::with_v100("0000:03:00.0", 33, 74, 172);
+        b.mode = ClockMode::Sxm2Rail;
+        let param = "v100_p0_gpc_ndiv_map";
+        b.maps.insert(
+            param.into(),
+            BdfClockMap::parse("0000:03:00.0=172,0000:04:00.0=190"),
+        );
+        assert!(check_rail_takeover(&b).is_err());
+        assert_eq!(b.maps[param].exact_value("0000:04:00.0"), Some(190));
+        assert!(b.write_counts.is_empty());
     }
 
     #[test]

@@ -56,6 +56,17 @@ stop tuning. Drivers without these switches retain the standard policy.
   modes. Rail commands take a host-local read/write lock at
   `/run/nvdriver-tune/.rail-owner/owner.lock` (0600 in a private 0700
   directory) before the selected profile lock. Share `/run` across instances.
+  The first clock-writing Rail command pins the profile path in that lock for
+  the boot. Use the same path for recovery, including after a service stop.
+  Do not remove the lock or replace the state file to switch stores while
+  clocks remain live. Migrate only after recovery at the original path and
+  a planned clean boot.
+  Before `watch`, `apply` or `calibrate`, inspect the entire loaded
+  `v100_p0_gpc_ndiv_map`, including unselected GPUs. Every entry must parse
+  and be 0 or 18–172. If incompatible, stop tuning, identify the owner of the
+  manual setting, and have that owner correct it through their configuration
+  procedure. Verify the complete live map before retrying with the original
+  profile. The tuner will not silently rewrite an unrelated override.
   Restart `watch` after changing driver mode. A log gap revokes the selected
   Rail ceilings and requests boot P0. Watch keeps the same cursor and waits
   for a new complete drain. It reports

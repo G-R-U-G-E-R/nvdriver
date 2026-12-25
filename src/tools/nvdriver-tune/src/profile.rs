@@ -2,8 +2,9 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -1324,6 +1325,37 @@ impl StateLock {
         )
     }
 
+    /// The kernel map outlives a watcher. Pin the recovery path for this
+    /// boot in the private, host-local lock, not in the selectable store.
+    pub(crate) fn bind_rail_store(&self, path: &Path) -> io::Result<()> {
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let name = path
+            .file_name()
+            .ok_or_else(|| io::Error::other("invalid Rail profile path"))?;
+        let canonical = parent.canonicalize()?.join(name);
+        if canonical.is_symlink() {
+            return Err(io::Error::other("Rail profile must not be a symlink"));
+        }
+        let mut key = canonical.as_os_str().as_bytes().to_vec();
+        // A torn prefix must never match another, shorter path.
+        key.push(0);
+        let mut file = &self.file;
+        let mut saved = Vec::new();
+        file.take(8192).read_to_end(&mut saved)?;
+        if saved.is_empty() {
+            file.write_all(&key)?;
+            file.sync_all()?;
+        } else if saved != key {
+            return Err(io::Error::other(
+                "Rail recovery belongs to another state file; use the original path for this boot",
+            ));
+        }
+        Ok(())
+    }
+
     fn private_lock(dir: &Path, name: &str, flags: i32) -> io::Result<Self> {
         fs::DirBuilder::new()
             .recursive(true)
@@ -1405,6 +1437,25 @@ pub fn now_epoch() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rail_recovery_path_survives_owner_exit() {
+        let dir = std::env::temp_dir().join(format!("rail-store-{}", sys::current_pid()));
+        fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        StateLock::owner_in(&dir)
+            .unwrap()
+            .bind_rail_store(&dir.join("first"))
+            .unwrap();
+        assert!(StateLock::owner_in(&dir)
+            .unwrap()
+            .bind_rail_store(&dir.join("second"))
+            .is_err());
+        StateLock::owner_in(&dir)
+            .unwrap()
+            .bind_rail_store(&dir.join("./first"))
+            .unwrap();
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn independent_profile_files_share_the_rail_owner_lock() {
