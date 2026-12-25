@@ -63,7 +63,9 @@ stop tuning. Drivers without these switches retain the standard policy.
   a planned clean boot.
   Before `watch`, `apply`, `reset` or `calibrate`, inspect the entire loaded
   `v100_p0_gpc_ndiv_map`, including unselected GPUs. Every entry must parse
-  and be 0 or 18–172. If incompatible, stop tuning, identify the owner of the
+  and be 0 or 18–172. A targeted `reset --gpu` may remove an incompatible
+  unlocked exact entry for the selected card if the remaining map is valid.
+  Otherwise stop tuning, identify the owner of the
   manual setting, and have that owner correct it through their configuration
   procedure. Verify the complete live map before retrying with the original
   profile. The tuner will not silently rewrite an unrelated override.

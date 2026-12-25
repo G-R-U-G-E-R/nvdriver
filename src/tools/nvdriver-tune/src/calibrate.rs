@@ -3571,11 +3571,28 @@ pub fn lock_verification(
 
 /// Even a filtered demotion rewrites the shared map. Reject incompatible
 /// entries before taking responsibility for monitoring any selected card.
-fn check_rail_takeover<B: TuneBackend>(backend: &B) -> io::Result<()> {
+fn check_rail_takeover<B: TuneBackend>(backend: &B, reset_gpu: Option<&str>) -> io::Result<()> {
     let param = GpuFamily::Gv100
         .gpc_map_param()
         .ok_or_else(|| io::Error::other("missing GV100 GPC map"))?;
-    let map = backend.read_sysfs_map(param)?;
+    let mut map = backend.read_sysfs_map(param)?;
+    // A targeted reset removes the selected card's exact entry. Check
+    // what remains, including wildcard selectors and every other board.
+    if let Some(selector) = reset_gpu {
+        let gpus = backend.discover_gpus();
+        let mut selected = gpus
+            .iter()
+            .filter(|g| g.family == GpuFamily::Gv100 && matches_gpu_filter(g, Some(selector)));
+        if let (Some(gpu), None) = (selected.next(), selected.next()) {
+            if !backend.manual_overrides().is_locked(
+                Some("v100_p0_gpc_ndiv"),
+                Some(param),
+                &gpu.bdf,
+            ) {
+                map.remove_exact(&gpu.bdf);
+            }
+        }
+    }
     ClockMode::Sxm2Rail.check_write(param, &map).map_err(|e| {
         io::Error::new(
             e.kind(),
@@ -3589,9 +3606,10 @@ fn check_rail_takeover<B: TuneBackend>(backend: &B) -> io::Result<()> {
 pub fn lock_takeover(
     state_path: &Path,
     mode: ClockMode,
+    reset_gpu: Option<&str>,
 ) -> io::Result<(Option<StateLock>, StateLock)> {
     lock_writer(state_path, mode, |_| {
-        check_rail_takeover(&LinuxBackend::new(false))
+        check_rail_takeover(&LinuxBackend::new(false), reset_gpu)
     })
 }
 
@@ -3658,7 +3676,7 @@ pub fn watch_in_mode(
     backend.rail_watch = rail_watch;
     if rail_watch {
         let _lock = lock_writer(state_path, initial_mode, |store| {
-            check_rail_takeover(&backend)?;
+            check_rail_takeover(&backend, None)?;
             check_watch_scope(store, &backend.discover_gpus(), filter_gpu)
         })?;
         let mut store = ProfileStore::load(state_path)?;
@@ -5234,9 +5252,20 @@ mod tests {
             param.into(),
             BdfClockMap::parse("0000:03:00.0=172,0000:04:00.0=190"),
         );
-        assert!(check_rail_takeover(&b).is_err());
+        assert!(check_rail_takeover(&b, None).is_err());
+        assert!(check_rail_takeover(&b, Some("0000:03:00.0")).is_err());
         assert_eq!(b.maps[param].exact_value("0000:04:00.0"), Some(190));
         assert!(b.write_counts.is_empty());
+        b.gpus.push(
+            MockBackend::with_v100("0000:04:00.0", 44, 74, 172)
+                .gpus
+                .remove(0),
+        );
+        let reset = Some("0000:04:00.0");
+        check_rail_takeover(&b, reset).unwrap();
+        reset_profiles(&mut b, &mut ProfileStore::new(), None, reset).unwrap();
+        assert_eq!(b.maps[param].exact_value("0000:04:00.0"), None);
+        assert_eq!(b.maps[param].exact_value("0000:03:00.0"), Some(172));
     }
 
     #[test]

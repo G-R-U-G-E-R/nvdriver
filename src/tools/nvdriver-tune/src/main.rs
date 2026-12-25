@@ -263,12 +263,17 @@ fn main() -> ExitCode {
         None
     };
     let _locks = if !dry_run && matches!(cmd.as_str(), "verify" | "reset" | "apply" | "calibrate") {
-        let acquire = if cmd == "verify" {
-            nvdriver_tune::calibrate::lock_verification
+        let locks = if cmd == "verify" {
+            nvdriver_tune::calibrate::lock_verification(&state_path, mode)
         } else {
-            nvdriver_tune::calibrate::lock_takeover
+            let reset_gpu = if cmd == "reset" {
+                filter_gpu.as_deref()
+            } else {
+                None
+            };
+            nvdriver_tune::calibrate::lock_takeover(&state_path, mode, reset_gpu)
         };
-        match acquire(&state_path, mode) {
+        match locks {
             Ok(locks) => Some(locks),
             Err(e) => {
                 eprintln!("nvdriver-tune: lock failed: {e}");

@@ -1360,16 +1360,19 @@ impl StateLock {
         let mut file = &self.file;
         let mut saved = Vec::new();
         file.take(8192).read_to_end(&mut saved)?;
-        if !saved.is_empty() && saved != key {
+        // No clock operation can start until the full NUL-terminated key
+        // has been synced. Resume a short initial write at the read offset.
+        // A complete key cannot prefix a different Unix path.
+        if !key.starts_with(&saved) {
             return Err(io::Error::other(
                 "Rail recovery belongs to another state file; use the original path for this boot",
             ));
         }
         validate(&ProfileStore::load(&canonical)?)?;
-        if saved.is_empty() {
-            file.write_all(&key)?;
-            file.sync_all()?;
+        if saved.len() < key.len() {
+            file.write_all(&key[saved.len()..])?;
         }
+        file.sync_all()?;
         Ok(())
     }
 
@@ -1471,7 +1474,15 @@ mod tests {
             .unwrap()
             .bind_rail_store(&dir.join("other"), |_| Err(io::Error::other("invalid map")))
             .is_err());
+        let interrupted = StateLock::owner_in(&dir).unwrap();
+        let first = dir.canonicalize().unwrap().join("first");
+        (&interrupted.file)
+            .write_all(first.as_os_str().as_bytes())
+            .unwrap();
+        drop(interrupted);
+        assert!(bind(&dir.join("other")).is_err());
         bind(&dir.join("first")).unwrap();
+        assert!(bind(&dir.join("first-more")).is_err());
         assert!(bind(&dir.join("second")).is_err());
         bind(&dir.join("./first")).unwrap();
         fs::remove_dir_all(dir).unwrap();
