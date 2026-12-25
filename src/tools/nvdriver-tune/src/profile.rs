@@ -1327,7 +1327,11 @@ impl StateLock {
 
     /// The kernel map outlives a watcher. Pin the recovery path for this
     /// boot in the private, host-local lock, not in the selectable store.
-    pub(crate) fn bind_rail_store(&self, path: &Path) -> io::Result<()> {
+    pub(crate) fn bind_rail_store(
+        &self,
+        path: &Path,
+        validate: impl FnOnce(&ProfileStore) -> io::Result<()>,
+    ) -> io::Result<()> {
         let parent = path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
@@ -1336,8 +1340,12 @@ impl StateLock {
             .file_name()
             .ok_or_else(|| io::Error::other("invalid Rail profile path"))?;
         let canonical = parent.canonicalize()?.join(name);
-        if canonical.is_symlink() {
-            return Err(io::Error::other("Rail profile must not be a symlink"));
+        match fs::symlink_metadata(&canonical) {
+            Ok(meta) if !meta.is_file() => {
+                return Err(io::Error::other("Rail profile must be a regular file"))
+            }
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => {}
         }
         let mut key = canonical.as_os_str().as_bytes().to_vec();
         // A torn prefix must never match another, shorter path.
@@ -1345,13 +1353,15 @@ impl StateLock {
         let mut file = &self.file;
         let mut saved = Vec::new();
         file.take(8192).read_to_end(&mut saved)?;
-        if saved.is_empty() {
-            file.write_all(&key)?;
-            file.sync_all()?;
-        } else if saved != key {
+        if !saved.is_empty() && saved != key {
             return Err(io::Error::other(
                 "Rail recovery belongs to another state file; use the original path for this boot",
             ));
+        }
+        validate(&ProfileStore::load(&canonical)?)?;
+        if saved.is_empty() {
+            file.write_all(&key)?;
+            file.sync_all()?;
         }
         Ok(())
     }
@@ -1442,18 +1452,21 @@ mod tests {
     fn rail_recovery_path_survives_owner_exit() {
         let dir = std::env::temp_dir().join(format!("rail-store-{}", sys::current_pid()));
         fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
-        StateLock::owner_in(&dir)
-            .unwrap()
-            .bind_rail_store(&dir.join("first"))
-            .unwrap();
+        let bind = |p: &Path| {
+            StateLock::owner_in(&dir)
+                .unwrap()
+                .bind_rail_store(p, |_| Ok(()))
+        };
+        assert!(bind(&dir).is_err());
+        fs::write(dir.join("bad"), "schema_version = 999\n").unwrap();
+        assert!(bind(&dir.join("bad")).is_err());
         assert!(StateLock::owner_in(&dir)
             .unwrap()
-            .bind_rail_store(&dir.join("second"))
+            .bind_rail_store(&dir.join("other"), |_| Err(io::Error::other("invalid map")))
             .is_err());
-        StateLock::owner_in(&dir)
-            .unwrap()
-            .bind_rail_store(&dir.join("./first"))
-            .unwrap();
+        bind(&dir.join("first")).unwrap();
+        assert!(bind(&dir.join("second")).is_err());
+        bind(&dir.join("./first")).unwrap();
         fs::remove_dir_all(dir).unwrap();
     }
 

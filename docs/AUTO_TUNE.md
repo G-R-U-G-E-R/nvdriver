@@ -78,6 +78,9 @@ stop tuning. Drivers without these switches retain the standard policy.
   teardown), the next watcher, `apply` or `calibrate` records any interrupted
   GPC trial and persists boot P0 before applying clocks. Inspect the GPU and
   use explicit recalibration before trusting a higher ceiling again.
+  A replacement watcher cannot exclude a GPU with an open marker. Before
+  narrowing `--gpu`, run `apply` on the previous scope using the original
+  state file, and confirm the boot-P0 recovery succeeded.
   SM records already readable at a successful or uncertain map write
   also require boot P0: they cannot prove the new rung failed.
 - On exhausted CUDA teardown, watch saves queued Rail SM demotions for later

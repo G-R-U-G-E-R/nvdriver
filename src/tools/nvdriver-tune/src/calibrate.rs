@@ -1684,6 +1684,12 @@ fn apply_profiles_to_sysfs_inner<B: TuneBackend>(
             }
             if m.clear_sync_gpc && gpc_ok {
                 prof.pending_sync_gpc = false;
+                // Only a delivered recovery releases the previous scope.
+                // Locked, absent or failed targets remain the prior owner's
+                // responsibility even after the intent has reached disk.
+                if mode.is_rail(prof.family) && !backend.watch_owns_faults() && prof.gpc_ndiv == 0 {
+                    prof.rail_watch_open = false;
+                }
                 store_dirty = true;
             }
             if hbm_ok {
@@ -3392,7 +3398,6 @@ fn recover_stale_watch<B: TuneBackend>(
     for p in store.profiles.values_mut() {
         if p.rail_watch_open && mode.is_rail(p.family) && matches_profile_filter(p, gpus, filter) {
             revoke_rail_gpc(p);
-            p.rail_watch_open = false;
             dirty = true;
         }
     }
@@ -3536,9 +3541,17 @@ pub fn lock_operation(
     state_path: &Path,
     mode: ClockMode,
 ) -> io::Result<(Option<StateLock>, StateLock)> {
+    lock_writer(state_path, mode, |_| Ok(()))
+}
+
+fn lock_writer(
+    state_path: &Path,
+    mode: ClockMode,
+    validate: impl FnOnce(&ProfileStore) -> io::Result<()>,
+) -> io::Result<(Option<StateLock>, StateLock)> {
     let locks = lock_verification(state_path, mode)?;
     if let Some(lock) = &locks.0 {
-        lock.bind_rail_store(state_path)?;
+        lock.bind_rail_store(state_path, validate)?;
     }
     Ok(locks)
 }
@@ -3558,7 +3571,7 @@ pub fn lock_verification(
 
 /// Even a filtered demotion rewrites the shared map. Reject incompatible
 /// entries before taking responsibility for monitoring any selected card.
-pub fn check_rail_takeover<B: TuneBackend>(backend: &B) -> io::Result<()> {
+fn check_rail_takeover<B: TuneBackend>(backend: &B) -> io::Result<()> {
     let param = GpuFamily::Gv100
         .gpc_map_param()
         .ok_or_else(|| io::Error::other("missing GV100 GPC map"))?;
@@ -3571,6 +3584,33 @@ pub fn check_rail_takeover<B: TuneBackend>(backend: &B) -> io::Result<()> {
             ),
         )
     })
+}
+
+pub fn lock_takeover(
+    state_path: &Path,
+    mode: ClockMode,
+) -> io::Result<(Option<StateLock>, StateLock)> {
+    lock_writer(state_path, mode, |_| {
+        check_rail_takeover(&LinuxBackend::new(false))
+    })
+}
+
+fn check_watch_scope(
+    store: &ProfileStore,
+    gpus: &[DiscoveredGpu],
+    filter: Option<&str>,
+) -> io::Result<()> {
+    if let Some(p) = store.profiles.values().find(|p| {
+        p.family == GpuFamily::Gv100
+            && p.rail_watch_open
+            && !matches_profile_filter(p, gpus, filter)
+    }) {
+        return Err(io::Error::other(format!(
+            "previous Rail watch included {}; recover that scope with apply before narrowing --gpu",
+            p.id
+        )));
+    }
+    Ok(())
 }
 
 pub fn run_watch_loop(
@@ -3610,8 +3650,10 @@ pub fn watch_in_mode(
     let _session = rail_watch.then(StateLock::rail_session).transpose()?;
     backend.rail_watch = rail_watch;
     if rail_watch {
-        let _lock = lock_operation(state_path, initial_mode)?;
-        check_rail_takeover(&backend)?;
+        let _lock = lock_writer(state_path, initial_mode, |store| {
+            check_rail_takeover(&backend)?;
+            check_watch_scope(store, &backend.discover_gpus(), filter_gpu)
+        })?;
         let mut store = ProfileStore::load(state_path)?;
         arm_rail_watch(
             &mut store,
@@ -5110,6 +5152,40 @@ mod tests {
         assert_eq!(p.pending_restore_gpc, Some(RestoreTarget::Set(0)));
         assert!(b.write_counts.is_empty());
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn narrower_watch_requires_explicit_recovery_of_excluded_cards() {
+        let mut b = MockBackend::with_v100("0000:03:00.0", 33, 74, 172);
+        b.mode = ClockMode::Sxm2Rail;
+        b.gpus.push(
+            MockBackend::with_v100("0000:04:00.0", 44, 74, 172)
+                .gpus
+                .remove(0),
+        );
+        let mut store = ProfileStore::new();
+        for gpu in &b.gpus {
+            let mut p = GpuProfile::new_for_gpu(gpu);
+            p.rail_watch_open = true;
+            p.gpc_ndiv = 172;
+            store.profiles.insert(p.id.clone(), p);
+        }
+        let filter = Some("0000:03:00.0");
+        assert!(check_watch_scope(&store, &b.gpus, filter).is_err());
+        assert!(check_watch_scope(&store, &b.gpus, None).is_ok());
+        assert!(b.write_counts.is_empty());
+        b.fail_next_write = Some(("v100_p0_gpc_ndiv_map".into(), true));
+        assert!(
+            reconcile_and_apply_filtered(&mut b, &mut store, None, Some("0000:04:00.0")).is_err()
+        );
+        assert!(check_watch_scope(&store, &b.gpus, filter).is_err());
+        reconcile_and_apply_filtered(&mut b, &mut store, None, Some("0000:04:00.0")).unwrap();
+        assert_eq!(store.profiles[&b.gpus[0].id].gpc_ndiv, 172);
+        assert_eq!(
+            b.maps["v100_p0_gpc_ndiv_map"].exact_value("0000:04:00.0"),
+            Some(0)
+        );
+        assert!(check_watch_scope(&store, &b.gpus, filter).is_ok());
     }
 
     #[test]
