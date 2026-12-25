@@ -87,6 +87,10 @@ pub trait TuneBackend {
         Ok(ClockMode::Standard)
     }
     fn discover_gpus(&self) -> Vec<DiscoveredGpu>;
+    /// Absence from the bound GPU inventory does not establish PCI absence.
+    fn pci_slot_empty(&self, _bdf: &str) -> bool {
+        false
+    }
     fn manual_overrides(&self) -> ManualOverrides;
     fn v100_pmu_volt_enabled(&self) -> bool;
     fn read_hwmon(&self, bdf: &str) -> HwmonSample;
@@ -273,6 +277,15 @@ impl LinuxBackend {
 }
 
 impl TuneBackend for LinuxBackend {
+    fn pci_slot_empty(&self, bdf: &str) -> bool {
+        let Some(slot) = normalize_bdf(bdf) else {
+            return false;
+        };
+        self.sys_pci_root.is_dir()
+            && std::fs::symlink_metadata(self.sys_pci_root.join(slot))
+                .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+    }
+
     fn clock_mode(&self) -> io::Result<ClockMode> {
         ClockMode::detect(&self.params_dir)
     }
@@ -1147,6 +1160,11 @@ fn apply_profiles_to_sysfs_inner<B: TuneBackend>(
         if overrides.is_locked(global_param, Some(param), canonical_bdf) {
             return Ok(());
         }
+        if mode.is_rail(family) && slot_outside_inventory(backend, gpus, canonical_bdf) {
+            return Err(io::Error::other(format!(
+                "cannot retire occupied or unknown PCI slot {canonical_bdf}"
+            )));
+        }
         load_map(param, initial, pending, backend)?;
         if successor_owner_for_slot(
             gpus,
@@ -1967,7 +1985,9 @@ pub fn reset_profiles<B: TuneBackend>(
     if mode == ClockMode::Sxm2Rail && filter.is_some() && cleanup_targets.len() > 1 {
         let param = GpuFamily::Gv100.gpc_map_param().expect("GV100 GPC map");
         if let Ok(map) = backend.read_sysfs_map(param) {
-            if let Some(current) = rail_reset_slot(&discovered, filter, &overrides, store, &map) {
+            if let Some(current) =
+                rail_reset_slot(backend, &discovered, filter, &overrides, store, &map)
+            {
                 if let Some(pos) = cleanup_targets
                     .iter()
                     .position(|entry| entry.family == GpuFamily::Gv100 && entry.bdf == current)
@@ -2020,6 +2040,11 @@ pub fn reset_profiles<B: TuneBackend>(
                     Err(e) => return Err(e),
                 }
                 continue;
+            }
+            if mode.is_rail(family) && slot_outside_inventory(backend, &discovered, bdf) {
+                return Err(io::Error::other(format!(
+                    "cannot reset occupied or unknown PCI slot {bdf}"
+                )));
             }
             match update_single_gpu_param(backend, param, bdf, RestoreTarget::Remove, false) {
                 Ok(()) => {}
@@ -3487,9 +3512,13 @@ fn commit_before_exit<B: TuneBackend>(
         eprintln!("nvdriver-tune: shutdown log incomplete; revoking Rail certification");
         dirty = revoke_lost_coverage(&mut store, &backend.discover_gpus(), filter);
     }
+    let current = backend.discover_gpus();
     for item in queue.iter() {
-        let gpu = &item.gpu;
+        let Some(gpu) = current.iter().find(|g| g.id == item.gpu.id) else {
+            continue;
+        };
         if gpu.family != GpuFamily::Gv100
+            || !matches_gpu_filter(gpu, filter)
             || !item.event.kind.is_sm()
             || store.effective_reset_gen(&gpu.id) != item.observed_reset_gen
             || is_fault_before_reset(&store, &gpu.id, &item.event, boot.as_deref())
@@ -3606,7 +3635,12 @@ fn rail_reset_card<'a>(
     Some(gpu)
 }
 
-fn rail_reset_slot(
+fn slot_outside_inventory<B: TuneBackend>(backend: &B, gpus: &[DiscoveredGpu], bdf: &str) -> bool {
+    !gpus.iter().any(|g| g.bdf == bdf) && !backend.pci_slot_empty(bdf)
+}
+
+fn rail_reset_slot<B: TuneBackend>(
+    backend: &B,
     gpus: &[DiscoveredGpu],
     filter: Option<&str>,
     locks: &ManualOverrides,
@@ -3621,6 +3655,16 @@ fn rail_reset_slot(
     }
     // Only an exact, previously authorized empty slot may stand in for
     // a missing card. Never infer ownership from a reused PCI address.
+    let recorded = store
+        .profiles
+        .values()
+        .filter(|p| {
+            p.family == GpuFamily::Gv100
+                && p.has_stable_identity()
+                && matches_profile_filter(p, gpus, filter)
+        })
+        .flat_map(|p| std::iter::once(&p.last_bdf).chain(&p.pending_retire_bdfs))
+        .filter_map(|bdf| normalize_bdf(bdf));
     let offline = store
         .pending_reset_bdfs
         .iter()
@@ -3628,8 +3672,10 @@ fn rail_reset_slot(
             e.family == GpuFamily::Gv100 && matches_pending_reset_filter(e, gpus, Some(selector))
         })
         .filter_map(|e| normalize_bdf(&e.bdf))
+        .chain(recorded)
         .filter(|bdf| {
             !gpus.iter().any(|g| g.bdf == *bdf)
+                && backend.pci_slot_empty(bdf)
                 && !locks.is_locked(Some("v100_p0_gpc_ndiv"), Some(param), bdf)
         });
     live.map(|g| g.bdf.clone())
@@ -3657,6 +3703,7 @@ fn check_rail_takeover<B: TuneBackend>(
     // what remains, including wildcard selectors and every other board.
     if reset_gpu.is_some() {
         if let Some(bdf) = rail_reset_slot(
+            backend,
             &backend.discover_gpus(),
             reset_gpu,
             &backend.manual_overrides(),
@@ -3900,6 +3947,7 @@ mod tests {
     use super::*;
 
     struct MockBackend {
+        unbound: Vec<String>,
         deliveries: BTreeSet<String>,
         mode: ClockMode,
         probes: Vec<(ClockDomain, u16)>,
@@ -3942,6 +3990,7 @@ mod tests {
             let mut max_good_gpc = BTreeMap::new();
             max_good_gpc.insert(bdf.to_string(), max_gpc);
             Self {
+                unbound: Vec::new(),
                 deliveries: BTreeSet::new(),
                 mode: ClockMode::Standard,
                 probes: Vec::new(),
@@ -3979,6 +4028,9 @@ mod tests {
     }
 
     impl TuneBackend for MockBackend {
+        fn pci_slot_empty(&self, bdf: &str) -> bool {
+            !self.unbound.iter().any(|s| s == bdf) && !self.gpus.iter().any(|g| g.bdf == bdf)
+        }
         fn clock_mode(&self) -> io::Result<ClockMode> {
             Ok(self.mode)
         }
@@ -5183,6 +5235,37 @@ mod tests {
     }
 
     #[test]
+    fn teardown_rechecks_selector_and_lock_after_a_move() {
+        let old = "0000:03:00.0";
+        let new = "0000:04:00.0";
+        let path = std::env::temp_dir().join(format!("rail-exit-move-{}", sys::current_pid()));
+        let mut b = MockBackend::with_v100(old, 33, 74, 172);
+        b.mode = ClockMode::Sxm2Rail;
+        let mut store = ProfileStore::new();
+        calibrate_gpus(&mut b, &mut store, Some(&path), None, false).unwrap();
+        let id = b.gpus[0].id.clone();
+        let mut queue = VecDeque::new();
+        b.kmsg.push(rail_event(old, FaultKind::SmFault { xid: 13 }));
+        drain_and_stamp_faults(&mut b, &store, &mut queue, None, ClockMode::Sxm2Rail);
+        b.gpus[0].bdf = new.into();
+        commit_before_exit(&mut b, &path, &mut queue, Some(old)).unwrap();
+        assert_eq!(
+            ProfileStore::load(&path).unwrap().profiles[&id].gpc_min_bad_ndiv,
+            0
+        );
+        b.overrides.mapped_bdfs.insert(
+            "v100_p0_gpc_ndiv_map".into(),
+            BdfClockMap::parse("0000:04:00.0=172"),
+        );
+        commit_before_exit(&mut b, &path, &mut queue, Some(&id)).unwrap();
+        assert_eq!(
+            ProfileStore::load(&path).unwrap().profiles[&id].gpc_min_bad_ndiv,
+            0
+        );
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn teardown_commits_a_queued_rail_fault_without_live_delivery() {
         let bdf = "0000:03:00.0";
         let mut b = MockBackend::with_v100(bdf, 33, 74, 172);
@@ -5376,7 +5459,7 @@ mod tests {
     }
 
     #[test]
-    fn rail_offline_reset_requires_saved_intent_and_empty_slot() {
+    fn rail_offline_reset_requires_saved_ownership_and_empty_slot() {
         let bdf = "0000:04:00.0";
         let param = "v100_p0_gpc_ndiv_map";
         let mut b = MockBackend::with_v100(bdf, 44, 74, 172);
@@ -5395,6 +5478,11 @@ mod tests {
         assert!(check_rail_takeover(&b, Some(&id), &saved).is_err());
         b.gpus.clear();
         assert!(check_rail_takeover(&b, Some(&id), &ProfileStore::new()).is_err());
+        b.unbound.push(bdf.into());
+        assert!(check_rail_takeover(&b, Some(&id), &saved).is_err());
+        assert!(reset_profiles(&mut b, &mut saved, Some(&path), Some(&id)).is_err());
+        assert_eq!(b.maps[param].exact_value(bdf), Some(190));
+        b.unbound.clear();
         check_rail_takeover(&b, Some(&id), &saved).unwrap();
         reset_profiles(&mut b, &mut saved, Some(&path), Some(&id)).unwrap();
         assert_eq!(b.maps[param], BdfClockMap::parse("0000:03:00.0=160"));
@@ -5403,6 +5491,29 @@ mod tests {
             .pending_reset_bdfs
             .is_empty());
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn first_offline_reset_can_use_a_stable_profile_at_an_empty_slot() {
+        let bdf = "0000:04:00.0";
+        let param = "v100_p0_gpc_ndiv_map";
+        let mut b = MockBackend::with_v100(bdf, 44, 74, 172);
+        b.mode = ClockMode::Sxm2Rail;
+        let mut store = ProfileStore::new();
+        let p = GpuProfile::new_for_gpu(&b.gpus.remove(0));
+        let id = p.id.clone();
+        store.profiles.insert(id.clone(), p);
+        b.maps
+            .insert(param.into(), BdfClockMap::parse("0000:04:00.0=190"));
+        b.unbound.push(bdf.into());
+        assert!(check_rail_takeover(&b, Some(&id), &store).is_err());
+        b.unbound.clear();
+        check_rail_takeover(&b, Some(&id), &store).unwrap();
+        assert_eq!(
+            reset_profiles(&mut b, &mut store, None, Some(&id)).unwrap(),
+            1
+        );
+        assert!(b.maps[param].is_empty());
     }
 
     #[test]
