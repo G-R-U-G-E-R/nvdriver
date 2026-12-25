@@ -98,6 +98,9 @@ pub trait TuneBackend {
         entries: &BdfClockMap,
     ) -> Result<(), SysfsWriteError>;
     fn drain_kmsg_events(&mut self) -> Vec<FaultEvent>;
+    fn kmsg_deferred(&self) -> bool {
+        false
+    }
     fn requeue_kmsg_events(&mut self, events: Vec<FaultEvent>);
     fn settle_clock_change(&mut self, gpu: &DiscoveredGpu, domain: ClockDomain, target_ndiv: u16);
     fn probe_hbm(&mut self, gpu: &DiscoveredGpu, ndiv: u16, multi_gv100: bool) -> ProbeOutcome;
@@ -186,6 +189,7 @@ impl LinuxBackend {
         bdf: &str,
         domain: ClockDomain,
         multi_gv100: bool,
+        preserve: bool,
     ) -> Option<String> {
         let events = self.pull_raw_kmsg();
         let target_gpu_id = pci_gpu_id_of_bdf(bdf);
@@ -230,6 +234,9 @@ impl LinuxBackend {
 
             if let Some(reason) = matched {
                 fault_reason = Some(reason);
+                if preserve {
+                    self.pending_kmsg.push_back(ev);
+                }
                 // Preserve any remaining drained events for the live handler.
                 self.pending_kmsg.extend(iter);
                 break;
@@ -320,6 +327,10 @@ impl TuneBackend for LinuxBackend {
 
     fn drain_kmsg_events(&mut self) -> Vec<FaultEvent> {
         self.pull_raw_kmsg()
+    }
+
+    fn kmsg_deferred(&self) -> bool {
+        self.kmsg.as_ref().is_some_and(KmsgTail::deferred)
     }
 
     fn requeue_kmsg_events(&mut self, events: Vec<FaultEvent>) {
@@ -460,7 +471,7 @@ impl LinuxBackend {
                 gpu.family.hbm_ndiv_to_mhz(ndiv),
                 if rail { 0.5 } else { HBM_CLOCK_TOL_MHZ },
                 is_busy,
-                || self.check_gpu_fault(&bdf, ClockDomain::Hbm, multi_gv100),
+                || self.check_gpu_fault(&bdf, ClockDomain::Hbm, multi_gv100, false),
                 || read_hwmon_sample(&clk_sys_pci, &clk_bdf).mem_clock_mhz,
             ),
             ClockDomain::Gpc => bench::run_sm_probe(
@@ -469,7 +480,7 @@ impl LinuxBackend {
                 gpu.family.gpc_ndiv_to_mhz(ndiv),
                 if rail { 1.0 } else { GPC_CLOCK_TOL_MHZ },
                 is_busy,
-                || self.check_gpu_fault(&bdf, ClockDomain::Gpc, multi_gv100),
+                || self.check_gpu_fault(&bdf, ClockDomain::Gpc, multi_gv100, false),
                 || read_hwmon_sample(&clk_sys_pci, &clk_bdf).gpc_clock_mhz,
             ),
             ClockDomain::None => ProbeOutcome::Unavailable,
@@ -513,7 +524,8 @@ impl LinuxBackend {
                 ProbeOutcome::Passed { .. } | ProbeOutcome::ClockNotApplied { .. }
             )
         {
-            if let Some(reason) = self.check_gpu_fault(&bdf, domain, multi_gv100) {
+            let unconfirmed = matches!(outcome, ProbeOutcome::ClockNotApplied { .. });
+            if let Some(reason) = self.check_gpu_fault(&bdf, domain, multi_gv100, unconfirmed) {
                 // A late event invalidates an inconclusive trial, but is
                 // not evidence that the requested divider ever ran.
                 return late_probe_fault(outcome, reason);
@@ -884,11 +896,31 @@ fn effective_gpc_restore(
     }
 }
 
+/// A pending removal and no requested override are distinct. A failed Rail
+/// ladder still owns an explicit zero even after the delivery marker clears.
+fn gpc_map_target(
+    mode: ClockMode,
+    prof: &GpuProfile,
+    gpu: &DiscoveredGpu,
+    pmu_volt_enabled: bool,
+) -> Option<RestoreTarget> {
+    let target = match prof.pending_restore_gpc {
+        Some(rt) => effective_gpc_restore(prof, gpu.family, rt, pmu_volt_enabled),
+        None if prof.gpc_ndiv != 0 => {
+            RestoreTarget::Set(cap_gpc_ndiv(gpu.family, prof.gpc_ndiv, pmu_volt_enabled))
+        }
+        None => RestoreTarget::Remove,
+    };
+    let effective = mode.recovery_target(gpu, ClockDomain::Gpc, target, Some(prof));
+    (prof.pending_restore_gpc.is_some() || effective != RestoreTarget::Remove).then_some(effective)
+}
+
 fn expected_gpu_map_value(
     prof: &GpuProfile,
-    family: GpuFamily,
+    gpu: &DiscoveredGpu,
     domain: ClockDomain,
     pmu_volt_enabled: bool,
+    mode: ClockMode,
 ) -> Option<u16> {
     match domain {
         ClockDomain::Hbm => {
@@ -903,24 +935,26 @@ fn expected_gpu_map_value(
                 None
             }
         }
-        ClockDomain::Gpc => {
-            if let Some(rt) = prof.pending_restore_gpc {
-                match effective_gpc_restore(prof, family, rt, pmu_volt_enabled) {
-                    RestoreTarget::Set(v) => Some(v),
-                    RestoreTarget::Remove => None,
-                }
-            } else if prof.gpc_ndiv != 0 {
-                Some(cap_gpc_ndiv(family, prof.gpc_ndiv, pmu_volt_enabled))
-            } else {
-                None
-            }
-        }
+        ClockDomain::Gpc => match gpc_map_target(mode, prof, gpu, pmu_volt_enabled)? {
+            RestoreTarget::Set(v) => Some(v),
+            RestoreTarget::Remove => None,
+        },
         ClockDomain::None => None,
     }
 }
 
+fn successor_matches(
+    mode: ClockMode,
+    gpu: &DiscoveredGpu,
+    actual: Option<u16>,
+    expected: Option<u16>,
+) -> bool {
+    actual == expected || (actual.is_none() && !(mode.is_rail(gpu.family) && expected == Some(0)))
+}
+
 /// Returns the discovered GPU other than `owner_id` (if any) currently occupying
 /// `canonical_bdf` that holds an active persisted override in the same kernel map parameter.
+#[allow(clippy::too_many_arguments)]
 fn successor_owner_for_slot<'a>(
     gpus: &'a [DiscoveredGpu],
     store: &ProfileStore,
@@ -928,6 +962,8 @@ fn successor_owner_for_slot<'a>(
     family: GpuFamily,
     canonical_bdf: &str,
     domain: ClockDomain,
+    mode: ClockMode,
+    pmu_volt_enabled: bool,
 ) -> Option<&'a DiscoveredGpu> {
     gpus.iter().find(|g| {
         g.bdf == canonical_bdf
@@ -946,7 +982,7 @@ fn successor_owner_for_slot<'a>(
                         && store
                             .profiles
                             .get(&g.id)
-                            .is_some_and(|p| p.gpc_ndiv != 0 || p.pending_restore_gpc.is_some())
+                            .is_some_and(|p| gpc_map_target(mode, p, g, pmu_volt_enabled).is_some())
                 }
                 ClockDomain::None => false,
             }
@@ -1053,7 +1089,17 @@ fn apply_profiles_to_sysfs_inner<B: TuneBackend>(
             return Ok(());
         }
         load_map(param, initial, pending, backend)?;
-        if successor_owner_for_slot(gpus, store, owner_id, family, canonical_bdf, domain).is_some()
+        if successor_owner_for_slot(
+            gpus,
+            store,
+            owner_id,
+            family,
+            canonical_bdf,
+            domain,
+            mode,
+            pmu_volt_enabled,
+        )
+        .is_some()
         {
             // Keep the successor's slot untouched here; completion is verified AFTER step 2,
             // HBM recheck, and step 3 commit so deferred successor writes keep the intent alive.
@@ -1325,18 +1371,7 @@ fn apply_profiles_to_sysfs_inner<B: TuneBackend>(
 
         if let Some(gpc_param) = gpu.family.gpc_map_param() {
             if !overrides.is_locked(Some("v100_p0_gpc_ndiv"), Some(gpc_param), &gpu.bdf) {
-                // A failed Rail ladder must remain at boot P0 across restarts,
-                // even after a previous write's pending marker was cleared.
-                let fallback =
-                    mode.recovery_target(gpu, ClockDomain::Gpc, RestoreTarget::Remove, Some(prof));
-                if let Some(restore_target) = prof.pending_restore_gpc {
-                    let effective_restore =
-                        effective_gpc_restore(prof, gpu.family, restore_target, pmu_volt_enabled);
-                    let effective_restore = if effective_restore == RestoreTarget::Remove {
-                        fallback
-                    } else {
-                        effective_restore
-                    };
+                if let Some(effective_restore) = gpc_map_target(mode, prof, gpu, pmu_volt_enabled) {
                     load_map(gpc_param, &mut initial_maps, &mut pending_maps, backend)?;
                     let map = pending_maps.get_mut(gpc_param).expect("loaded above");
                     match effective_restore {
@@ -1347,20 +1382,10 @@ fn apply_profiles_to_sysfs_inner<B: TuneBackend>(
                             map.set_exact(&gpu.bdf, v)?;
                         }
                     }
-                    force_write_params.insert(gpc_param);
-                    clear_gpc_restore = true;
-                    if prof.pending_sync_gpc {
-                        clear_sync_gpc = true;
-                    }
-                    gpu_applied = true;
-                } else if prof.gpc_ndiv != 0 || fallback == RestoreTarget::Set(0) {
-                    let capped = cap_gpc_ndiv(gpu.family, prof.gpc_ndiv, pmu_volt_enabled);
-                    load_map(gpc_param, &mut initial_maps, &mut pending_maps, backend)?;
-                    let map = pending_maps.get_mut(gpc_param).expect("loaded above");
-                    map.set_exact(&gpu.bdf, capped)?;
-                    if prof.pending_sync_gpc {
+                    clear_gpc_restore = prof.pending_restore_gpc.is_some();
+                    clear_sync_gpc = prof.pending_sync_gpc;
+                    if clear_gpc_restore || clear_sync_gpc {
                         force_write_params.insert(gpc_param);
-                        clear_sync_gpc = true;
                     }
                     gpu_applied = true;
                 }
@@ -1479,13 +1504,20 @@ fn apply_profiles_to_sysfs_inner<B: TuneBackend>(
                     initial_maps.get(param)
                 };
                 let final_val = final_map.and_then(|m| m.exact_value(canonical_bdf));
-                if let Some(succ) =
-                    successor_owner_for_slot(gpus, store, owner_id, family, canonical_bdf, domain)
-                {
+                if let Some(succ) = successor_owner_for_slot(
+                    gpus,
+                    store,
+                    owner_id,
+                    family,
+                    canonical_bdf,
+                    domain,
+                    mode,
+                    pmu_volt_enabled,
+                ) {
                     let succ_expected = store.profiles.get(&succ.id).and_then(|p| {
-                        expected_gpu_map_value(p, succ.family, domain, pmu_volt_enabled)
+                        expected_gpu_map_value(p, succ, domain, pmu_volt_enabled, mode)
                     });
-                    if !(final_val.is_none() || final_val == succ_expected) {
+                    if !successor_matches(mode, succ, final_val, succ_expected) {
                         return false;
                     }
                 } else if final_val.is_some() {
@@ -1706,7 +1738,7 @@ pub fn reset_profiles<B: TuneBackend>(
     state_path: Option<&Path>,
     filter: Option<&str>,
 ) -> io::Result<usize> {
-    let (_, overrides, pmu_volt_enabled) = policy(backend)?;
+    let (mode, overrides, pmu_volt_enabled) = policy(backend)?;
     let discovered = backend.discover_gpus();
     let mut removed_bdfs: Vec<PendingReset> = Vec::new();
     let mut reset_gpu_ids: Vec<String> = Vec::new();
@@ -1860,18 +1892,25 @@ pub fn reset_profiles<B: TuneBackend>(
             if overrides.is_locked(global_param, Some(param), bdf) {
                 continue;
             }
-            if let Some(succ) =
-                successor_owner_for_slot(&discovered, store, None, family, bdf, domain)
-            {
+            if let Some(succ) = successor_owner_for_slot(
+                &discovered,
+                store,
+                None,
+                family,
+                bdf,
+                domain,
+                mode,
+                pmu_volt_enabled,
+            ) {
                 // Preserve a kept successor's override; acknowledge completion only if the live
                 // map is absent/unloaded or already matches the successor's expected target.
                 match backend.read_sysfs_map(param) {
                     Ok(map) => {
                         let cur_val = map.exact_value(bdf);
                         let succ_expected = store.profiles.get(&succ.id).and_then(|p| {
-                            expected_gpu_map_value(p, succ.family, domain, pmu_volt_enabled)
+                            expected_gpu_map_value(p, succ, domain, pmu_volt_enabled, mode)
                         });
-                        if !(cur_val.is_none() || cur_val == succ_expected) {
+                        if !successor_matches(mode, succ, cur_val, succ_expected) {
                             all_domains_done = false;
                         }
                     }
@@ -2294,6 +2333,11 @@ fn probe_domain_ladder<B: TuneBackend>(
                     safe_prior,
                     prev_status,
                 )?;
+                if mode.is_rail(gpu.family) && matches!(result, LadderResult::AbortedNonFault) {
+                    // Attribute preserved late faults through the normal live
+                    // policy after the pre-trial profile has been restored.
+                    flush_kmsg_before_probe(backend, store, state_path, filter_gpu)?;
+                }
                 return Ok(result);
             }
         }
@@ -3033,20 +3077,33 @@ fn process_retry_events<B: TuneBackend>(
 /// faults as pending delivery without opening a device or writing sysfs.
 /// The caller holds the mode and profile locks. Reload once, compute the
 /// decision once, then retry only persistence (never the demotion).
-fn commit_before_exit(
+fn commit_before_exit<B: TuneBackend>(
+    backend: &mut B,
     path: &Path,
-    queue: &VecDeque<BoundFaultEvent>,
-    locks: &ManualOverrides,
-    boot: Option<&str>,
+    queue: &mut VecDeque<BoundFaultEvent>,
+    filter: Option<&str>,
 ) -> io::Result<()> {
     let mut store = ProfileStore::load(path)?;
+    // Include the probe's preserved events and unread batches even when the
+    // retry queue started empty. Bound shutdown under a continuous log flood.
+    for _ in 0..16 {
+        drain_and_stamp_faults(backend, &store, queue, filter);
+        if !backend.kmsg_deferred() {
+            break;
+        }
+    }
+    if backend.kmsg_deferred() {
+        eprintln!("nvdriver-tune: shutdown log drain limit reached; unread faults may remain");
+    }
+    let locks = backend.manual_overrides();
+    let boot = backend.current_boot_id();
     let mut dirty = false;
-    for item in queue {
+    for item in queue.iter() {
         let gpu = &item.gpu;
         if gpu.family != GpuFamily::Gv100
             || !matches!(item.event.kind, FaultKind::SmFault { .. })
             || store.effective_reset_gen(&gpu.id) != item.observed_reset_gen
-            || is_fault_before_reset(&store, &gpu.id, &item.event, boot)
+            || is_fault_before_reset(&store, &gpu.id, &item.event, boot.as_deref())
             || locks.is_locked(
                 Some("v100_p0_gpc_ndiv"),
                 gpu.family.gpc_map_param(),
@@ -3059,6 +3116,11 @@ fn commit_before_exit(
             .profiles
             .entry(gpu.id.clone())
             .or_insert_with(|| GpuProfile::new_for_gpu(gpu));
+        // No clock delivery occurs in this loop. Once a target is pending,
+        // further events cannot establish failure at that undelivered rung.
+        if p.pending_sync_gpc || p.pending_restore_gpc.is_some() {
+            continue;
+        }
         if p.demote_with_gpc_ladder(ClockMode::Sxm2Rail.gpc_ladder(gpu.family, false), true)
             .is_some()
         {
@@ -3151,14 +3213,9 @@ pub fn watch_in_mode(
         check_owner(backend.clock_mode()?, initial_mode)?;
         let exhausted = bench::exhausted_teardown_gpus();
         if !exhausted.is_empty() {
-            if rail_watch && !retry_events.is_empty() {
+            if rail_watch {
                 let saved = lock_operation(state_path, initial_mode).and_then(|_locks| {
-                    commit_before_exit(
-                        state_path,
-                        &retry_events,
-                        &backend.manual_overrides(),
-                        backend.current_boot_id().as_deref(),
-                    )
+                    commit_before_exit(&mut backend, state_path, &mut retry_events, filter_gpu)
                 });
                 if let Err(e) = saved {
                     let ids: BTreeSet<_> = retry_events.iter().map(|item| &item.gpu.id).collect();
@@ -4193,23 +4250,46 @@ mod tests {
         // A directory cannot be replaced by the profile rename.
         process_retry_events(&mut b, &mut store, Some(&dir), &mut queue, &mut sync, None);
         assert_eq!(queue.len(), 1);
-        assert!(commit_before_exit(&dir, &queue, &b.overrides, None).is_err());
+        assert!(commit_before_exit(&mut b, &dir, &mut queue, None).is_err());
         let path = dir.join("profile");
-        commit_before_exit(&path, &queue, &b.overrides, None).unwrap();
+        b.kmsg.push(queue[0].event.clone());
+        commit_before_exit(&mut b, &path, &mut queue, None).unwrap();
+        assert_eq!(queue.len(), 2);
+        assert!(b.kmsg.is_empty());
         assert!(b.write_counts.is_empty());
         let mut reloaded = ProfileStore::load(&path).unwrap();
         assert!(reloaded.profiles[&id].pending_sync_gpc);
+        assert_eq!(reloaded.profiles[&id].gpc_min_bad_ndiv, 172);
         reconcile_and_apply(&mut b, &mut reloaded, None).unwrap();
         assert_eq!(reloaded.profiles[&id].demotions, 1);
         assert_eq!(b.maps["v100_p0_gpc_ndiv_map"].exact_value(bdf), Some(168));
         reloaded.global_reset_gen = 1;
         reloaded.save_atomic(&path).unwrap();
-        commit_before_exit(&path, &queue, &b.overrides, None).unwrap();
+        commit_before_exit(&mut b, &path, &mut queue, None).unwrap();
         assert_eq!(
             ProfileStore::load(&path).unwrap().profiles[&id].demotions,
             1
         );
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn teardown_drains_an_initially_empty_retry_queue() {
+        let bdf = "0000:03:00.0";
+        let mut b = MockBackend::with_v100(bdf, 33, 74, 172);
+        b.mode = ClockMode::Sxm2Rail;
+        b.kmsg.push(FaultEvent {
+            bdf: Some(bdf.into()),
+            gpu_id: None,
+            kmsg_ts_us: None,
+            kind: FaultKind::SmFault { xid: 13 },
+        });
+        let path = std::env::temp_dir().join(format!("rail-final-{}", sys::current_pid()));
+        commit_before_exit(&mut b, &path, &mut VecDeque::new(), None).unwrap();
+        let loaded = ProfileStore::load(&path).unwrap();
+        assert_eq!(loaded.profiles[&b.gpus[0].id].gpc_ndiv, 168);
+        assert!(b.write_counts.is_empty());
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
@@ -4584,6 +4664,39 @@ mod tests {
         assert!(after.pending_reset_bdfs.is_empty());
 
         let _ = std::fs::remove_file(&state_path);
+    }
+
+    #[test]
+    fn filtered_cleanup_preserves_successors_persisted_rail_zero() {
+        let slot = "0000:81:00.0";
+        let param = "v100_p0_gpc_ndiv_map";
+        for reset in [false, true] {
+            let mut b = MockBackend::with_v100("0000:82:00.0", 1, 82, 172);
+            b.mode = ClockMode::Sxm2Rail;
+            b.gpus.extend(MockBackend::with_v100(slot, 2, 82, 172).gpus);
+            let mut a = GpuProfile::new_for_gpu(&b.gpus[0]);
+            let id = a.id.clone();
+            a.pending_retire_bdfs.push(slot.into());
+            let mut successor = GpuProfile::new_for_gpu(&b.gpus[1]);
+            successor.status = ProfileStatus::Failed;
+            successor.gpc_min_bad_ndiv = 74;
+            let mut store = ProfileStore::new();
+            store.profiles.insert(id.clone(), a);
+            store.profiles.insert(successor.id.clone(), successor);
+            store.record_pending_reset(GpuFamily::Gv100, slot, Some(&id));
+            b.maps
+                .entry(param.into())
+                .or_default()
+                .set_exact(slot, 0)
+                .unwrap();
+            if reset {
+                reset_profiles(&mut b, &mut store, None, Some(&id)).unwrap();
+            } else {
+                reconcile_and_apply_filtered(&mut b, &mut store, None, Some(&id)).unwrap();
+                assert!(store.profiles[&id].pending_retire_bdfs.is_empty());
+            }
+            assert_eq!(b.maps[param].exact_value(slot), Some(0));
+        }
     }
 
     #[test]
