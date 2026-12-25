@@ -810,7 +810,7 @@ pub fn reconcile_and_apply_filtered<B: TuneBackend>(
     let gpus = backend.discover_gpus();
     let (mode, overrides, pmu_volt) = policy(backend)?;
 
-    let mut dirty = false;
+    let mut dirty = recover_stale_watch(backend, mode, store, &gpus, filter_gpu);
     for prof in store.profiles.values_mut() {
         if !matches_profile_filter(prof, &gpus, filter_gpu) {
             continue;
@@ -900,6 +900,7 @@ pub fn apply_profiles_to_sysfs<B: TuneBackend>(
     let mode = backend.clock_mode()?;
     let mut overrides = overrides.clone();
     mode.protect_hbm(&mut overrides);
+    recover_stale_watch(backend, mode, store, gpus, None);
     let _ = apply_profiles_to_sysfs_inner(
         backend,
         store,
@@ -3158,14 +3159,15 @@ impl FaultKind {
 }
 
 fn revoke_rail_gpc(p: &mut GpuProfile) {
+    if p.testing_domain == ClockDomain::Gpc {
+        // Consume an interrupted trial once, then override any proposed
+        // step-down with boot P0. Keep the independent HBM breadcrumb.
+        p.reconcile_with_gpc_ladder(ClockMode::Sxm2Rail.gpc_ladder(p.family, false));
+    }
     p.gpc_ndiv = 0;
     p.sm_gflops = 0.0;
     p.pending_restore_gpc = Some(RestoreTarget::Set(0));
     p.pending_sync_gpc = true;
-    if p.testing_domain == ClockDomain::Gpc {
-        p.testing_domain = ClockDomain::None;
-        p.testing_ndiv = 0;
-    }
     p.status = ProfileStatus::Failed;
     p.updated_epoch = now_epoch();
 }
@@ -3378,6 +3380,29 @@ fn revoke_lost_coverage(
     dirty
 }
 
+/// The real standalone CLI owns the session lock, so no watcher can
+/// still be processing an item behind this marker.
+fn recover_stale_watch<B: TuneBackend>(
+    backend: &B,
+    mode: ClockMode,
+    store: &mut ProfileStore,
+    gpus: &[DiscoveredGpu],
+    filter: Option<&str>,
+) -> bool {
+    if backend.watch_owns_faults() || mode != ClockMode::Sxm2Rail {
+        return false;
+    }
+    let mut dirty = false;
+    for p in store.profiles.values_mut() {
+        if p.rail_watch_open && mode.is_rail(p.family) && matches_profile_filter(p, gpus, filter) {
+            revoke_rail_gpc(p);
+            p.rail_watch_open = false;
+            dirty = true;
+        }
+    }
+    dirty
+}
+
 /// A new watcher opens at the end of kmsg. It cannot prove the previous
 /// watcher persisted its last drain. Fence each selected identity before
 /// the first probe or live drain, including cards added after startup.
@@ -3389,6 +3414,17 @@ fn arm_rail_watch(
     startup: bool,
 ) -> io::Result<()> {
     let mut dirty = false;
+    for gpu in gpus {
+        if gpu.family == GpuFamily::Gv100
+            && gpu.has_stable_identity()
+            && matches_gpu_filter(gpu, filter)
+        {
+            store
+                .profiles
+                .entry(gpu.id.clone())
+                .or_insert_with(|| GpuProfile::new_for_gpu(gpu));
+        }
+    }
     for p in store.profiles.values_mut() {
         if p.family != GpuFamily::Gv100 || !matches_profile_filter(p, gpus, filter) {
             continue;
@@ -3462,14 +3498,8 @@ fn commit_before_exit<B: TuneBackend>(
             dirty = true;
         }
     }
-    // Close the watch marker atomically with the last pending decisions.
-    let gpus = backend.discover_gpus();
-    for p in store.profiles.values_mut() {
-        if p.rail_watch_open && matches_profile_filter(p, &gpus, filter) {
-            p.rail_watch_open = false;
-            dirty = true;
-        }
-    }
+    // Teardown is unconfirmed: faults can still arrive after the final
+    // drain. Leave the marker open for the next exclusive owner.
     if !dirty {
         return Ok(());
     }
@@ -3550,6 +3580,7 @@ pub fn watch_in_mode(
     let mut needs_sysfs_resync = false;
     let mut last_warning = None::<Instant>;
     let rail_watch = initial_mode == ClockMode::Sxm2Rail && !dry_run;
+    let _session = rail_watch.then(StateLock::rail_session).transpose()?;
     backend.rail_watch = rail_watch;
     if rail_watch {
         let _lock = lock_operation(state_path, initial_mode)?;
@@ -4829,7 +4860,65 @@ mod tests {
             );
             assert_eq!(b.maps["v100_p0_gpc_ndiv_map"].exact_value(bdf), Some(0));
             commit_before_exit(&mut b, &path, &mut VecDeque::new(), None).unwrap();
-            assert!(!ProfileStore::load(&path).unwrap().profiles[&b.gpus[0].id].rail_watch_open);
+            assert!(ProfileStore::load(&path).unwrap().profiles[&b.gpus[0].id].rail_watch_open);
+            std::fs::remove_file(&path).unwrap();
+        }
+    }
+
+    #[test]
+    fn missing_selected_identity_is_armed_after_reset_and_on_discovery() {
+        let bdf = "0000:03:00.0";
+        let mut b = MockBackend::with_v100(bdf, 33, 74, 172);
+        b.mode = ClockMode::Sxm2Rail;
+        b.gpus.push(
+            MockBackend::with_v100("0000:04:00.0", 44, 74, 172)
+                .gpus
+                .remove(0),
+        );
+        let path = std::env::temp_dir().join(format!("rail-arm-{}", sys::current_pid()));
+        let mut store = ProfileStore::new();
+        for startup in [true, false] {
+            arm_rail_watch(&mut store, &path, &b.gpus, Some(bdf), startup).unwrap();
+            let saved = ProfileStore::load(&path).unwrap();
+            assert_eq!(saved.profiles.len(), 1);
+            assert!(saved.profiles[&b.gpus[0].id].rail_watch_open);
+            reset_profiles(&mut b, &mut store, Some(&path), Some(bdf)).unwrap();
+            assert!(store.profiles.is_empty());
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn interrupted_trial_is_recorded_before_boot_recovery_by_each_owner() {
+        let bdf = "0000:03:00.0";
+        let path = std::env::temp_dir().join(format!("rail-crash-{}", sys::current_pid()));
+        for action in ["apply", "calibrate", "watch"] {
+            let mut b = MockBackend::with_v100(bdf, 33, 74, 172);
+            b.mode = ClockMode::Sxm2Rail;
+            b.watching = action == "watch";
+            let mut store = ProfileStore::new();
+            let mut p = GpuProfile::new_for_gpu(&b.gpus[0]);
+            p.rail_watch_open = true;
+            p.gpc_ndiv = 160;
+            p.status = ProfileStatus::Probing;
+            p.testing_domain = ClockDomain::Gpc;
+            p.testing_ndiv = 168;
+            store.profiles.insert(p.id.clone(), p);
+            store.save_atomic(&path).unwrap();
+            if b.watching {
+                arm_rail_watch(&mut store, &path, &b.gpus, None, true).unwrap();
+            }
+            if action == "apply" {
+                reconcile_and_apply(&mut b, &mut store, Some(&path)).unwrap();
+            } else {
+                calibrate_gpus(&mut b, &mut store, Some(&path), None, false).unwrap();
+            }
+            let saved = ProfileStore::load(&path).unwrap();
+            let p = &saved.profiles[&b.gpus[0].id];
+            assert_eq!((p.gpc_min_bad_ndiv, p.gpc_ndiv, p.demotions), (168, 0, 1));
+            assert_eq!(p.rail_watch_open, b.watching);
+            assert!(b.probes.is_empty());
+            assert_eq!(b.maps["v100_p0_gpc_ndiv_map"].exact_value(bdf), Some(0));
             std::fs::remove_file(&path).unwrap();
         }
     }

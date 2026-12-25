@@ -10,7 +10,7 @@ use nvdriver_tune::calibrate::{
     reset_profiles, verify_current, watch_in_mode, LinuxBackend, TuneBackend,
 };
 use nvdriver_tune::gpu::normalize_bdf;
-use nvdriver_tune::profile::{ProfileStore, DEFAULT_STATE_PATH, SXM2_STATE_PATH};
+use nvdriver_tune::profile::{ProfileStore, StateLock, DEFAULT_STATE_PATH, SXM2_STATE_PATH};
 use nvdriver_tune::sysfs::{ClockMode, SYSFS_PARAMS_DIR};
 
 const DEFAULT_POLICY_PATH: &str = "/etc/default/nvdriver-tune";
@@ -248,6 +248,20 @@ fn main() -> ExitCode {
         eprintln!("nvdriver-tune: verify requires --gpu BDF|ID and rejects --force");
         return ExitCode::from(2);
     }
+    let _session = if !dry_run
+        && mode == ClockMode::Sxm2Rail
+        && matches!(cmd.as_str(), "apply" | "calibrate")
+    {
+        match StateLock::rail_session() {
+            Ok(session) => Some(session),
+            Err(e) => {
+                eprintln!("nvdriver-tune: cannot acquire exclusive Rail session (stop watch before applying clocks): {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        None
+    };
     let _locks = if !dry_run && matches!(cmd.as_str(), "verify" | "reset" | "apply" | "calibrate") {
         match lock_operation(&state_path, mode) {
             Ok(locks) => Some(locks),

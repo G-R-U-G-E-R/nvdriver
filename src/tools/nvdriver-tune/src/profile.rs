@@ -1311,6 +1311,20 @@ impl StateLock {
     }
 
     fn owner_in(dir: &Path) -> io::Result<Self> {
+        Self::private_lock(dir, "owner.lock", sys::LOCK_EX)
+    }
+
+    /// Held across watch sleeps. A competing apply must not replay a
+    /// ceiling or treat an active watcher's crash marker as stale.
+    pub fn rail_session() -> io::Result<Self> {
+        Self::private_lock(
+            Path::new("/run/nvdriver-tune"),
+            "session.lock",
+            sys::LOCK_EX | sys::LOCK_NB,
+        )
+    }
+
+    fn private_lock(dir: &Path, name: &str, flags: i32) -> io::Result<Self> {
         fs::DirBuilder::new()
             .recursive(true)
             .mode(0o755)
@@ -1336,12 +1350,12 @@ impl StateLock {
             .truncate(false)
             .mode(0o600)
             .custom_flags(0x20000) // Linux O_NOFOLLOW
-            .open(path.join("owner.lock"))?;
+            .open(path.join(name))?;
         let meta = file.metadata()?;
         if !meta.is_file() || meta.uid() != uid || meta.mode() & 0o077 != 0 || meta.nlink() != 1 {
             return Err(io::Error::other("unsafe Rail lock file"));
         }
-        Self::lock(file)
+        Self::lock(file, flags)
     }
 
     pub fn acquire(state_path: &Path) -> io::Result<Self> {
@@ -1359,12 +1373,12 @@ impl StateLock {
             .write(true)
             .truncate(false)
             .open(PathBuf::from(lock_os))?;
-        Self::lock(file)
+        Self::lock(file, sys::LOCK_EX)
     }
 
-    fn lock(file: File) -> io::Result<Self> {
+    fn lock(file: File, flags: i32) -> io::Result<Self> {
         // SAFETY: the owned file keeps this descriptor live until unlock.
-        let rc = unsafe { sys::flock(file.as_raw_fd(), sys::LOCK_EX) };
+        let rc = unsafe { sys::flock(file.as_raw_fd(), flags) };
         if rc != 0 {
             return Err(io::Error::last_os_error());
         }
@@ -1397,6 +1411,11 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("rail-lock-{}", sys::current_pid()));
         fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
         let owner = StateLock::owner_in(&dir).unwrap();
+        let session = || StateLock::private_lock(&dir, "session.lock", sys::LOCK_EX | sys::LOCK_NB);
+        let live = session().unwrap();
+        assert_eq!(session().err().unwrap().kind(), io::ErrorKind::WouldBlock);
+        drop(live);
+        drop(session().unwrap());
         let first = StateLock::acquire(&dir.join("first")).unwrap();
         let second = StateLock::acquire(&dir.join("second")).unwrap();
         let contender = File::open(dir.join(".rail-owner/owner.lock")).unwrap();

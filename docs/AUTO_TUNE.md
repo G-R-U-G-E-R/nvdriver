@@ -61,9 +61,11 @@ stop tuning. Drivers without these switches retain the standard policy.
   for a new complete drain. It reports
   sustained backlog or lost coverage at most once per minute.
 - A Rail watcher marks each selected profile `rail_watch_open` before
-  consuming faults. If interrupted (including a service stop), the next
-  watcher cannot recover unread evidence from the old cursor. It persists
-  boot P0 for those profiles before applying clocks. Inspect the GPU and
+  consuming faults. A lifetime `session.lock` in the same private directory
+  excludes a second watcher and standalone `apply` or `calibrate` while
+  watch runs. After interruption (including service stop or exhausted
+  teardown), the next watcher, `apply` or `calibrate` records any interrupted
+  GPC trial and persists boot P0 before applying clocks. Inspect the GPU and
   use explicit recalibration before trusting a higher ceiling again.
   SM records already readable at a successful or uncertain map write
   also require boot P0: they cannot prove the new rung failed.
