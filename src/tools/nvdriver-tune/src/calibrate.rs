@@ -1962,6 +1962,18 @@ pub fn reset_profiles<B: TuneBackend>(
         }
     }
 
+    // Preflight may have accepted the map only after removing this exact
+    // override. Retire it before any historical slot writes the shared map.
+    if mode == ClockMode::Sxm2Rail {
+        if let Some(current) = rail_reset_card(&discovered, filter, &overrides) {
+            if let Some(pos) = cleanup_targets
+                .iter()
+                .position(|entry| entry.family == current.family && entry.bdf == current.bdf)
+            {
+                cleanup_targets[..=pos].rotate_right(1);
+            }
+        }
+    }
     let mut completed_targets: Vec<(GpuFamily, String)> = Vec::new();
     for entry in &cleanup_targets {
         let family = entry.family;
@@ -3569,6 +3581,28 @@ pub fn lock_verification(
     Ok((owner, profile))
 }
 
+fn rail_reset_card<'a>(
+    gpus: &'a [DiscoveredGpu],
+    selector: Option<&str>,
+    overrides: &ManualOverrides,
+) -> Option<&'a DiscoveredGpu> {
+    let selector = selector?;
+    let mut selected = gpus
+        .iter()
+        .filter(|g| g.family == GpuFamily::Gv100 && matches_gpu_filter(g, Some(selector)));
+    let gpu = selected.next()?;
+    if selected.next().is_some()
+        || overrides.is_locked(
+            Some("v100_p0_gpc_ndiv"),
+            gpu.family.gpc_map_param(),
+            &gpu.bdf,
+        )
+    {
+        return None;
+    }
+    Some(gpu)
+}
+
 /// Even a filtered demotion rewrites the shared map. Reject incompatible
 /// entries before taking responsibility for monitoring any selected card.
 fn check_rail_takeover<B: TuneBackend>(backend: &B, reset_gpu: Option<&str>) -> io::Result<()> {
@@ -3578,19 +3612,13 @@ fn check_rail_takeover<B: TuneBackend>(backend: &B, reset_gpu: Option<&str>) -> 
     let mut map = backend.read_sysfs_map(param)?;
     // A targeted reset removes the selected card's exact entry. Check
     // what remains, including wildcard selectors and every other board.
-    if let Some(selector) = reset_gpu {
-        let gpus = backend.discover_gpus();
-        let mut selected = gpus
-            .iter()
-            .filter(|g| g.family == GpuFamily::Gv100 && matches_gpu_filter(g, Some(selector)));
-        if let (Some(gpu), None) = (selected.next(), selected.next()) {
-            if !backend.manual_overrides().is_locked(
-                Some("v100_p0_gpc_ndiv"),
-                Some(param),
-                &gpu.bdf,
-            ) {
-                map.remove_exact(&gpu.bdf);
-            }
+    if reset_gpu.is_some() {
+        if let Some(gpu) = rail_reset_card(
+            &backend.discover_gpus(),
+            reset_gpu,
+            &backend.manual_overrides(),
+        ) {
+            map.remove_exact(&gpu.bdf);
         }
     }
     ClockMode::Sxm2Rail.check_write(param, &map).map_err(|e| {
@@ -3944,6 +3972,9 @@ mod tests {
             param: &str,
             entries: &BdfClockMap,
         ) -> Result<(), SysfsWriteError> {
+            self.mode
+                .check_write(param, entries)
+                .map_err(SysfsWriteError::rejected)?;
             let formatted = entries
                 .format_checked()
                 .map_err(SysfsWriteError::rejected)?;
@@ -5241,6 +5272,36 @@ mod tests {
             Some(0)
         );
         assert!(check_watch_scope(&store, &b.gpus, filter).is_ok());
+    }
+
+    #[test]
+    fn rail_reset_of_moved_card_clears_incompatible_live_slot_on_first_attempt() {
+        let current = "0000:04:00.0";
+        let old = "0000:03:00.0";
+        let param = "v100_p0_gpc_ndiv_map";
+        let mut b = MockBackend::with_v100(current, 44, 74, 172);
+        b.mode = ClockMode::Sxm2Rail;
+        let mut p = GpuProfile::new_for_gpu(&b.gpus[0]);
+        p.last_bdf = old.into();
+        let mut store = ProfileStore::new();
+        store.profiles.insert(p.id.clone(), p);
+        b.maps.insert(
+            param.into(),
+            BdfClockMap::parse("0000:03:00.0=160,0000:04:00.0=190,0000:05:00.0=152"),
+        );
+        let path = std::env::temp_dir().join(format!("rail-moved-{}", sys::current_pid()));
+        store.save_atomic(&path).unwrap();
+        check_rail_takeover(&b, Some(current)).unwrap();
+        assert_eq!(
+            reset_profiles(&mut b, &mut store, Some(&path), Some(current)).unwrap(),
+            1
+        );
+        assert!(ProfileStore::load(&path)
+            .unwrap()
+            .pending_reset_bdfs
+            .is_empty());
+        assert_eq!(b.maps[param], BdfClockMap::parse("0000:05:00.0=152"));
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
