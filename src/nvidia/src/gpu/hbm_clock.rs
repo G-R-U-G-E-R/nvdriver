@@ -1451,7 +1451,58 @@ pub struct Sxm2Memory {
     restore_due: bool,
 }
 
+/// Only the UUID-qualified owner may transfer this between runtime workers.
+/// No addresses, surface claims, firmware state or upward permit survive.
+#[derive(Clone, Copy)]
+pub struct Sxm2Recovery {
+    factory: HbmCoeff,
+    lease: super::pmu_pmgr::IdleLease,
+    target: u8,
+}
+
+impl Sxm2Recovery {
+    pub fn refresh(self, memory: &Sxm2Memory) -> Option<Self> {
+        (memory.factory()? == self.factory).then_some(Self {
+            lease: memory.lease,
+            ..self
+        })
+    }
+
+    pub fn factory(self) -> HbmCoeff {
+        self.factory
+    }
+
+    /// Require a fresh, complete survey before inheriting the obligation.
+    /// A mixed or unlocked PLL is not permission for a blind write.
+    pub fn resume(self, io: &mut impl RegisterIo) -> Option<Sxm2Memory> {
+        let (mut session, _) = HbmSession::begin(io, 0, |_| {});
+        let observed = session.baseline?;
+        if session.write_inhibited()
+            || session.enabled_fbpa_mask != Some(u16::MAX)
+            || (observed != self.factory && observed != self.factory.with_ndiv(self.target))
+        {
+            return None;
+        }
+        session.baseline = Some(self.factory);
+        Some(Sxm2Memory {
+            session,
+            lease: self.lease,
+            attempted: true,
+            busy_before_raise: 0,
+            restore_due: observed != self.factory,
+        })
+    }
+}
+
 impl Sxm2Memory {
+    pub fn recovery(&self, target: u8) -> Option<Sxm2Recovery> {
+        matches!(target, 70 | 74 | 78 | 80 | 82).then_some(Sxm2Recovery {
+            factory: self.factory()?,
+            lease: self.lease,
+            target,
+        })
+    }
+
     pub fn survey(io: &mut impl RegisterIo, boot: &Sxm2Boot) -> Option<Self> {
         let (session, _) = HbmSession::begin(io, 0, |_| {});
         if session.write_inhibited()
@@ -1534,9 +1585,9 @@ impl Sxm2Memory {
             self.busy_before_raise = 8;
             return None;
         }
-        let window = super::pmu_pmgr::Sxm2IdleWindow::begin(io, &mut self.lease)?;
+        let mut window = super::pmu_pmgr::Sxm2IdleWindow::begin(io, &mut self.lease)?;
         delay(100);
-        let result = self.change_in_window(io, target, &window, permitted, delay);
+        let result = self.change_in_window(io, target, &mut window, permitted, delay);
         let _ = self.retry_cleanup(io);
         result
     }
@@ -1546,7 +1597,7 @@ impl Sxm2Memory {
         &mut self,
         io: &mut R,
         target: HbmCoeff,
-        window: &super::pmu_pmgr::Sxm2IdleWindow,
+        window: &mut super::pmu_pmgr::Sxm2IdleWindow,
         mut permitted: impl FnMut(&mut R, HbmWritePhase) -> bool,
         delay: impl FnMut(u32),
     ) -> Option<()> {
@@ -3356,6 +3407,52 @@ mod tests {
         gpu.mask4 = 0x80;
         mem.change(&mut gpu, base, |_, _| true, |_| {}).unwrap();
         assert_eq!(gpu.writes, 2);
+    }
+
+    #[test]
+    fn sxm2_successor_resumes_only_the_saved_return_or_cleanup() {
+        for restored in [false, true] {
+            let mut gpu = MockGv100::new(65);
+            let mut mem = Sxm2Memory::survey(&mut gpu, &Sxm2Boot::new()).unwrap();
+            let base = mem.factory().unwrap();
+            let high = base.with_ndiv(74);
+            mem.change(&mut gpu, high, |_, _| true, |_| {}).unwrap();
+            gpu.fail_after = Some((0x10_a54c, 0));
+            let ok = mem
+                .change(&mut gpu, base, |_, _| restored, |_| {})
+                .is_some();
+            assert_eq!(ok, restored);
+            let saved = mem.recovery(74).unwrap();
+            let first = gpu.coeff[0];
+            gpu.coeff[0] = base.with_ndiv(78).0;
+            assert!(saved.resume(&mut gpu).is_none());
+            gpu.coeff[0] = first;
+            let mut next = saved.resume(&mut gpu).unwrap();
+            assert!(next.cleanup_due());
+            assert_eq!(next.restore_due(), !restored);
+            next.retry_cleanup(&mut gpu).unwrap();
+            if next.restore_due() {
+                next.change(&mut gpu, base, |_, _| true, |_| {}).unwrap();
+            }
+            assert!(next.change(&mut gpu, high, |_, _| true, |_| {}).is_none());
+            assert_eq!((gpu.mask4, gpu.ctrl4, gpu.writes), (0, 0, 2));
+            assert_eq!(gpu.coeff, [base.0; FBPA_COUNT]);
+        }
+    }
+
+    #[test]
+    fn sxm2_rollback_cannot_reuse_target_reference_progress() {
+        use crate::gpu::pmu_pmgr::{IdleLease, Sxm2IdleWindow};
+        let mut gpu = MockGv100::new(65);
+        let mut lease = IdleLease::Free;
+        gpu.reference_step = 100;
+        let mut window = Sxm2IdleWindow::begin(&mut gpu, &mut lease).unwrap();
+        gpu.reference_step = 0;
+        assert_eq!(window.busy(&mut gpu), Some(0));
+        assert_eq!(window.busy(&mut gpu), None);
+        gpu.reference += 100;
+        assert_eq!(window.busy(&mut gpu), Some(0));
+        Sxm2IdleWindow::release(&mut gpu, &mut lease).unwrap();
     }
 
     #[test]

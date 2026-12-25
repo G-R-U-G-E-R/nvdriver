@@ -264,6 +264,27 @@ impl Sxm2Profile {
         regs: &mut impl RegisterIo,
         pmu_uv: u32,
     ) -> Option<([u16; 4], HbmCoeff, u32)> {
+        self.observe_registers(regs, pmu_uv, false)
+    }
+
+    /// Reporting an already restored factory clock does not grant another
+    /// transition. A latched ECC count must not suppress the PERF report.
+    pub fn factory_report(
+        &self,
+        regs: &mut impl RegisterIo,
+        pmu_uv: u32,
+    ) -> Option<transition::ObservedClocks> {
+        let (ndiv, memory, _) = self.observe_registers(regs, pmu_uv, true)?;
+        (memory == self.hbm.factory())
+            .then(|| transition::ObservedClocks::from_dividers(ndiv, memory))
+    }
+
+    fn observe_registers(
+        &self,
+        regs: &mut impl RegisterIo,
+        pmu_uv: u32,
+        report_only: bool,
+    ) -> Option<([u16; 4], HbmCoeff, u32)> {
         let p0 = boost::read_locked_p0(regs, true)?;
         if !self.valid_readback(p0.orig_ndiv)
             || boost::vid_pwm_to_rail_uv(p0.vid_pwm0, p0.vid_pwm1)? != pmu_uv
@@ -277,7 +298,7 @@ impl Sxm2Profile {
         let (memory, mask) = hbm_clock::survey_gv100_hbm_checked_with_mask(regs).ok()?;
         if mask != u16::MAX
             || !self.hbm.accepts(memory)
-            || !hbm_clock::all_fbpa_ecc_clean(regs)
+            || (!report_only && !hbm_clock::all_fbpa_ecc_clean(regs))
             || regs.read32(boost::PMC_BOOT_0).ok()? != boost::BOOT0_GV100
         {
             return None;

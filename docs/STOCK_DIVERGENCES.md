@@ -173,7 +173,7 @@ a new entry starts at SD-26.
   of the loaded driver. Its first valid survey takes the only promotion
   permit. Re-survey never renews it. Under RM admission with
   every runlist paused, `Sxm2IdleWindow` in `pmu_pmgr.rs` borrows slot 4 only
-  if clear. It requires at least 100 new reference cycles, intact masks and
+  if clear. Each write guard requires 100 new reference cycles, intact masks and
   zero GR/CE, PGRAPH and FB activity. Slot 2 stays intact (SD-67). The
   owner must reserve slot 4 across retries and check `cleanup_due` separately
   from factory restoration. Only a matching interrupted stage may resume.

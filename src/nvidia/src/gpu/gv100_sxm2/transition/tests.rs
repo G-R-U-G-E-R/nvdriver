@@ -71,15 +71,21 @@ fn four_clocks_require_the_whole_memory_and_rail_observation() {
         assert!(sample(&mut regs).is_none());
         regs.0.insert(addr, 1);
         assert!(sample(&mut regs).is_none());
+        assert_eq!(
+            profile.factory_report(&mut regs, 718_750),
+            Some(ObservedClocks::from_dividers(HIGH, MEMORY))
+        );
         regs.0.insert(addr, 0);
     }
     for addr in bases {
         regs.0.insert(addr, 0);
         assert!(sample(&mut regs).is_none());
+        assert!(profile.factory_report(&mut regs, 718_750).is_none());
         regs.0.insert(addr, boost::NAFLL_LOCKED_MASK);
     }
     regs.0.insert(boost::THERM_TEMP_C, 70);
     assert!(sample(&mut regs).is_none());
+    assert!(profile.factory_report(&mut regs, 718_750).is_none());
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

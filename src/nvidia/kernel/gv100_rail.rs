@@ -24,7 +24,15 @@ pub(super) struct Live {
     hbm: hbm_clock::Sxm2Memory,
     request: hbm_clock::HbmNdivSnapshot,
     returning: bool,
+    report: FactoryReport,
     rail_uv: u32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FactoryReport {
+    Clear,
+    Pending,
+    Unconfirmed,
 }
 
 fn requested_limit(gpu: u32) -> u32 {
@@ -52,6 +60,7 @@ impl Board for PmuIo<'_, '_> {
         };
         compatible()
             && !live.returning
+            && live.report == FactoryReport::Clear
             && !live.hbm.cleanup_due()
             && rm::hbm_instability_epoch(live.gpu) == live.epoch
             && !rm::hbm_clock_unknown(live.gpu)
@@ -200,7 +209,9 @@ fn program_memory(io: &mut PmuIo<'_, '_>, raise: bool, activity: u32) -> Option<
         return Some(());
     }
     changed?;
-    live.returning = false;
+    if !raise {
+        live.report = FactoryReport::Pending;
+    }
     io.parts.notes.note(0x5050_6033, target.khz());
     if raise && effective_v100_hbm_ndiv(io.registers.pci_token()) != request {
         return None;
@@ -208,11 +219,46 @@ fn program_memory(io: &mut PmuIo<'_, '_>, raise: bool, activity: u32) -> Option<
     Some(())
 }
 
-/// Keep pending returns across busy ticks. Once restored, only report
-/// factory clocks if all normal board guards and the FBQ still agree.
+/// A pre-publication read failure can defer reporting. Never replay a
+/// possibly posted PERF command. A new FBQ starts with its own boot report.
+#[inline(never)]
+fn report_factory(io: &mut PmuIo<'_, '_>) -> Option<()> {
+    let live = field!(io, rail_live).as_ref()?;
+    if live.report != FactoryReport::Pending || !compatible() || !live.hbm.verified()
+        || live.hbm.restore_due() || live.hbm.cleanup_due() || live.memory != live.hbm.factory()?
+        || rm::hbm_clock_unknown(live.gpu) || rm::hbm_sched_held_mask(live.gpu) != 0
+    {
+        return None;
+    }
+    let profile = live.profile;
+    let rail = live.rail_uv;
+    let t = field!(io, transport);
+    let generation = owner::generation(io)?;
+    if !rpc::ready(t, io) || owner::logic_uv(t, io)? != rail {
+        return None;
+    }
+    let clocks = profile.factory_report(io.registers, rail)?;
+    if owner::generation(io)? != generation || profile.factory_report(io.registers, rail)? != clocks {
+        return None;
+    }
+    let buf = field!(io, volt_rpc_buf).first_chunk_mut()?;
+    field!(io, rail_live).as_mut()?.report = FactoryReport::Unconfirmed;
+    profile.notify_perf(t, io, clocks, buf).then_some(())?;
+    let live = field!(io, rail_live).as_mut()?;
+    live.report = FactoryReport::Clear;
+    live.returning = false;
+    // Keep the original epoch. Reporting never reauthorizes boost after a fault.
+    Some(())
+}
+
+/// Keep pending returns across busy ticks, including a report still owed
+/// after the hardware restore and slot release have both completed.
 #[inline(never)]
 fn watch_memory(io: &mut PmuIo<'_, '_>, force: bool) -> Option<()> {
     let live = field!(io, rail_live).as_mut()?;
+    if live.report != FactoryReport::Clear {
+        return report_factory(io);
+    }
     if !live.hbm.restore_due() && !live.hbm.cleanup_due() {
         return Some(());
     }
@@ -235,10 +281,52 @@ fn watch_memory(io: &mut PmuIo<'_, '_>, force: bool) -> Option<()> {
     }
     change_memory(io, None)?;
     publish_ecc_snapshot(io.registers);
-    let t = field!(io, transport);
-    let clocks = io.read_board(t)?.reported_clocks();
-    let profile = field!(io, rail_live).as_ref()?.profile;
-    profile.notify_perf(t, io, clocks, field!(io, volt_rpc_buf).first_chunk_mut()?).then_some(())
+    report_factory(io)
+}
+
+/// Resume only under the UUID-qualified reservation, at the same RM slot,
+/// before any new clock owner is armed. The new PMU receives its own initial
+/// PERF notification through Boot::start, not a replay of the old queue.
+#[inline(never)]
+fn recover_hardware(io: &mut PmuIo<'_, '_>, gpu: u32) -> Option<()> {
+    let Some((saved_gpu, saved)) = io.registers.sxm2_recovery(|slot| *slot)? else {
+        return Some(());
+    };
+    let base = saved.factory();
+    if saved_gpu != gpu || !rm::sxm2_factory_guard(gpu, base.0, base.0)
+        || hbm_runlist_mask(io.parts.records)? != 0x1fff || !rpc::ready(field!(io, transport), io)
+    {
+        return None;
+    }
+    // SAFETY: same nonblocking RM admission and register lock as change_memory.
+    let _guard = unsafe { rm::RmapiNodeLockGuard::try_acquire() }?;
+    let activity = rm::gpu_activity_epoch(gpu);
+    let (_, paused) = pause_hbm_pfifo_sched(io.registers, gpu, 0x1fff);
+    if !paused || !drain_hbm_work(io.registers, 500)?.0 || !rpc::ready(field!(io, transport), io) {
+        return None;
+    }
+    let mut hbm = saved.resume(io.registers)?;
+    let result = if hbm.restore_due() {
+        hbm.change(io.registers, base, |_, _| rm::gpu_activity_epoch(gpu) == activity,
+            // SAFETY: bounded polling under both locks.
+            |us| unsafe { nv_rs_os_busy_us(us) })
+    } else {
+        hbm.retry_cleanup(io.registers)
+    };
+    // Update the checkpoint even when a write was only partly acknowledged.
+    let next = saved.refresh(&hbm)?;
+    io.registers.sxm2_recovery(|slot| *slot = Some((gpu, next)))?;
+    result?;
+    if hbm.restore_due() || hbm.cleanup_due() || !hbm.verified() {
+        return None;
+    }
+    rm::set_hbm_clock_unknown(gpu, false);
+    let pci = io.registers.pci_token();
+    restore_hbm_pfifo_sched(io.registers, pci, gpu, 4);
+    if rm::hbm_sched_held_mask(gpu) != 0 || !rm::sxm2_factory_guard(gpu, base.0, 0) {
+        return None;
+    }
+    io.registers.sxm2_recovery(|slot| *slot = None)
 }
 
 fn initial_clocks(t: &mut pmu_fbq::Transport, io: &mut PmuIo<'_, '_>) -> Option<ObservedClocks> {
@@ -271,8 +359,16 @@ fn prepare<'a>(
     }
     // SAFETY: the register guard pins the current GPU and its PCI token.
     let gpu = unsafe { nv_rs_pci_gpu_id(io.registers.pci_token()) };
-    if gpu == u32::MAX || rm::hbm_clock_unknown(gpu) || rm::hbm_sched_held_mask(gpu) != 0
-        || requested_limit(gpu) != 300_000 || !rm::reserve_hbm_instability_slot(gpu)
+    if gpu == u32::MAX || !rm::reserve_hbm_instability_slot(gpu)
+        || !io.registers.reserve_gv100_recovery_slot()
+        || io.registers.retained_gv100_p0().is_some()
+        || io.registers.retained_gv100_pmu_volt().is_some()
+    {
+        return None;
+    }
+    recover_hardware(io, gpu)?;
+    if rm::hbm_clock_unknown(gpu) || rm::hbm_sched_held_mask(gpu) != 0
+        || requested_limit(gpu) != 300_000
         || !rm::sxm2_factory_guard(gpu, 0, 0)
     {
         return None;
@@ -306,6 +402,7 @@ fn prepare<'a>(
         hbm,
         request,
         returning: false,
+        report: FactoryReport::Clear,
         rail_uv,
     });
     Some(Boot {
@@ -364,8 +461,23 @@ pub(super) fn run(
             rm::set_hbm_clock_unknown(live.gpu, true);
             io.parts.notes.note(0x5050_60fb, live.memory.0);
         }
+        if let Some(live) = field!(io, rail_live).as_ref() {
+            if live.hbm.restore_due() || live.hbm.cleanup_due() {
+                let saved = live.hbm.recovery(live.request.ndiv);
+                if saved.and_then(|state| io.registers.sxm2_recovery(|slot| {
+                    *slot = Some((live.gpu, state));
+                })).is_none() {
+                    io.parts.notes.note(0x5050_60fa, 5);
+                    return false;
+                }
+            }
+            if live.report != FactoryReport::Clear {
+                io.parts.notes.note(0x5050_60fa, 6);
+            }
+        }
     }
     *field!(io, rail_live) = None;
+    io.registers.release_clean_gv100_recovery_slot();
     result.is_some()
 }
 
