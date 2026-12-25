@@ -101,6 +101,12 @@ pub trait TuneBackend {
     fn kmsg_deferred(&self) -> bool {
         false
     }
+    fn kmsg_gap(&self) -> bool {
+        false
+    }
+    fn watch_owns_faults(&self) -> bool {
+        false
+    }
     fn requeue_kmsg_events(&mut self, events: Vec<FaultEvent>);
     fn settle_clock_change(&mut self, gpu: &DiscoveredGpu, domain: ClockDomain, target_ndiv: u16);
     fn probe_hbm(&mut self, gpu: &DiscoveredGpu, ndiv: u16, multi_gv100: bool) -> ProbeOutcome;
@@ -128,6 +134,7 @@ pub struct LinuxBackend {
     /// Events drained during a probe that belong to other GPUs (or unattributed multi-GPU events)
     /// and must be forwarded to the live fault handler instead of dropped.
     pending_kmsg: VecDeque<FaultEvent>,
+    rail_watch: bool,
     my_pid: u32,
 }
 
@@ -149,6 +156,7 @@ impl LinuxBackend {
             kmsg,
             kmsg_open_err,
             pending_kmsg: VecDeque::new(),
+            rail_watch: false,
             my_pid: sys::current_pid(),
         }
     }
@@ -190,13 +198,12 @@ impl LinuxBackend {
         domain: ClockDomain,
         multi_gv100: bool,
         preserve: bool,
-    ) -> Option<String> {
+    ) -> Option<(String, bool)> {
         let events = self.pull_raw_kmsg();
         let target_gpu_id = pci_gpu_id_of_bdf(bdf);
-        let mut iter = events.into_iter();
         let mut fault_reason = None;
 
-        while let Some(ev) = iter.next() {
+        for mut ev in events {
             let attributed_to_this = if let Some(ref ev_bdf) = ev.bdf {
                 ev_bdf == bdf
             } else if let Some(ev_gid) = ev.gpu_id {
@@ -213,7 +220,9 @@ impl LinuxBackend {
             }
 
             let matched = match ev.kind {
-                FaultKind::SmFault { xid } => {
+                FaultKind::SmFault { xid }
+                | FaultKind::UnconfirmedSm { xid }
+                | FaultKind::UnknownDelivery { xid } => {
                     Some(format!("kernel Xid {xid} (SM fault) during probe"))
                 }
                 FaultKind::HbmEccXid { xid } => {
@@ -233,13 +242,22 @@ impl LinuxBackend {
             };
 
             if let Some(reason) = matched {
-                fault_reason = Some(reason);
+                if !preserve && fault_reason.is_some() {
+                    self.pending_kmsg.push_back(ev);
+                    continue;
+                }
+                let sm = ev.kind.is_sm();
+                // An ECC record must not mask a simultaneous SM fault. Tag
+                // every SM record from an unconfirmed trial, in either order.
+                if fault_reason.is_none() || sm {
+                    fault_reason = Some((reason, sm));
+                }
                 if preserve {
+                    if let FaultKind::SmFault { xid } = ev.kind {
+                        ev.kind = FaultKind::UnconfirmedSm { xid };
+                    }
                     self.pending_kmsg.push_back(ev);
                 }
-                // Preserve any remaining drained events for the live handler.
-                self.pending_kmsg.extend(iter);
-                break;
             } else {
                 // Event belonged to another domain on this GPU; keep for the live handler.
                 self.pending_kmsg.push_back(ev);
@@ -331,6 +349,14 @@ impl TuneBackend for LinuxBackend {
 
     fn kmsg_deferred(&self) -> bool {
         self.kmsg.as_ref().is_some_and(KmsgTail::deferred)
+    }
+
+    fn kmsg_gap(&self) -> bool {
+        !self.kmsg.as_ref().is_some_and(KmsgTail::continuous)
+    }
+
+    fn watch_owns_faults(&self) -> bool {
+        self.rail_watch
     }
 
     fn requeue_kmsg_events(&mut self, events: Vec<FaultEvent>) {
@@ -464,6 +490,7 @@ impl LinuxBackend {
             None
         };
         let is_busy = || probe_busy_guard(&proc_root, &sys_pci, gpu, my_pid, mode, initial_hbm);
+        let mut memory_fault = false;
         let outcome = match domain {
             ClockDomain::Hbm => bench::run_hbm_probe(
                 &bdf,
@@ -471,7 +498,10 @@ impl LinuxBackend {
                 gpu.family.hbm_ndiv_to_mhz(ndiv),
                 if rail { 0.5 } else { HBM_CLOCK_TOL_MHZ },
                 is_busy,
-                || self.check_gpu_fault(&bdf, ClockDomain::Hbm, multi_gv100, false),
+                || {
+                    self.check_gpu_fault(&bdf, ClockDomain::Hbm, multi_gv100, false)
+                        .map(|p| p.0)
+                },
                 || read_hwmon_sample(&clk_sys_pci, &clk_bdf).mem_clock_mhz,
             ),
             ClockDomain::Gpc => bench::run_sm_probe(
@@ -480,11 +510,22 @@ impl LinuxBackend {
                 gpu.family.gpc_ndiv_to_mhz(ndiv),
                 if rail { 1.0 } else { GPC_CLOCK_TOL_MHZ },
                 is_busy,
-                || self.check_gpu_fault(&bdf, ClockDomain::Gpc, multi_gv100, false),
+                || {
+                    self.check_gpu_fault(&bdf, ClockDomain::Gpc, multi_gv100, false)
+                        .map(|(reason, sm)| {
+                            memory_fault |= rail && !sm;
+                            reason
+                        })
+                },
                 || read_hwmon_sample(&clk_sys_pci, &clk_bdf).gpc_clock_mhz,
             ),
             ClockDomain::None => ProbeOutcome::Unavailable,
         };
+        if memory_fault {
+            return ProbeOutcome::SetupError {
+                reason: "HBM fault during GPC probe; kernel owns rollback".into(),
+            };
+        }
         if rail
             && matches!(
                 (&domain, &outcome),
@@ -525,10 +566,11 @@ impl LinuxBackend {
             )
         {
             let unconfirmed = matches!(outcome, ProbeOutcome::ClockNotApplied { .. });
-            if let Some(reason) = self.check_gpu_fault(&bdf, domain, multi_gv100, unconfirmed) {
+            if let Some((reason, sm)) = self.check_gpu_fault(&bdf, domain, multi_gv100, unconfirmed)
+            {
                 // A late event invalidates an inconclusive trial, but is
                 // not evidence that the requested divider ever ran.
-                return late_probe_fault(outcome, reason);
+                return late_probe_fault(outcome, reason, sm);
             }
             if !self.kmsg.as_ref().is_some_and(KmsgTail::caught_up) {
                 return ProbeOutcome::SetupError {
@@ -540,10 +582,10 @@ impl LinuxBackend {
     }
 }
 
-fn late_probe_fault(outcome: ProbeOutcome, reason: String) -> ProbeOutcome {
+fn late_probe_fault(outcome: ProbeOutcome, reason: String, sm: bool) -> ProbeOutcome {
     match outcome {
-        ProbeOutcome::ClockNotApplied { .. } => ProbeOutcome::SetupError { reason },
-        _ => ProbeOutcome::Failed { reason },
+        ProbeOutcome::Passed { .. } if sm => ProbeOutcome::Failed { reason },
+        _ => ProbeOutcome::SetupError { reason },
     }
 }
 
@@ -560,7 +602,10 @@ impl ClockMode {
         if self.is_rail(gpu.family)
             && domain == ClockDomain::Gpc
             && prior == RestoreTarget::Remove
-            && profile.is_some_and(|p| !p.is_gpc_allowed(gpu.family.safe_gpc_ndiv()))
+            && profile.is_some_and(|p| {
+                !p.is_gpc_allowed(gpu.family.safe_gpc_ndiv())
+                    || (p.status == ProfileStatus::Failed && p.gpc_ndiv == 0)
+            })
         {
             RestoreTarget::Set(0)
         } else {
@@ -2022,7 +2067,23 @@ fn flush_kmsg_before_probe<B: TuneBackend>(
     state_path: Option<&Path>,
     filter_gpu: Option<&str>,
 ) -> io::Result<()> {
-    let events = backend.drain_kmsg_events();
+    let mode = backend.clock_mode()?;
+    let mut events = backend.drain_kmsg_events();
+    if mode == ClockMode::Sxm2Rail {
+        // All of these records predate the first delivery in this flush.
+        let gpus = backend.discover_gpus();
+        let boot = backend.current_boot_id();
+        let mut seen = BTreeSet::new();
+        events.retain(|ev| {
+            if !ev.kind.is_sm() {
+                return true;
+            }
+            let Some(gpu) = resolve_fault_gpu(&gpus, ev) else {
+                return false;
+            };
+            !is_fault_before_reset(store, &gpu.id, ev, boot.as_deref()) && seen.insert(&gpu.id)
+        });
+    }
     let mut iter = events.into_iter();
     while let Some(ev) = iter.next() {
         match handle_fault_event_detailed(backend, store, state_path, &ev, filter_gpu) {
@@ -2048,6 +2109,24 @@ fn flush_kmsg_before_probe<B: TuneBackend>(
     Ok(())
 }
 
+/// A Rail watcher must retain ownership of retries. Yield before writing a
+/// candidate if any records need binding to the locked profile snapshot.
+fn probe_log_ready<B: TuneBackend>(
+    backend: &mut B,
+    store: &mut ProfileStore,
+    path: Option<&Path>,
+    filter: Option<&str>,
+) -> io::Result<bool> {
+    if !backend.watch_owns_faults() {
+        flush_kmsg_before_probe(backend, store, path, filter)?;
+        return Ok(true);
+    }
+    let events = backend.drain_kmsg_events();
+    let ready = events.is_empty() && !backend.kmsg_deferred() && !backend.kmsg_gap();
+    backend.requeue_kmsg_events(events);
+    Ok(ready)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn probe_domain_ladder<B: TuneBackend>(
     backend: &mut B,
@@ -2063,7 +2142,9 @@ fn probe_domain_ladder<B: TuneBackend>(
 ) -> io::Result<LadderResult> {
     // Drain pre-existing kmsg events BEFORE taking eligibility and restoration baselines so a
     // queued fault that demotes this GPU/domain governs both candidate selection and restore.
-    flush_kmsg_before_probe(backend, store, state_path, filter_gpu)?;
+    if !probe_log_ready(backend, store, state_path, filter_gpu)? {
+        return Ok(LadderResult::AbortedNonFault);
+    }
 
     let mut prev_status = non_probing_status(
         store
@@ -2079,7 +2160,27 @@ fn probe_domain_ladder<B: TuneBackend>(
         // Re-flush any newly queued faults before evaluating each rung, and refresh baseline if
         // a queued fault updated this GPU's profile/blacklist.
         let prev_demotions = store.profiles.get(&gpu.id).map_or(0, |p| p.demotions);
-        flush_kmsg_before_probe(backend, store, state_path, filter_gpu)?;
+        if !probe_log_ready(backend, store, state_path, filter_gpu)? {
+            if failed_rung_active {
+                if let Some(target) = store
+                    .profiles
+                    .get(&gpu.id)
+                    .and_then(|p| p.pending_restore_gpc)
+                {
+                    restore_after_interrupt(
+                        backend,
+                        store,
+                        state_path,
+                        gpu,
+                        domain,
+                        param,
+                        target,
+                        prev_status,
+                    )?;
+                }
+            }
+            return Ok(LadderResult::AbortedNonFault);
+        }
         let cur_demotions = store.profiles.get(&gpu.id).map_or(0, |p| p.demotions);
         if cur_demotions != prev_demotions {
             prev_status = non_probing_status(
@@ -2333,7 +2434,10 @@ fn probe_domain_ladder<B: TuneBackend>(
                     safe_prior,
                     prev_status,
                 )?;
-                if mode.is_rail(gpu.family) && matches!(result, LadderResult::AbortedNonFault) {
+                if mode.is_rail(gpu.family)
+                    && matches!(result, LadderResult::AbortedNonFault)
+                    && !backend.watch_owns_faults()
+                {
                     // Attribute preserved late faults through the normal live
                     // policy after the pre-trial profile has been restored.
                     flush_kmsg_before_probe(backend, store, state_path, filter_gpu)?;
@@ -2592,6 +2696,9 @@ pub fn calibrate_gpus<B: TuneBackend>(
                         report.skipped_busy += 1;
                         continue;
                     }
+                    // Yield to watch's identity-bound queue before a later
+                    // GPU can consume the preserved event in its probe flush.
+                    LadderResult::AbortedNonFault if backend.watch_owns_faults() => break,
                     LadderResult::Unavailable
                     | LadderResult::AbortedNonFault
                     | LadderResult::Exhausted => continue,
@@ -2667,7 +2774,10 @@ fn resolve_fault_gpu<'a>(
                 None
             }
         }
-        FaultKind::SmFault { .. } | FaultKind::HbmEccXid { .. } => None,
+        FaultKind::SmFault { .. }
+        | FaultKind::UnconfirmedSm { .. }
+        | FaultKind::UnknownDelivery { .. }
+        | FaultKind::HbmEccXid { .. } => None,
     }
 }
 
@@ -2806,7 +2916,7 @@ fn handle_fault_event_detailed_bound<B: TuneBackend>(
         return Ok(FaultApplyOutcome::Unchanged);
     }
     let (mode, overrides, pmu_volt) = policy(backend)?;
-    if mode.is_rail(gpu.family) && !matches!(event.kind, FaultKind::SmFault { .. }) {
+    if mode.is_rail(gpu.family) && !event.kind.is_sm() {
         eprintln!(
             "nvdriver-tune: {} HBM fault {:?}; rollback owned by SXM2 driver",
             gpu.bdf, event.kind
@@ -2815,22 +2925,22 @@ fn handle_fault_event_detailed_bound<B: TuneBackend>(
     }
 
     match event.kind {
-        FaultKind::SmFault { xid } => {
+        FaultKind::SmFault { xid }
+        | FaultKind::UnconfirmedSm { xid }
+        | FaultKind::UnknownDelivery { xid } => {
             let Some(gpc_param) = gpu.family.gpc_map_param() else {
                 return Ok(FaultApplyOutcome::Unchanged);
             };
             if overrides.is_locked(Some("v100_p0_gpc_ndiv"), Some(gpc_param), &gpu.bdf) {
                 return Ok(FaultApplyOutcome::Unchanged);
             }
+            let previous = store.profiles.get(&gpu.id).cloned();
             let next_opt = {
                 let prof = store
                     .profiles
                     .entry(gpu.id.clone())
                     .or_insert_with(|| GpuProfile::new_for_gpu(gpu));
-                prof.demote_with_gpc_ladder(
-                    mode.gpc_ladder(gpu.family, pmu_volt),
-                    mode.is_rail(gpu.family),
-                )
+                demote_sm(prof, mode, pmu_volt, &event.kind)
             };
             if let Some(next) = next_opt {
                 if next == 0 && mode.is_rail(gpu.family) {
@@ -2842,7 +2952,7 @@ fn handle_fault_event_detailed_bound<B: TuneBackend>(
                         gpu.family.gpc_ndiv_to_mhz(next)
                     );
                 }
-                return persist_and_apply_demotion(
+                let result = persist_and_apply_demotion(
                     backend,
                     store,
                     state_path,
@@ -2852,6 +2962,15 @@ fn handle_fault_event_detailed_bound<B: TuneBackend>(
                     &gpu.bdf,
                     next,
                 );
+                // An uncommitted vote must not make its own retry look stale.
+                if result.is_err() {
+                    if let Some(profile) = previous {
+                        store.profiles.insert(gpu.id.clone(), profile);
+                    } else {
+                        store.profiles.remove(&gpu.id);
+                    }
+                }
+                return result;
             }
         }
         FaultKind::HbmEccXid { xid } => {
@@ -2981,6 +3100,47 @@ struct BoundFaultEvent {
     gpu: DiscoveredGpu,
     event: FaultEvent,
     observed_reset_gen: u64,
+    observed_gpc: Option<u16>,
+}
+
+impl FaultKind {
+    fn is_sm(&self) -> bool {
+        matches!(
+            self,
+            Self::SmFault { .. } | Self::UnconfirmedSm { .. } | Self::UnknownDelivery { .. }
+        )
+    }
+}
+
+fn revoke_rail_gpc(p: &mut GpuProfile) {
+    p.gpc_ndiv = 0;
+    p.sm_gflops = 0.0;
+    p.pending_restore_gpc = Some(RestoreTarget::Set(0));
+    p.pending_sync_gpc = true;
+    if p.testing_domain == ClockDomain::Gpc {
+        p.testing_domain = ClockDomain::None;
+        p.testing_ndiv = 0;
+    }
+    p.status = ProfileStatus::Failed;
+    p.updated_epoch = now_epoch();
+}
+
+fn demote_sm(p: &mut GpuProfile, mode: ClockMode, volt: bool, fault: &FaultKind) -> Option<u16> {
+    let rail = mode.is_rail(p.family);
+    if rail
+        && (matches!(fault, FaultKind::UnknownDelivery { .. })
+            || (p.gpc_ndiv == 0
+                && (p.status == ProfileStatus::Failed
+                    || matches!(fault, FaultKind::UnconfirmedSm { .. }))))
+    {
+        revoke_rail_gpc(p);
+        return Some(0);
+    }
+    p.demote_with_gpc_ladder(mode.gpc_ladder(p.family, volt), rail)
+}
+
+fn stored_gpc(store: &ProfileStore, id: &str) -> u16 {
+    store.profiles.get(id).map_or(0, |p| p.gpc_ndiv)
 }
 
 /// Drains pending `/dev/kmsg` fault events and stamps the entire batch with each GPU's current
@@ -2991,6 +3151,7 @@ fn drain_and_stamp_faults<B: TuneBackend>(
     store: &ProfileStore,
     retry_events: &mut VecDeque<BoundFaultEvent>,
     filter_gpu: Option<&str>,
+    mode: ClockMode,
 ) {
     let drained = backend.drain_kmsg_events();
     if drained.is_empty() {
@@ -2998,7 +3159,7 @@ fn drain_and_stamp_faults<B: TuneBackend>(
     }
     let gpus = backend.discover_gpus();
     let boot_id = backend.current_boot_id();
-    for event in drained {
+    for mut event in drained {
         // Only enqueue events that resolve to a stable hardware identity at drain time;
         // never defer unbound/unattributed events that could later match a new occupant.
         if let Some(gpu) = resolve_fault_gpu(&gpus, &event) {
@@ -3010,10 +3171,43 @@ fn drain_and_stamp_faults<B: TuneBackend>(
                     continue;
                 }
                 let observed_reset_gen = store.effective_reset_gen(&gpu.id);
+                let observed_gpc = if event.kind.is_sm() && mode.is_rail(gpu.family) {
+                    let stored = stored_gpc(store, &gpu.id);
+                    // A pending marker can survive a successful write if
+                    // saving its acknowledgement failed. Check the map.
+                    if store
+                        .profiles
+                        .get(&gpu.id)
+                        .is_some_and(|p| p.pending_sync_gpc)
+                    {
+                        let applied = gpu
+                            .family
+                            .gpc_map_param()
+                            .and_then(|param| backend.read_sysfs_map(param).ok())
+                            .and_then(|map| map.effective_value(&gpu.bdf));
+                        match applied {
+                            Some(actual) if actual == stored => {}
+                            Some(actual) if actual > stored => continue,
+                            _ => {
+                                // Don't blacklist an unverified target or replay a
+                                // possibly unsafe ceiling after a failed map read.
+                                if let FaultKind::SmFault { xid }
+                                | FaultKind::UnconfirmedSm { xid } = event.kind
+                                {
+                                    event.kind = FaultKind::UnknownDelivery { xid };
+                                }
+                            }
+                        }
+                    }
+                    Some(stored)
+                } else {
+                    None
+                };
                 retry_events.push_back(BoundFaultEvent {
                     gpu: gpu.clone(),
                     event,
                     observed_reset_gen,
+                    observed_gpc,
                 });
             }
         }
@@ -3038,6 +3232,12 @@ fn process_retry_events<B: TuneBackend>(
         }
     }
     while let Some(item) = retry_events.pop_front() {
+        if item
+            .observed_gpc
+            .is_some_and(|n| n != stored_gpc(store, &item.gpu.id))
+        {
+            continue;
+        }
         let cur_gpu_gen = store.effective_reset_gen(&item.gpu.id);
         if cur_gpu_gen != item.observed_reset_gen {
             eprintln!(
@@ -3087,21 +3287,28 @@ fn commit_before_exit<B: TuneBackend>(
     // Include the probe's preserved events and unread batches even when the
     // retry queue started empty. Bound shutdown under a continuous log flood.
     for _ in 0..16 {
-        drain_and_stamp_faults(backend, &store, queue, filter);
+        drain_and_stamp_faults(backend, &store, queue, filter, ClockMode::Sxm2Rail);
         if !backend.kmsg_deferred() {
             break;
         }
     }
-    if backend.kmsg_deferred() {
-        eprintln!("nvdriver-tune: shutdown log drain limit reached; unread faults may remain");
-    }
     let locks = backend.manual_overrides();
     let boot = backend.current_boot_id();
     let mut dirty = false;
+    if backend.kmsg_deferred() || backend.kmsg_gap() {
+        eprintln!("nvdriver-tune: shutdown log incomplete; revoking Rail certification");
+        let gpus = backend.discover_gpus();
+        for p in store.profiles.values_mut() {
+            if p.family == GpuFamily::Gv100 && matches_profile_filter(p, &gpus, filter) {
+                revoke_rail_gpc(p);
+                dirty = true;
+            }
+        }
+    }
     for item in queue.iter() {
         let gpu = &item.gpu;
         if gpu.family != GpuFamily::Gv100
-            || !matches!(item.event.kind, FaultKind::SmFault { .. })
+            || !item.event.kind.is_sm()
             || store.effective_reset_gen(&gpu.id) != item.observed_reset_gen
             || is_fault_before_reset(&store, &gpu.id, &item.event, boot.as_deref())
             || locks.is_locked(
@@ -3118,12 +3325,10 @@ fn commit_before_exit<B: TuneBackend>(
             .or_insert_with(|| GpuProfile::new_for_gpu(gpu));
         // No clock delivery occurs in this loop. Once a target is pending,
         // further events cannot establish failure at that undelivered rung.
-        if p.pending_sync_gpc || p.pending_restore_gpc.is_some() {
+        if item.observed_gpc.is_some_and(|n| n != p.gpc_ndiv) || p.pending_restore_gpc.is_some() {
             continue;
         }
-        if p.demote_with_gpc_ladder(ClockMode::Sxm2Rail.gpc_ladder(gpu.family, false), true)
-            .is_some()
-        {
+        if demote_sm(p, ClockMode::Sxm2Rail, false, &item.event.kind).is_some() {
             p.pending_sync_gpc = true;
             dirty = true;
         }
@@ -3208,6 +3413,7 @@ pub fn watch_in_mode(
     let mut needs_sysfs_resync = false;
     let mut last_warning = None::<Instant>;
     let rail_watch = initial_mode == ClockMode::Sxm2Rail && !dry_run;
+    backend.rail_watch = rail_watch;
 
     loop {
         check_owner(backend.clock_mode()?, initial_mode)?;
@@ -3252,7 +3458,13 @@ pub fn watch_in_mode(
         // generation, and process retries under one `StateLock` snapshot so a concurrent `reset`
         // can never interleave between drain and stamping.
         if let Some(store) = dry_store.as_mut() {
-            drain_and_stamp_faults(&mut backend, store, &mut retry_events, filter_gpu);
+            drain_and_stamp_faults(
+                &mut backend,
+                store,
+                &mut retry_events,
+                filter_gpu,
+                initial_mode,
+            );
             if !retry_events.is_empty() || needs_sysfs_resync {
                 process_retry_events(
                     &mut backend,
@@ -3266,7 +3478,13 @@ pub fn watch_in_mode(
         } else {
             let _lock = lock_operation(state_path, initial_mode)?;
             let mut store = ProfileStore::load(state_path)?;
-            drain_and_stamp_faults(&mut backend, &store, &mut retry_events, filter_gpu);
+            drain_and_stamp_faults(
+                &mut backend,
+                &store,
+                &mut retry_events,
+                filter_gpu,
+                initial_mode,
+            );
             if !retry_events.is_empty() || needs_sysfs_resync {
                 process_retry_events(
                     &mut backend,
@@ -3337,6 +3555,9 @@ mod tests {
         /// Number of actual `write_sysfs_map` calls per parameter.
         write_counts: BTreeMap<String, usize>,
         kmsg: Vec<FaultEvent>,
+        deferred: bool,
+        watching: bool,
+        late_sm: bool,
         boot_id: Option<String>,
         kmsg_clock_us: Option<u64>,
     }
@@ -3374,6 +3595,9 @@ mod tests {
                 fail_read_param: None,
                 write_counts: BTreeMap::new(),
                 kmsg: Vec::new(),
+                deferred: false,
+                watching: false,
+                late_sm: false,
                 boot_id: Some("mock-boot-1".into()),
                 kmsg_clock_us: Some(1_000_000),
             }
@@ -3441,6 +3665,12 @@ mod tests {
         fn drain_kmsg_events(&mut self) -> Vec<FaultEvent> {
             std::mem::take(&mut self.kmsg)
         }
+        fn kmsg_deferred(&self) -> bool {
+            self.deferred
+        }
+        fn watch_owns_faults(&self) -> bool {
+            self.watching
+        }
         fn requeue_kmsg_events(&mut self, mut events: Vec<FaultEvent>) {
             events.append(&mut self.kmsg);
             self.kmsg = events;
@@ -3483,6 +3713,13 @@ mod tests {
             _multi_gv100: bool,
         ) -> ProbeOutcome {
             self.probes.push((ClockDomain::Gpc, ndiv));
+            if self.late_sm {
+                self.kmsg
+                    .push(rail_event(&gpu.bdf, FaultKind::UnconfirmedSm { xid: 13 }));
+                return ProbeOutcome::SetupError {
+                    reason: "late Xid on an unconfirmed trial".into(),
+                };
+            }
             if let Some(cap) = self.gpc_applied_cap.filter(|&cap| ndiv > cap) {
                 return ProbeOutcome::ClockNotApplied {
                     requested_mhz: gpu.family.gpc_ndiv_to_mhz(ndiv),
@@ -4215,18 +4452,170 @@ mod tests {
 
     #[test]
     fn late_fault_does_not_certify_or_blacklist_an_unobserved_rung() {
+        assert!(matches!(
+            late_probe_fault(
+                ProbeOutcome::Passed { metric: 1.0 },
+                "HBM ECC".into(),
+                false
+            ),
+            ProbeOutcome::SetupError { .. }
+        ));
         let missed = ProbeOutcome::ClockNotApplied {
             requested_mhz: 1290.0,
             observed_mhz: Some(1215),
         };
         assert!(matches!(
-            late_probe_fault(missed, "Xid".into()),
+            late_probe_fault(missed, "Xid".into(), true),
             ProbeOutcome::SetupError { .. }
         ));
         assert!(matches!(
-            late_probe_fault(ProbeOutcome::Passed { metric: 1.0 }, "Xid".into()),
+            late_probe_fault(ProbeOutcome::Passed { metric: 1.0 }, "Xid".into(), true),
             ProbeOutcome::Failed { .. }
         ));
+    }
+
+    #[test]
+    fn unconfirmed_sm_restores_boot_without_inventing_a_bad_rung() {
+        let bdf = "0000:03:00.0";
+        let mut b = MockBackend::with_v100(bdf, 33, 74, 172);
+        b.mode = ClockMode::Sxm2Rail;
+        b.late_sm = true;
+        let mut store = ProfileStore::new();
+        let report = calibrate_gpus(&mut b, &mut store, None, None, false).unwrap();
+        assert_eq!(report.calibrated_gpus, 0);
+        let p = &store.profiles[&b.gpus[0].id];
+        assert_eq!(
+            (p.status, p.gpc_ndiv, p.gpc_min_bad_ndiv),
+            (ProfileStatus::Failed, 0, 0)
+        );
+        assert_eq!(b.maps["v100_p0_gpc_ndiv_map"].exact_value(bdf), Some(0));
+        assert_eq!(b.probes, [(ClockDomain::Gpc, 172)]);
+    }
+
+    fn rail_event(bdf: &str, kind: FaultKind) -> FaultEvent {
+        FaultEvent {
+            bdf: Some(bdf.into()),
+            gpu_id: None,
+            kmsg_ts_us: None,
+            kind,
+        }
+    }
+
+    #[test]
+    fn watch_retries_late_sm_against_the_certified_prior() {
+        let bdf = "0000:03:00.0";
+        let mut b = MockBackend::with_v100(bdf, 33, 74, 168);
+        b.mode = ClockMode::Sxm2Rail;
+        let mut store = ProfileStore::new();
+        calibrate_gpus(&mut b, &mut store, None, None, false).unwrap();
+        b.watching = true;
+        b.late_sm = true;
+        calibrate_gpus(&mut b, &mut store, None, None, true).unwrap();
+        let id = b.gpus[0].id.clone();
+        assert_eq!(store.profiles[&id].gpc_ndiv, 168);
+        let mut queue = VecDeque::new();
+        let mut sync = false;
+        drain_and_stamp_faults(&mut b, &store, &mut queue, None, ClockMode::Sxm2Rail);
+        let dir = std::env::temp_dir().join(format!("rail-prior-{}", sys::current_pid()));
+        std::fs::create_dir(&dir).unwrap();
+        process_retry_events(&mut b, &mut store, Some(&dir), &mut queue, &mut sync, None);
+        assert_eq!(queue.len(), 1);
+        assert_eq!(store.profiles[&id].gpc_ndiv, 168);
+        let path = dir.join("profile");
+        process_retry_events(&mut b, &mut store, Some(&path), &mut queue, &mut sync, None);
+        assert!(queue.is_empty());
+        let saved = ProfileStore::load(&path).unwrap();
+        let p = &saved.profiles[&id];
+        assert_eq!((p.gpc_ndiv, p.gpc_min_bad_ndiv, p.demotions), (164, 168, 1));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn one_sm_demotion_per_delivered_ceiling_even_if_ack_is_missing() {
+        let bdf = "0000:03:00.0";
+        let mut b = MockBackend::with_v100(bdf, 33, 74, 172);
+        b.mode = ClockMode::Sxm2Rail;
+        let mut store = ProfileStore::new();
+        calibrate_gpus(&mut b, &mut store, None, None, false).unwrap();
+        let id = b.gpus[0].id.clone();
+        let sm = rail_event(bdf, FaultKind::SmFault { xid: 13 });
+        let mut queue = VecDeque::new();
+        let mut sync = false;
+        b.kmsg = vec![
+            sm.clone(),
+            rail_event(bdf, FaultKind::HbmEccXid { xid: 63 }),
+            sm.clone(),
+        ];
+        drain_and_stamp_faults(&mut b, &store, &mut queue, None, ClockMode::Sxm2Rail);
+        process_retry_events(&mut b, &mut store, None, &mut queue, &mut sync, None);
+        let p = &store.profiles[&id];
+        assert_eq!((p.gpc_ndiv, p.gpc_min_bad_ndiv, p.demotions), (168, 172, 1));
+        let path = std::env::temp_dir().join(format!("rail-ack-{}", sys::current_pid()));
+        store.profiles.get_mut(&id).unwrap().pending_sync_gpc = true;
+        store.save_atomic(&path).unwrap();
+        b.kmsg.push(sm);
+        commit_before_exit(&mut b, &path, &mut queue, None).unwrap();
+        let saved = ProfileStore::load(&path).unwrap();
+        let p = &saved.profiles[&id];
+        assert_eq!((p.gpc_ndiv, p.gpc_min_bad_ndiv, p.demotions), (164, 168, 2));
+        assert_eq!(b.maps["v100_p0_gpc_ndiv_map"].exact_value(bdf), Some(168));
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn pending_cap_is_not_blacklisted_before_delivery() {
+        let bdf = "0000:03:00.0";
+        let mut b = MockBackend::with_v100(bdf, 33, 74, 172);
+        b.mode = ClockMode::Sxm2Rail;
+        let mut store = ProfileStore::new();
+        calibrate_gpus(&mut b, &mut store, None, None, false).unwrap();
+        let id = b.gpus[0].id.clone();
+        let mut queue = VecDeque::new();
+        let mut sync = false;
+        b.fail_next_write = Some(("v100_p0_gpc_ndiv_map".into(), true));
+        for _ in 0..2 {
+            b.kmsg.push(rail_event(bdf, FaultKind::SmFault { xid: 13 }));
+            drain_and_stamp_faults(&mut b, &store, &mut queue, None, ClockMode::Sxm2Rail);
+            process_retry_events(&mut b, &mut store, None, &mut queue, &mut sync, None);
+        }
+        let p = &store.profiles[&id];
+        assert_eq!((p.gpc_ndiv, p.gpc_min_bad_ndiv, p.demotions), (168, 172, 1));
+        assert!(!sync);
+        assert_eq!(b.maps["v100_p0_gpc_ndiv_map"].exact_value(bdf), Some(168));
+    }
+
+    #[test]
+    fn incomplete_shutdown_revokes_only_selected_rail_profile_across_restart() {
+        let bdf = "0000:03:00.0";
+        let mut b = MockBackend::with_v100(bdf, 33, 74, 172);
+        b.mode = ClockMode::Sxm2Rail;
+        b.gpus.push(
+            MockBackend::with_v100("0000:04:00.0", 44, 74, 172)
+                .gpus
+                .remove(0),
+        );
+        let mut store = ProfileStore::new();
+        let path = std::env::temp_dir().join(format!("rail-backlog-{}", sys::current_pid()));
+        calibrate_gpus(&mut b, &mut store, Some(&path), None, false).unwrap();
+        b.deferred = true;
+        let writes = b.write_counts.clone();
+        commit_before_exit(&mut b, &path, &mut VecDeque::new(), Some(bdf)).unwrap();
+        assert_eq!(writes, b.write_counts);
+        let mut saved = ProfileStore::load(&path).unwrap();
+        let p = &saved.profiles[&b.gpus[0].id];
+        assert_eq!(
+            (p.status, p.gpc_ndiv, p.gpc_min_bad_ndiv),
+            (ProfileStatus::Failed, 0, 0)
+        );
+        assert_eq!(p.pending_restore_gpc, Some(RestoreTarget::Set(0)));
+        assert_eq!(saved.profiles[&b.gpus[1].id].gpc_ndiv, 172);
+        for _ in 0..2 {
+            b.maps.clear();
+            reconcile_and_apply(&mut b, &mut saved, Some(&path)).unwrap();
+            assert_eq!(b.maps["v100_p0_gpc_ndiv_map"].exact_value(bdf), Some(0));
+            saved = ProfileStore::load(&path).unwrap();
+        }
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
@@ -4244,7 +4633,7 @@ mod tests {
             kmsg_ts_us: None,
             kind: FaultKind::SmFault { xid: 13 },
         });
-        drain_and_stamp_faults(&mut b, &store, &mut queue, None);
+        drain_and_stamp_faults(&mut b, &store, &mut queue, None, ClockMode::Sxm2Rail);
         let dir = std::env::temp_dir().join(format!("rail-retry-{}", sys::current_pid()));
         std::fs::create_dir(&dir).unwrap();
         // A directory cannot be replaced by the profile rename.
@@ -4301,6 +4690,7 @@ mod tests {
         backend.fail_next_write = Some(("v100_hbm_ndiv_map".into(), true));
         let mut retry_events = VecDeque::from([BoundFaultEvent {
             gpu: backend.gpus[0].clone(),
+            observed_gpc: None,
             event: FaultEvent {
                 bdf: Some("0000:81:00.0".into()),
                 gpu_id: None,
@@ -5124,7 +5514,13 @@ mod tests {
             },
         });
         let mut retry_events = VecDeque::new();
-        drain_and_stamp_faults(&mut backend, &store, &mut retry_events, None);
+        drain_and_stamp_faults(
+            &mut backend,
+            &store,
+            &mut retry_events,
+            None,
+            ClockMode::Standard,
+        );
         assert_eq!(retry_events.len(), 1);
         assert_eq!(retry_events[0].observed_reset_gen, 0);
         let mut needs_resync = false;
@@ -5213,7 +5609,13 @@ mod tests {
             },
         });
         let mut retry_events = VecDeque::new();
-        drain_and_stamp_faults(&mut backend, &store, &mut retry_events, None);
+        drain_and_stamp_faults(
+            &mut backend,
+            &store,
+            &mut retry_events,
+            None,
+            ClockMode::Standard,
+        );
         assert_eq!(retry_events.len(), 2);
 
         // Reset ONLY GPU B, then immediately recreate B's calibrated profile (simulating
@@ -5500,7 +5902,13 @@ mod tests {
         };
         backend.kmsg.push(stale_ev.clone());
         let mut retry_events = VecDeque::new();
-        drain_and_stamp_faults(&mut backend, &reloaded, &mut retry_events, None);
+        drain_and_stamp_faults(
+            &mut backend,
+            &reloaded,
+            &mut retry_events,
+            None,
+            ClockMode::Standard,
+        );
         assert!(
             retry_events.is_empty(),
             "unread pre-reset kmsg fault must be dropped at drain"
