@@ -176,6 +176,15 @@ pub struct KmsgTail {
 }
 
 impl KmsgTail {
+    #[cfg(test)]
+    pub(crate) fn simulated(file: File) -> Self {
+        Self {
+            file,
+            gap: false,
+            deferred: false,
+        }
+    }
+
     pub fn open_at_end() -> io::Result<Self> {
         let mut file = OpenOptions::new()
             .read(true)

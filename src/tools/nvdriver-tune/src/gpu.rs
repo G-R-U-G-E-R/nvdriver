@@ -206,15 +206,18 @@ pub struct DiscoveredGpu {
 }
 
 impl DiscoveredGpu {
-    /// Decode only boot points admitted by the fixed-rail PG503 driver. The
-    /// factory 877.5 MHz point can be reported as either 877 or 878 MHz.
+    /// SD-271: the PCI ID selects the supported protocol, not the memory bin.
+    /// Per-device fault history trims this ascending list in trial::candidates.
+    pub fn sxm2_points(&self) -> &'static [u16] {
+        match (self.family, self.pci_device) {
+            (GpuFamily::Gv100, 0x1db1 | 0x1db5) => &[65, 70, 74, 78, 80, 82],
+            _ => &[],
+        }
+    }
+
+    /// The factory 877.5 MHz point can be reported as either 877 or 878 MHz.
     pub fn sxm2_hbm_ndiv(&self, mhz: u32) -> Option<u16> {
-        let points: &[u16] = match (self.family, self.pci_device) {
-            (GpuFamily::Gv100, 0x1db1) => &[65, 70, 74],
-            (GpuFamily::Gv100, 0x1db5) => &[65, 70, 74, 78, 80, 82],
-            _ => return None,
-        };
-        points
+        self.sxm2_points()
             .iter()
             .copied()
             .find(|&n| (self.family.hbm_ndiv_to_mhz(n) - mhz as f32).abs() <= 0.5)
@@ -396,12 +399,9 @@ pub fn discover_gpus_in(sys_pci_root: &Path, proc_gpus_root: &Path) -> Vec<Disco
     out
 }
 
-/// Reads live hwmon telemetry for `bdf` under `sys_pci_root` without opening `/dev/nvidia*`.
-pub fn read_hwmon_sample(sys_pci_root: &Path, bdf: &str) -> HwmonSample {
+pub(crate) fn hwmon_path(sys_pci_root: &Path, bdf: &str) -> Option<PathBuf> {
     let hwmon_root = sys_pci_root.join(bdf).join("hwmon");
-    let Ok(entries) = fs::read_dir(&hwmon_root) else {
-        return HwmonSample::default();
-    };
+    let entries = fs::read_dir(&hwmon_root).ok()?;
     let mut hwmon_dir: Option<PathBuf> = None;
     for e in entries.flatten() {
         if e.file_name()
@@ -412,7 +412,12 @@ pub fn read_hwmon_sample(sys_pci_root: &Path, bdf: &str) -> HwmonSample {
             break;
         }
     }
-    let Some(dir) = hwmon_dir else {
+    hwmon_dir
+}
+
+/// Reads live hwmon telemetry for `bdf` under `sys_pci_root` without opening `/dev/nvidia*`.
+pub fn read_hwmon_sample(sys_pci_root: &Path, bdf: &str) -> HwmonSample {
+    let Some(dir) = hwmon_path(sys_pci_root, bdf) else {
         return HwmonSample::default();
     };
     HwmonSample {

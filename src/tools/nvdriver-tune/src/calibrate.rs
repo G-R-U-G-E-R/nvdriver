@@ -24,6 +24,7 @@ use crate::sysfs::{
 };
 
 pub const MAX_PROBE_TEMP_C: u32 = 80;
+pub mod trial;
 pub const MAX_IDLE_UTIL_PCT: u32 = 5;
 /// Half of the smallest GV100 HBM rung gap (`67 - 65 = 27 MHz`) is 13.5 MHz -> ±10 MHz uniquely
 /// distinguishes every HBM rung.
@@ -4388,7 +4389,14 @@ mod tests {
     #[test]
     fn rail_verify_probes_only_the_measured_board_points_without_writes() {
         let bdf = "0000:03:00.0";
-        for (dev, mhz, ndiv) in [(0x1db1, 999, 74), (0x1db5, 1107, 82), (0x1db5, 1080, 80)] {
+        for (dev, mhz, ndiv) in [
+            (0x1db1, 999, 74),
+            (0x1db1, 1053, 78),
+            (0x1db1, 1080, 80),
+            (0x1db1, 1107, 82),
+            (0x1db5, 1107, 82),
+            (0x1db5, 1080, 80),
+        ] {
             let mut b = MockBackend::with_v100(bdf, 42, ndiv, 172);
             b.mode = ClockMode::Sxm2Rail;
             b.gpus[0].pci_device = dev;
@@ -4427,7 +4435,7 @@ mod tests {
         let mut b = MockBackend::with_v100(bdf, 42, 74, 172);
         b.mode = ClockMode::Sxm2Rail;
         b.gpus[0].pci_device = 0x1db1;
-        for mhz in [None, Some(1107), Some(1080), Some(1053), Some(905)] {
+        for mhz in [None, Some(1108), Some(1079), Some(1052), Some(905)] {
             b.hwmon.insert(
                 bdf.into(),
                 HwmonSample {

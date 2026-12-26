@@ -32,12 +32,12 @@ When the loaded driver exposes `gv100_sxm2_rail=Y` (or its `gv100_native_pmgr`
 alias), `status` prints `mode=sxm2-rail`. Conflicting or malformed switches
 stop tuning. Drivers without these switches retain the standard policy.
 
-- **HBM is selected at boot.** The tuner never writes the GV100 HBM map in
+- **HBM is selected at boot by default.** The tuner never writes the GV100 HBM map in
   this mode, even during `apply`, `reset`, slot cleanup, fault recovery or
   `calibrate --force`. The driver owns rollback. `live_hbm_ndiv` comes from
   hwmon; `hbm_ndiv` is the stored profile value, not evidence of a live clock.
-  The supported readbacks are 877/878, 945 and 999 MHz on 1db1, plus 1053,
-  1080 and 1107 MHz on 1db5. A factory reading does not identify *why* the
+  Both supported SXM2 devices (1db1 and 1db5) accept readbacks of 877/878,
+  945, 999, 1053, 1080 and 1107 MHz. A factory reading does not identify *why* the
   card is at factory. Check the kernel log before changing the boot profile.
 - **GPC is a ceiling.** A manual global `v100_p0_gpc_ndiv=172` locks GPC for
   all cards. The tuner respects this even with `--force`. For automatic GPC
@@ -45,8 +45,8 @@ stop tuning. Drivers without these switches retain the standard policy.
   the cards the tuner should manage. Use only one GPC writer per card.
   The descending NDIV ladder is `172,168,164,160,152,144,128,112,96,80,74`.
   A lower measured clock can prompt a fresh probe but cannot certify a rung
-  or blacklist a higher one on its own. A calibrated Rail profile covers GPC
-  only. Probe temperature must stay below 70 °C; active workloads, missing
+  or blacklist a higher one on its own. Rail profile `status` describes GPC;
+  the HBM-only result is recorded independently. Probe temperature must stay below 70 °C; active workloads, missing
   telemetry, unavailable fault monitoring, missing/nonzero ECC counters or
   memory changes prevent successful verification. Between probes the tuner
   allows up to 1.2 s for utilization from its own CUDA work to fall to 5%
@@ -116,6 +116,52 @@ nvdriver-tune status --gpu 0000:03:00.0
 nvdriver-tune verify --gpu 0000:03:00.0 --dry-run
 sudo nvdriver-tune verify --gpu 0000:03:00.0
 ```
+
+### Experimental Native PMGR memory trials (SD-271)
+
+`calibrate --hbm-only --gpu BDF|ID` is a separate, explicit mode of the same
+tuner. It requires the read-only module selector `gv100_hbm_trial_bdf` set to
+one to four distinct, comma-separated canonical BDFs, matching passive PG503
+ROMs, and `hbm_policy=trial-ready`. `calibrate --hbm-only --gpu all` runs the
+explicit list in order under one session lock. It checks every slot before
+the first probe and between cards. A fault stops the batch. Earlier confirmed
+cards keep their selection; remaining cards stay at factory. No wildcard is accepted.
+An explicit global HBM override (even zero) or a matching map entry locks the
+card. Manual GPC ceilings are allowed. A stock or older Rail driver cannot
+accept these requests. Preview with `calibrate --hbm-only --gpu BDF --dry-run`.
+
+Use only in an isolated maintenance window with all clients stopped, including
+peer GPUs, watch and dashboard clock writers. Reclocking can wedge the machine.
+The driver starts at factory. Both supported boards use the same ascending
+NDIV sequence: `65, 70, 74, 78, 80, 82`. The last point is the GV100 driver
+ceiling, not a stability guarantee. The tuner stops before the first known
+bad step in that GPU's DSN/UUID profile. For example, a recorded failure at
+78 limits that card to 74 without affecting another card of the same model.
+An earlier successful result at 74 alone does **not** blacklist 78. Check the
+dry run before recalibrating. Use matching driver and tuner builds.
+
+Each step runs the regular CUDA HBM streaming verifier in a fresh process
+which must exit before the next request. The Rail governor remains active.
+The tuner confirms the last step of a successful run. A failed trial stops
+the batch; it does not automatically confirm the preceding step. Short
+probes cannot rule out corrected ECC errors under longer workloads.
+
+The privileged `sxm2_hbm_trial` hwmon attribute carries one decimal u64:
+session nonce in bits 63:16, phase in 15:8, **observed** NDIV in 7:0.
+The driver publishes ready (1), probe (3) and confirmed (5). The tuner can
+request only the next step (2), confirm (4), or cancel (6). A write alone
+does not certify a clock. The driver rechecks VF, voltage, clocks, temperature
+and ECC; the tuner requires matching live telemetry, continuous kmsg and clean
+NVML ECC. An unconfirmed step expires after 20 seconds on the runtime worker.
+Cancellation or failure requests factory restoration at the next safe idle
+window. Busy hardware, a stuck worker or a lost transport can prevent recovery.
+Stop on timeout and check recovery before reusing the machine.
+
+The profile keeps the last passed NDIV and bandwidth and a durable marker for
+an interrupted candidate. `--force` never clears that marker or a blacklist.
+The last passed point is not necessarily active. Only the final confirmation
+keeps a selection for this runtime. Neither `watch` nor `apply` replays memory
+points. `reset` changes saved state, not the live PLL or the one-shot permit.
 
 ## CLI commands
 

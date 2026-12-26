@@ -5,6 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use nvdriver_tune::calibrate::trial;
 use nvdriver_tune::calibrate::{
     calibrate_gpus, matches_gpu_filter, reconcile_and_apply_filtered, reset_profiles,
     verify_current, watch_in_mode, LinuxBackend, TuneBackend,
@@ -31,6 +32,7 @@ fn print_usage() {
            --state-file <path>  Override profile store (default: {DEFAULT_STATE_PATH}; Rail: {SXM2_STATE_PATH})\n\
            --gpu <bdf|id>       Filter to a single GPU (e.g. 0000:81:00.0 or dsn:...)\n\
            --force              Re-calibrate even if a GPU already has a saved profile\n\
+           --hbm-only           SXM2 memory trials; --gpu all runs the explicit driver list in order\n\
            --dry-run            Log sysfs writes without modifying kernel parameters\n\
            -h, --help           Show this help\n\
          \n\
@@ -118,8 +120,9 @@ fn cmd_status(state_path: &Path, mode: ClockMode, filter: Option<&str>) -> ExitC
                 gpu.family.gpc_map_param(),
                 &gpu.bdf,
             );
+            let policy = trial::policy_name(&backend, gpu);
             extra = format!(
-                " mode=sxm2-rail hbm_policy=boot-only live_hbm_ndiv={} gpc_max_ndiv={} gpc_policy={}",
+                " mode=sxm2-rail hbm_policy={policy} live_hbm_ndiv={} gpc_max_ndiv={} gpc_policy={}",
                 observed.map_or("-".into(), |n| n.to_string()),
                 gpu.family.safe_gpc_ndiv(),
                 if locked { "manual" } else { "auto" },
@@ -192,6 +195,23 @@ fn main() -> ExitCode {
     let mut filter_gpu: Option<String> = None;
     let mut force = false;
     let mut dry_run = false;
+    let mut hbm_only = false;
+
+    if cmd == "__sxm2_probe" {
+        if auto_tune_disabled() {
+            return ExitCode::FAILURE;
+        }
+        return match trial::probe_worker(args.collect()) {
+            Ok(metric) => {
+                println!("{metric}");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("nvdriver-tune: HBM probe: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -210,6 +230,7 @@ fn main() -> ExitCode {
                 filter_gpu = Some(normalize_bdf(&g).unwrap_or(g));
             }
             "--force" => force = true,
+            "--hbm-only" => hbm_only = true,
             "--dry-run" => dry_run = true,
             "-h" | "--help" => {
                 print_usage();
@@ -223,6 +244,12 @@ fn main() -> ExitCode {
         }
     }
 
+    if (hbm_only && (cmd != "calibrate" || filter_gpu.is_none()))
+        || (!hbm_only && filter_gpu.as_deref() == Some("all"))
+    {
+        eprintln!("nvdriver-tune: use calibrate --hbm-only --gpu BDF|ID|all");
+        return ExitCode::from(2);
+    }
     if auto_tune_disabled() && matches!(cmd.as_str(), "apply" | "calibrate" | "watch" | "verify") {
         eprintln!("nvdriver-tune: disabled via NVDRIVER_AUTO_TUNE=0");
         if cmd == "verify" {
@@ -244,6 +271,10 @@ fn main() -> ExitCode {
             ClockMode::Sxm2Rail => SXM2_STATE_PATH,
         })
     });
+    if hbm_only && mode != ClockMode::Sxm2Rail {
+        eprintln!("nvdriver-tune: --hbm-only requires Native PMGR");
+        return ExitCode::FAILURE;
+    }
     if cmd == "verify" && (filter_gpu.is_none() || force) {
         eprintln!("nvdriver-tune: verify requires --gpu BDF|ID and rejects --force");
         return ExitCode::from(2);
@@ -336,6 +367,17 @@ fn main() -> ExitCode {
             };
             let mut backend = LinuxBackend::new(dry_run);
             let persist_path = (!dry_run).then_some(state_path.as_path());
+            if hbm_only {
+                let target = filter_gpu.as_deref().expect("validated HBM target");
+                return match trial::calibrate(&mut backend, &mut store, persist_path, target, force)
+                {
+                    Ok(()) => ExitCode::SUCCESS,
+                    Err(e) => {
+                        eprintln!("nvdriver-tune: HBM calibration stopped: {e}");
+                        ExitCode::FAILURE
+                    }
+                };
+            }
             match calibrate_gpus(
                 &mut backend,
                 &mut store,
