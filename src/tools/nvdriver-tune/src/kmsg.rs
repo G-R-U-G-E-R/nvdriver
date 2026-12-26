@@ -13,6 +13,10 @@ const O_NONBLOCK: i32 = 0x800;
 pub enum FaultKind {
     /// SM graphics/register-file exception (`Xid 13`, or `Xid 48` with PGRAPH `ExDetail`).
     SmFault { xid: u32 },
+    /// Late fault at a clock the current probe could not confirm.
+    UnconfirmedSm { xid: u32 },
+    /// The pending clock delivery could not be verified against the live map.
+    UnknownDelivery { xid: u32 },
     /// DRAM / HBM ECC or page-retirement Xid (`48` without SM detail, `63`, `64`, `94`, `95`).
     HbmEccXid { xid: u32 },
     /// In-driver GV100 HBM2 adaptive ECC backoff (`NDIV from -> to`).
@@ -167,40 +171,94 @@ pub fn parse_kmsg_line(raw: &str) -> Option<FaultEvent> {
 /// Non-blocking `/dev/kmsg` tailer positioned at `SEEK_END` when opened.
 pub struct KmsgTail {
     file: File,
+    gap: bool,
+    deferred: bool,
 }
 
 impl KmsgTail {
+    #[cfg(test)]
+    pub(crate) fn simulated(file: File) -> Self {
+        Self {
+            file,
+            gap: false,
+            deferred: false,
+        }
+    }
+
     pub fn open_at_end() -> io::Result<Self> {
         let mut file = OpenOptions::new()
             .read(true)
             .custom_flags(O_NONBLOCK)
             .open("/dev/kmsg")?;
-        let _ = file.seek(SeekFrom::End(0));
-        Ok(Self { file })
+        file.seek(SeekFrom::End(0))?;
+        Ok(Self {
+            file,
+            gap: false,
+            deferred: false,
+        })
+    }
+
+    /// A probe cannot recover lost evidence by reading later records.
+    pub fn continuous(&self) -> bool {
+        !self.gap
+    }
+
+    pub fn deferred(&self) -> bool {
+        self.deferred
+    }
+
+    pub fn caught_up(&self) -> bool {
+        self.continuous() && !self.deferred
+    }
+
+    /// Start a new observation interval between probes, preserving the cursor.
+    /// Only a subsequent complete drain can qualify this new interval.
+    pub(crate) fn start_watch_interval(&mut self) {
+        self.gap = false;
+        self.deferred = true;
     }
 
     /// Drains all currently queued `/dev/kmsg` records without blocking.
     pub fn drain_events(&mut self) -> Vec<FaultEvent> {
+        Self::drain(&mut self.file, &mut self.gap, &mut self.deferred)
+    }
+
+    fn drain(reader: &mut impl Read, gap: &mut bool, deferred: &mut bool) -> Vec<FaultEvent> {
+        *deferred = false;
         let mut events = Vec::new();
-        let mut buf = [0u8; 4096];
+        let mut buf = [0u8; 8192];
         for _ in 0..256 {
-            match self.file.read(&mut buf) {
-                Ok(0) => break,
+            match reader.read(&mut buf) {
+                Ok(0) => {
+                    *gap = true;
+                    return events;
+                }
                 Ok(n) => {
                     if let Ok(line) = std::str::from_utf8(&buf[..n]) {
                         if let Some(ev) = parse_kmsg_line(line) {
                             events.push(ev);
                         }
+                    } else {
+                        *gap = true;
                     }
                 }
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                Err(e) if e.raw_os_error() == Some(32) => {
-                    // EPIPE: ring buffer wrapped; kernel automatically advances cursor on next read.
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return events,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == io::ErrorKind::BrokenPipe => {
+                    // EPIPE advances the cursor. Preserve any subsequent faults
+                    // for watch, but never certify a probe spanning this gap.
+                    *gap = true;
                     continue;
                 }
-                Err(_) => break,
+                Err(_) => {
+                    *gap = true;
+                    return events;
+                }
             }
         }
+        // The budget is exhausted, not the stream. Keep this cursor for
+        // the next watch pass; a probe cannot certify until WouldBlock.
+        *deferred = true;
         events
     }
 }
@@ -208,6 +266,58 @@ impl KmsgTail {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn monitor_loss_is_sticky_and_does_not_discard_faults() {
+        struct Stream(Vec<io::Result<&'static [u8]>>);
+        impl Read for Stream {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                let mut record = self
+                    .0
+                    .pop()
+                    .unwrap_or(Err(io::ErrorKind::WouldBlock.into()))?;
+                record.read(buf)
+            }
+        }
+        let mut gap = false;
+        let mut deferred = false;
+        KmsgTail::drain(&mut Stream(vec![]), &mut gap, &mut deferred);
+        assert!(!gap);
+        let mut stream = Stream(vec![
+            Ok(b"3,10,5,-;NVRM: Xid (PCI:0000:03:00.0): 13, test"),
+            Err(io::Error::from_raw_os_error(32)),
+        ]);
+        assert_eq!(
+            KmsgTail::drain(&mut stream, &mut gap, &mut deferred).len(),
+            1
+        );
+        assert!(gap);
+        KmsgTail::drain(&mut stream, &mut gap, &mut deferred);
+        assert!(gap);
+        for read in [
+            Err(io::Error::other("lost")),
+            Ok(&b""[..]),
+            Ok(&b"\xff"[..]),
+        ] {
+            let mut lost = false;
+            KmsgTail::drain(&mut Stream(vec![read]), &mut lost, &mut deferred);
+            assert!(lost);
+        }
+        let mut backlog = Stream(vec![Ok(
+            b"3,257,5,-;NVRM: Xid (PCI:0000:03:00.0): 13, test",
+        )]);
+        backlog
+            .0
+            .extend((0..256).map(|_| Ok(&b"3,1,1,-;normal"[..])));
+        let mut lost = false;
+        assert!(KmsgTail::drain(&mut backlog, &mut lost, &mut deferred).is_empty());
+        assert!(deferred && !lost);
+        assert_eq!(
+            KmsgTail::drain(&mut backlog, &mut lost, &mut deferred).len(),
+            1
+        );
+        assert!(!deferred && !lost);
+    }
 
     #[test]
     fn parses_sm_ecc_xid48_and_xid13() {

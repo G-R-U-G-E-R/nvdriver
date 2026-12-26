@@ -547,7 +547,7 @@ impl EccSnapshot {
     }
 }
 
-struct NvmlApi {
+pub(crate) struct NvmlApi {
     shutdown: NvmlShutdownFn,
     dev_by_bus: NvmlDevByBusFn,
     total_ecc: NvmlTotalEccFn,
@@ -556,7 +556,17 @@ struct NvmlApi {
 }
 
 impl NvmlApi {
-    fn open() -> Option<Self> {
+    pub(crate) fn ecc_clean(&self, bdf: &str) -> bool {
+        matches!(
+            self.read_volatile_ecc(bdf),
+            Some(EccSnapshot {
+                corrected: Some(0),
+                uncorrected: Some(0),
+            })
+        )
+    }
+
+    pub(crate) fn open() -> Option<Self> {
         let lib = DlHandle::open(c"libnvidia-ml.so.1")?;
         let init: NvmlInitFn = unsafe { lib.load_sym(b"nvmlInit_v2\0")? };
         let shutdown: NvmlShutdownFn = unsafe { lib.load_sym(b"nvmlShutdown\0")? };
@@ -1085,6 +1095,43 @@ pub fn run_sm_probe<FBusy, FFault, FClk>(
     duration: Duration,
     expected_mhz: f32,
     clock_tol_mhz: f32,
+    is_busy: FBusy,
+    check_fault: FFault,
+    read_gpc_clock_mhz: FClk,
+) -> ProbeOutcome
+where
+    FBusy: FnMut() -> bool,
+    FFault: FnMut() -> Option<String>,
+    FClk: FnMut() -> Option<u32>,
+{
+    run_sm_probe_with_policy(
+        false,
+        bdf,
+        duration,
+        expected_mhz,
+        clock_tol_mhz,
+        is_busy,
+        check_fault,
+        read_gpc_clock_mhz,
+    )
+}
+
+fn sm_ecc_outcome(failure: ProbeOutcome, rail: bool) -> ProbeOutcome {
+    match failure {
+        // NVML totals cover both SM and DRAM. They invalidate the probe but
+        // cannot identify a bad GPC clock on a driver-managed HBM board.
+        ProbeOutcome::Failed { reason } if rail => ProbeOutcome::SetupError { reason },
+        other => other,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_sm_probe_with_policy<FBusy, FFault, FClk>(
+    rail: bool,
+    bdf: &str,
+    duration: Duration,
+    expected_mhz: f32,
+    clock_tol_mhz: f32,
     mut is_busy: FBusy,
     mut check_fault: FFault,
     mut read_gpc_clock_mhz: FClk,
@@ -1237,7 +1284,7 @@ where
         }
 
         if let Some(fail) = check_ecc_delta(nvml.as_ref(), bdf, ecc_before, "SM/DRAM") {
-            return fail;
+            return sm_ecc_outcome(fail, rail);
         }
         total_flops += (total_threads as f64) * f64::from(iters) * 64.0;
         slices += 1;
@@ -1335,6 +1382,21 @@ mod tests {
             }
         }
         assert_ne!(sig, ref_sig);
+    }
+
+    #[test]
+    fn aggregate_ecc_alone_cannot_blacklist_a_rail_gpc_rung() {
+        let delta = || ProbeOutcome::Failed {
+            reason: "SM/DRAM ECC delta".into(),
+        };
+        assert!(matches!(
+            sm_ecc_outcome(delta(), true),
+            ProbeOutcome::SetupError { .. }
+        ));
+        assert!(matches!(
+            sm_ecc_outcome(delta(), false),
+            ProbeOutcome::Failed { .. }
+        ));
     }
 
     #[test]

@@ -1,5 +1,9 @@
 # nvdriver
 
+> **Tesla V100-SXM2 · `gv100-sxm2/full`** — [Сборка, настройка и результаты испытаний](docs/GV100_SXM2_FULL.md) · [Hardware report](https://github.com/nvdriver/nvdriver/issues/3095)
+>
+> Experimental Linux integration: Native PMGR, fixed-rail boost, power limits and the matching `nvdriver-tune` HBM2 trials. Both components are in this branch. Read the guide before installing or tuning.
+
 <img width="2172" height="724" alt="nvdriver" src="https://github.com/user-attachments/assets/a8c2c70c-a365-4ad2-a738-7e89e749555e" />
 
 > **Platform:** This is the **Linux** driver repository. For Windows, see **[`nvdriver/nvdriver-windows`](https://github.com/nvdriver/nvdriver-windows)**.<br>

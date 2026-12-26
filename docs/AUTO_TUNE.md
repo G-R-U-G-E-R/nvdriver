@@ -26,6 +26,143 @@
    - Explicit non-default settings in `/etc/modprobe.d/*.conf` (including `v100_p0_gpc_ndiv=0`, non-zero `*_hbm_ndiv`, and explicit or domainless wildcard `*_map=...` entries) are detected and left untouched.
    - Set `NVDRIVER_AUTO_TUNE=0` in the environment, in `/etc/default/nvdriver-tune` (canonical `KEY=VALUE` lines with optional matching quotes; no inline comments), or run `AUTO_TUNE=0 ./install.sh` / `NVDRIVER_AUTO_TUNE=0 ./install.sh` to opt out. The installer persists explicit opt-outs to `/etc/default/nvdriver-tune`, preserves them on plain reinstalls, and stops and verifies `nvdriver-tune.service` is disabled (aborting if an existing unit cannot be disabled).
 
+## Fixed-rail GV100 SXM2 drivers
+
+When the loaded driver exposes `gv100_sxm2_rail=Y` (or its `gv100_native_pmgr`
+alias), `status` prints `mode=sxm2-rail`. Conflicting or malformed switches
+stop tuning. Drivers without these switches retain the standard policy.
+
+- **HBM is selected at boot by default.** The tuner never writes the GV100 HBM map in
+  this mode, even during `apply`, `reset`, slot cleanup, fault recovery or
+  `calibrate --force`. The driver owns rollback. `live_hbm_ndiv` comes from
+  hwmon; `hbm_ndiv` is the stored profile value, not evidence of a live clock.
+  Both supported SXM2 devices (1db1 and 1db5) accept readbacks of 877/878,
+  945, 999, 1053, 1080 and 1107 MHz. A factory reading does not identify *why* the
+  card is at factory. Check the kernel log before changing the boot profile.
+- **GPC is a ceiling.** A manual global `v100_p0_gpc_ndiv=172` locks GPC for
+  all cards. The tuner respects this even with `--force`. For automatic GPC
+  calibration use the driver default `511` and omit per-card overrides for
+  the cards the tuner should manage. Use only one GPC writer per card.
+  The descending NDIV ladder is `172,168,164,160,152,144,128,112,96,80,74`.
+  A lower measured clock can prompt a fresh probe but cannot certify a rung
+  or blacklist a higher one on its own. Rail profile `status` describes GPC;
+  the HBM-only result is recorded independently. Probe temperature must stay below 70 °C; active workloads, missing
+  telemetry, unavailable fault monitoring, missing/nonzero ECC counters or
+  memory changes prevent successful verification. Between probes the tuner
+  allows up to 1.2 s for utilization from its own CUDA work to fall to 5%
+  or less. A new client or missing telemetry interrupts the wait.
+- The default state file is `/var/lib/nvdriver/profiles-sxm2.conf`. Keep
+  explicit `--state-file` or `NVDRIVER_TUNE_STATE` paths distinct between
+  modes. Rail commands take a host-local read/write lock at
+  `/run/nvdriver-tune/.rail-owner/owner.lock` (0600 in a private 0700
+  directory) before the selected profile lock. Share `/run` across instances.
+  The first clock-writing Rail command pins the profile path in that lock for
+  the boot. Use the same path for recovery, including after a service stop.
+  Do not remove the lock or replace the state file to switch stores while
+  clocks remain live. Migrate only after recovery at the original path and
+  a planned clean boot.
+  Before `watch`, `apply`, `reset` or `calibrate`, inspect the entire loaded
+  `v100_p0_gpc_ndiv_map`, including unselected GPUs. Every entry must parse
+  and be 0 or 18–172. A targeted `reset --gpu` may remove an incompatible
+  unlocked exact entry for the selected card if the remaining map is valid.
+  Otherwise stop tuning, identify the owner of the
+  manual setting, and have that owner correct it through their configuration
+  procedure. Verify the complete live map before retrying with the original
+  profile. The tuner will not silently rewrite an unrelated override.
+  Restart `watch` after changing driver mode. A log gap revokes the selected
+  Rail ceilings and requests boot P0. Watch keeps the same cursor and waits
+  for a new complete drain. It reports
+  sustained backlog or lost coverage at most once per minute.
+- A Rail watcher marks each selected profile `rail_watch_open` before
+  consuming faults. A lifetime `session.lock` in the same private directory
+  excludes a second watcher and standalone `apply` or `calibrate` while
+  watch runs. After interruption (including service stop or exhausted
+  teardown), the next watcher, `apply` or `calibrate` records any interrupted
+  GPC trial and persists boot P0 before applying clocks. Inspect the GPU and
+  use explicit recalibration before trusting a higher ceiling again.
+  A replacement watcher cannot exclude a GPU with an open marker or
+  unfinished reset cleanup. Retry any failed reset with the original
+  selector and state file before changing the watch scope. Before
+  narrowing `--gpu`, run `apply` on the previous scope using the original
+  state file, and confirm the boot-P0 recovery succeeded.
+  SM records already readable at a successful or uncertain map write
+  also require boot P0: they cannot prove the new rung failed.
+- **Rollback:** Retain the Rail-aware executable and original state file.
+  An open watch requires schema 3; this tuner also reads earlier schema 2
+  files with the marker. A pre-Rail binary cannot perform that recovery.
+  Stop watch, finish pending resets, and use the Rail-aware `apply` on the
+  previous scope. Verify boot P0 for each affected card and confirm no
+  watch markers or pending writes remain before changing versions. If that
+  cannot be confirmed, use a planned clean boot with a compatible driver
+  and tuner. Do not copy Rail state to the standard profile path.
+- On exhausted CUDA teardown, watch saves queued Rail SM demotions for later
+  delivery, without further GPU access. It tries the profile write up to three
+  times. If persistence cannot be confirmed, it exits with an explicit error
+  identifying the affected cards; inspect their profiles before reuse.
+  A live SM fault on the lowest
+  Rail rung revokes certification and explicitly requests boot P0 (NDIV
+  parameter 0); this does not certify the boot clock as fault-free.
+
+For a manually configured GPU, `verify` tests the **current** HBM and GPC
+using the existing CUDA probes. It requires one idle GPU with a stable ID.
+It takes the tuner lock but does not apply or save a profile. `--dry-run`
+only reports the selected hardware and clock readings. A changing GPC can
+produce an inconclusive result even if the device is healthy. A disabled
+`verify` exits unsuccessfully. A kernel-log gap or a final clock mismatch
+also precludes verification.
+
+```sh
+nvdriver-tune status --gpu 0000:03:00.0
+nvdriver-tune verify --gpu 0000:03:00.0 --dry-run
+sudo nvdriver-tune verify --gpu 0000:03:00.0
+```
+
+### Experimental Native PMGR memory trials (SD-271)
+
+`calibrate --hbm-only --gpu BDF|ID` is a separate, explicit mode of the same
+tuner. It requires the read-only module selector `gv100_hbm_trial_bdf` set to
+one to four distinct, comma-separated canonical BDFs, matching passive PG503
+ROMs, and `hbm_policy=trial-ready`. `calibrate --hbm-only --gpu all` runs the
+explicit list in order under one session lock. It checks every slot before
+the first probe and between cards. A fault stops the batch. Earlier confirmed
+cards keep their selection; remaining cards stay at factory. No wildcard is accepted.
+An explicit global HBM override (even zero) or a matching map entry locks the
+card. Manual GPC ceilings are allowed. A stock or older Rail driver cannot
+accept these requests. Preview with `calibrate --hbm-only --gpu BDF --dry-run`.
+
+Use only in an isolated maintenance window with all clients stopped, including
+peer GPUs, watch and dashboard clock writers. Reclocking can wedge the machine.
+The driver starts at factory. Both supported boards use the same ascending
+NDIV sequence: `65, 70, 74, 78, 80, 82`. The last point is the GV100 driver
+ceiling, not a stability guarantee. The tuner stops before the first known
+bad step in that GPU's DSN/UUID profile. For example, a recorded failure at
+78 limits that card to 74 without affecting another card of the same model.
+An earlier successful result at 74 alone does **not** blacklist 78. Check the
+dry run before recalibrating. Use matching driver and tuner builds.
+
+Each step runs the regular CUDA HBM streaming verifier in a fresh process
+which must exit before the next request. The Rail governor remains active.
+The tuner confirms the last step of a successful run. A failed trial stops
+the batch; it does not automatically confirm the preceding step. Short
+probes cannot rule out corrected ECC errors under longer workloads.
+
+The privileged `sxm2_hbm_trial` hwmon attribute carries one decimal u64:
+session nonce in bits 63:16, phase in 15:8, **observed** NDIV in 7:0.
+The driver publishes ready (1), probe (3) and confirmed (5). The tuner can
+request only the next step (2), confirm (4), or cancel (6). A write alone
+does not certify a clock. The driver rechecks VF, voltage, clocks, temperature
+and ECC; the tuner requires matching live telemetry, continuous kmsg and clean
+NVML ECC. An unconfirmed step expires after 20 seconds on the runtime worker.
+Cancellation or failure requests factory restoration at the next safe idle
+window. Busy hardware, a stuck worker or a lost transport can prevent recovery.
+Stop on timeout and check recovery before reusing the machine.
+
+The profile keeps the last passed NDIV and bandwidth and a durable marker for
+an interrupted candidate. `--force` never clears that marker or a blacklist.
+The last passed point is not necessarily active. Only the final confirmation
+keeps a selection for this runtime. Neither `watch` nor `apply` replays memory
+points. `reset` changes saved state, not the live PLL or the one-shot permit.
+
 ## CLI commands
 
 ```sh
