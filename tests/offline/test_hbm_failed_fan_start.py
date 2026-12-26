@@ -34,10 +34,16 @@ class HbmFailedFanStartTests(unittest.TestCase):
 
     def test_the_published_state_ends_also_when_the_runtime_did_not_start(self):
         runtime = item(BRINGUP_RS.read_text(encoding="utf-8"), "fn run_runtime_engines(")
-        start = runtime.index("if ce_ready {")
-        indent = runtime[runtime.rindex("\n", 0, start):start]
-        after = runtime[runtime.index(indent + "}", start):]
-        self.assertIn(indent + "crate::rmapi_node::end_live_state(", after)
+        # Both owners can fail before the hold loop, including CE setup.
+        hold = runtime.index("let mut hold =")
+        gate = runtime.index("if ce_ready {", hold)
+        self.assertLess(gate, runtime.index("crate::bar1_bringup::run_runtime_hold(", hold))
+        for marker in ("if !sxm2::run(", "hold(io, &mut on_tick, runtime_result)"):
+            with self.subTest(owner=marker):
+                start = runtime.index(marker, gate)
+                indent = runtime[runtime.rindex("\n", 0, start):start]
+                end = runtime.index("runtime_video_unload(", start)
+                self.assertIn(indent + "crate::rmapi_node::end_live_state(", runtime[start:end])
 
 
 if __name__ == "__main__":

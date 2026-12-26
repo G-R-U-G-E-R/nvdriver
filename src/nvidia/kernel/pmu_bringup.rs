@@ -3113,7 +3113,8 @@ fn run_runtime_engines(
                                      -> bool {
                                         runtime_hshub_update(regs, parts_ptr, c0, c1, c2, c6)
                                     };
-                                    if runtime_prepare_ce_and_video(io, nvlink_ready, skip_nvdec, runtime_result) {
+                                    let ce_ready = runtime_prepare_ce_and_video(io, nvlink_ready, skip_nvdec, runtime_result);
+                                    if ce_ready {
                                         *runtime_result = crate::bar1_bringup::run_runtime_hold(
                                             io.registers,
                                             plan,
@@ -3157,6 +3158,11 @@ fn run_runtime_engines(
                                     }) && runtime_result.is_ok() {
                                         *runtime_result = Err(RuntimeHoldError::Startup(-5));
                                     }
+                                    // SAFETY: the register guard pins the live PCI token even
+                                    // if the runtime failed before entering the hold loop.
+                                    crate::rmapi_node::end_live_state(unsafe {
+                                        nv_rs_pci_gpu_id(io.registers.pci_token())
+                                    });
                                     runtime_video_unload(io.registers, io.parts.records);
                                     return;
                                 }
