@@ -289,7 +289,7 @@ pub fn survey_gv100_hbm_checked(io: &mut impl RegisterIo) -> Result<HbmCoeff, Hb
     survey_gv100_hbm_checked_with_mask(io).map(|(coeff, _)| coeff)
 }
 
-fn survey_gv100_hbm_checked_with_mask(
+pub(super) fn survey_gv100_hbm_checked_with_mask(
     io: &mut impl RegisterIo,
 ) -> Result<(HbmCoeff, u16), HbmSurveyFault> {
     canary_fault(io)?;
@@ -566,6 +566,7 @@ fn set_gv100_hbm_ndiv_guarded<R: RegisterIo>(
     io: &mut R,
     target_ndiv: u8,
     fallback_mask: Option<u16>,
+    factory_return: Option<HbmCoeff>,
     mut pre_write_ok: impl FnMut(&mut R, HbmWritePhase) -> bool,
     mut delay_us: impl FnMut(u32),
 ) -> Option<(HbmUnlockStatus, Option<HbmSurveyFault>, Option<HbmCoeff>)> {
@@ -614,6 +615,8 @@ fn set_gv100_hbm_ndiv_guarded<R: RegisterIo>(
         // `Some(from)` so the deferred controller retries verified rollback on the next
         // strictly quiescent tick.
         Err(ProgramCoeffErr::WriteOrLock) => {
+            // SD-271: an earlier trial is never a recovery destination.
+            let from = factory_return.unwrap_or(from);
             match program_coeff_guarded(
                 io,
                 from,
@@ -641,7 +644,7 @@ fn set_gv100_hbm_ndiv_noted_with_fallback(
     fallback_mask: Option<u16>,
     delay_us: impl FnMut(u32),
 ) -> (HbmUnlockStatus, Option<HbmSurveyFault>) {
-    set_gv100_hbm_ndiv_guarded(io, target_ndiv, fallback_mask, |_, _| true, delay_us)
+    set_gv100_hbm_ndiv_guarded(io, target_ndiv, fallback_mask, None, |_, _| true, delay_us)
         .map_or((HbmUnlockStatus::Skipped, None), |(st, fault, _)| {
             (st, fault)
         })
@@ -933,6 +936,14 @@ fn is_valid_bar0_word(v: u32) -> bool {
 /// clears that bit, so a second overflow makes the count fall by 2^32 (stock divergence SD-120).
 fn fbpa_ecc_count(word: u32, status: u32, overflow: u32) -> u64 {
     u64::from(word) + (u64::from(status & overflow != 0) << 32)
+}
+
+/// A missing subpartition is not clean. Reuse the full-width counts,
+/// including the overflow bits (SD-120), and require all 32 valid bits.
+#[inline(never)]
+pub fn all_fbpa_ecc_clean(io: &mut impl RegisterIo) -> bool {
+    let ecc = poll_gv100_fbpa_ecc(io);
+    ecc.valid_subp_mask == u32::MAX && ecc.total_sbe == 0 && ecc.total_dbe == 0
 }
 
 /// Polls all 16 GV100 FBPA ECC partitions across both subpartitions
@@ -1281,7 +1292,7 @@ impl HbmSession {
         target_ndiv: u8,
         delay_us: impl FnMut(u32),
     ) -> HbmUnlockStatus {
-        self.step_to_guarded(io, target_ndiv, |_, _| true, delay_us)
+        self.step_to_guarded(io, target_ndiv, None, |_, _| true, delay_us)
             .map_or(HbmUnlockStatus::Skipped, |(st, _)| st)
     }
 
@@ -1291,6 +1302,7 @@ impl HbmSession {
         &mut self,
         io: &mut R,
         target_ndiv: u8,
+        factory_return: Option<HbmCoeff>,
         pre_write_ok: impl FnMut(&mut R, HbmWritePhase) -> bool,
         mut delay_us: impl FnMut(u32),
     ) -> Option<(HbmUnlockStatus, Option<HbmCoeff>)> {
@@ -1313,6 +1325,7 @@ impl HbmSession {
             io,
             target_ndiv,
             downward_fallback,
+            factory_return,
             pre_write_ok,
             &mut delay_us,
         )?;
@@ -1525,6 +1538,267 @@ impl HbmSession {
     }
 }
 
+/// SD-134: the runtime owner retains one of these per GPU across surveys.
+/// Only the first successful factory survey can issue a promotion permit.
+#[derive(Default)]
+pub struct Sxm2Boot(core::sync::atomic::AtomicBool);
+
+impl Sxm2Boot {
+    pub const fn new() -> Self {
+        Self(core::sync::atomic::AtomicBool::new(false))
+    }
+
+    pub fn spent(&self) -> bool {
+        self.0.load(core::sync::atomic::Ordering::Acquire)
+    }
+}
+
+/// SD-134/SD-271: a single boot permit buys either a manual raise or one
+/// strictly ascending trial sequence. No renewal after failure or return.
+pub struct Sxm2Memory {
+    session: HbmSession,
+    lease: super::pmu_pmgr::IdleLease,
+    attempted: bool,
+    trial: Option<(super::pmu_clk_groups::Sxm2HbmLayout, HbmCoeff)>,
+    busy_before_raise: u8,
+    restore_due: bool,
+}
+
+/// Only the UUID-qualified owner may transfer this between runtime workers.
+/// No addresses, surface claims, firmware state or upward permit survive.
+#[derive(Clone, Copy)]
+pub struct Sxm2Recovery {
+    factory: HbmCoeff,
+    lease: super::pmu_pmgr::IdleLease,
+    target: u8,
+    was_trial: bool,
+}
+
+impl Sxm2Recovery {
+    pub fn was_trial(self) -> bool {
+        self.was_trial
+    }
+
+    pub fn refresh(self, memory: &Sxm2Memory) -> Option<Self> {
+        (memory.factory()? == self.factory).then_some(Self {
+            lease: memory.lease,
+            ..self
+        })
+    }
+
+    pub fn factory(self) -> HbmCoeff {
+        self.factory
+    }
+
+    /// Require a fresh, complete survey before inheriting the obligation.
+    /// A mixed or unlocked PLL is not permission for a blind write.
+    pub fn resume(self, io: &mut impl RegisterIo) -> Option<Sxm2Memory> {
+        let (mut session, _) = HbmSession::begin(io, 0, |_| {});
+        let observed = session.baseline?;
+        if session.write_inhibited()
+            || session.enabled_fbpa_mask != Some(u16::MAX)
+            || (observed != self.factory && observed != self.factory.with_ndiv(self.target))
+        {
+            return None;
+        }
+        session.baseline = Some(self.factory);
+        Some(Sxm2Memory {
+            session,
+            lease: self.lease,
+            attempted: true,
+            trial: None,
+            busy_before_raise: 0,
+            restore_due: observed != self.factory,
+        })
+    }
+}
+
+impl Sxm2Memory {
+    pub fn recovery(&self, target: u8, was_trial: bool) -> Option<Sxm2Recovery> {
+        super::pmu_clk_groups::Sxm2HbmLayout::is_step(target).then_some(Sxm2Recovery {
+            factory: self.factory()?,
+            lease: self.lease,
+            target,
+            was_trial,
+        })
+    }
+
+    pub fn survey(io: &mut impl RegisterIo, boot: &Sxm2Boot) -> Option<Self> {
+        let (session, _) = HbmSession::begin(io, 0, |_| {});
+        if session.write_inhibited()
+            || session.enabled_fbpa_mask != Some(u16::MAX)
+            || session.baseline?.ndiv() != STOCK_V100_NDIV
+        {
+            return None;
+        }
+        Some(Self {
+            session,
+            lease: super::pmu_pmgr::IdleLease::Free,
+            attempted: boot.0.swap(true, core::sync::atomic::Ordering::AcqRel),
+            trial: None,
+            busy_before_raise: 0,
+            restore_due: false,
+        })
+    }
+
+    pub fn begin_trials(&mut self, layout: super::pmu_clk_groups::Sxm2HbmLayout) -> Option<()> {
+        if self.attempted || !layout.tuning() || self.factory()? != layout.factory() {
+            return None;
+        }
+        self.attempted = true;
+        self.trial = Some((layout, layout.factory()));
+        Some(())
+    }
+
+    pub fn factory(&self) -> Option<HbmCoeff> {
+        self.session.baseline
+    }
+
+    pub fn restore_due(&self) -> bool {
+        self.restore_due
+    }
+
+    /// Independent of PLL verification. A successful factory readback may
+    /// still require a later release, with no second coefficient write.
+    pub fn cleanup_due(&self) -> bool {
+        self.lease != super::pmu_pmgr::IdleLease::Free
+    }
+
+    /// Same exclusive owner and scheduling guards as `change`.
+    pub fn retry_cleanup(&mut self, io: &mut impl RegisterIo) -> Option<()> {
+        super::pmu_pmgr::Sxm2IdleWindow::release(io, &mut self.lease)
+    }
+
+    pub fn busy_before_raise(&self) -> bool {
+        self.busy_before_raise != 0 && self.verified() && !self.restore_due && !self.cleanup_due()
+    }
+
+    pub fn busy_mask(&self) -> u8 {
+        self.busy_before_raise
+    }
+
+    pub fn verified(&self) -> bool {
+        self.session.is_clock_verified(false)
+    }
+
+    /// Caller holds RM admission and has paused all runlists. Recheck raw
+    /// counters after the final survey, including for a deferred rollback.
+    /// The result describes the clock only. Check `cleanup_due` separately
+    /// before releasing ownership, even if the change returned `None`.
+    pub fn change<R: RegisterIo>(
+        &mut self,
+        io: &mut R,
+        target: HbmCoeff,
+        permitted: impl FnMut(&mut R, HbmWritePhase) -> bool,
+        mut delay: impl FnMut(u32),
+    ) -> Option<()> {
+        let base = self.factory()?;
+        self.busy_before_raise = 0;
+        let trial = self.trial.take();
+        let mut previous = base;
+        if target == base {
+            self.retry_cleanup(io)?;
+            if !self.restore_due {
+                return None;
+            }
+        } else if let Some((layout, current)) = trial {
+            if layout.next_step(current) != Some(target)
+                || self.cleanup_due()
+                || !self.verified()
+                || self.session.current_khz != current.khz()
+                || self.restore_due != (current != base)
+            {
+                return None;
+            }
+            previous = current;
+        } else {
+            if self.attempted
+                || target != base.with_ndiv(target.ndiv())
+                || !super::pmu_clk_groups::Sxm2HbmLayout::is_step(target.ndiv())
+            {
+                return None;
+            }
+            self.attempted = true;
+        }
+        // SD-134: leave upstream telemetry intact; slot 4 observes FB through the entire
+        // survey and any immediate rollback. No early return before finish.
+        if target != base && !super::pmu_pmgr::Sxm2IdleWindow::free(io)? {
+            self.busy_before_raise = 8;
+            return None;
+        }
+        let mut window = super::pmu_pmgr::Sxm2IdleWindow::begin(io, &mut self.lease)?;
+        delay(100);
+        let result = self.change_in_window(io, previous, target, &mut window, permitted, delay);
+        let _ = self.retry_cleanup(io);
+        if result.is_some() && target != base && !self.cleanup_due() {
+            self.trial = trial.map(|(layout, _)| (layout, target));
+        }
+        result
+    }
+
+    #[inline(never)]
+    fn change_in_window<R: RegisterIo>(
+        &mut self,
+        io: &mut R,
+        previous: HbmCoeff,
+        target: HbmCoeff,
+        window: &mut super::pmu_pmgr::Sxm2IdleWindow,
+        mut permitted: impl FnMut(&mut R, HbmWritePhase) -> bool,
+        delay: impl FnMut(u32),
+    ) -> Option<()> {
+        let base = self.factory()?;
+        let mut guard = |regs: &mut R, phase| {
+            if !permitted(regs, phase) {
+                return false;
+            }
+            let busy = match checked_gr_idle(regs) {
+                Some(true) => window.busy(regs),
+                Some(false) => Some(4),
+                None => None,
+            };
+            if phase == HbmWritePhase::Target {
+                // This gate precedes the very first write. Never classify a
+                // failed lock or a deferred rollback as a harmless busy start.
+                self.busy_before_raise = busy.unwrap_or(0);
+            }
+            busy == Some(0)
+        };
+        if target == base {
+            self.session.retry_quiesced_rollback(
+                io,
+                base,
+                |regs| guard(regs, HbmWritePhase::Rollback),
+                delay,
+            )?;
+        } else {
+            if survey_gv100_hbm_checked_with_mask(io).ok()? != (previous, u16::MAX)
+                || !all_fbpa_ecc_clean(io)
+            {
+                return None;
+            }
+            let (st, pending) =
+                self.session
+                    .step_to_guarded(io, target.ndiv(), Some(base), guard, delay)?;
+            self.restore_due =
+                pending.is_some() || !self.verified() || self.session.current_khz != base.khz();
+            if !matches!(st, HbmUnlockStatus::Unlocked { from, to, .. } if from == previous && to == target)
+            {
+                return None;
+            }
+        }
+        if !self.verified()
+            || survey_gv100_hbm_checked_with_mask(io).ok() != Some((target, u16::MAX))
+        {
+            self.session.state = HbmSessionState::ClockUnknown;
+            self.session.current_khz = 0;
+            self.restore_due = true;
+            return None;
+        }
+        self.restore_due = target != base;
+        Some(())
+    }
+}
+
 /// Checks whether GV100 graphics and framebuffer/memory engines are strictly quiescent
 /// before attempting a live `HBMPLL_COEFF_MC` (`0x98BC98`) write.
 ///
@@ -1550,8 +1824,18 @@ pub fn is_gv100_engines_idle(
 /// strictly zero GR/FB busy cycles since the tick's counter reset so a channel doorbell
 /// arriving during the survey aborts the PLL write cleanly.
 pub fn is_gv100_pre_write_quiescent(io: &mut impl RegisterIo) -> bool {
-    safe_read(io, crate::gpu::ctxsw_dump::NV_PGRAPH_STATUS) == Some(0)
-        && crate::gpu::pmu_pmgr::hw_idle_counters_zero(io)
+    checked_quiescence(io) == Some(true)
+}
+
+fn checked_gr_idle(io: &mut impl RegisterIo) -> Option<bool> {
+    Some(safe_read(io, crate::gpu::ctxsw_dump::NV_PGRAPH_STATUS)? == 0)
+}
+
+fn checked_quiescence(io: &mut impl RegisterIo) -> Option<bool> {
+    if !checked_gr_idle(io)? {
+        return Some(false);
+    }
+    crate::gpu::pmu_pmgr::checked_idle_counters_zero(io)
 }
 
 /// Outcome of a quiescence-gated live HBM2 step produced by [`HbmDeferredStep::poll_and_apply`].
@@ -2011,7 +2295,7 @@ impl HbmDeferredStep {
             session.backoff.user_ndiv = ndiv;
             session.backoff.ceiling_ndiv = target;
             session.backoff.active_ndiv = target;
-            match session.step_to_guarded(io, target, pre_write_ok, delay_us) {
+            match session.step_to_guarded(io, target, None, pre_write_ok, delay_us) {
                 Some((status, deferred_rollback)) => {
                     if let Some(rb) = deferred_rollback {
                         self.pending_rollback = Some(rb);
@@ -2063,7 +2347,7 @@ impl HbmDeferredStep {
                 self.dbe_urgent = false;
                 return None;
             };
-            match session.step_to_guarded(io, next, pre_write_ok, delay_us) {
+            match session.step_to_guarded(io, next, None, pre_write_ok, delay_us) {
                 Some((status, deferred_rollback)) => {
                     if let Some(rb) = deferred_rollback {
                         self.pending_rollback = Some(rb);
@@ -3078,6 +3362,16 @@ mod tests {
     use nv_rs_abi::NvStatus;
 
     struct MockGv100 {
+        reference: u32,
+        reference_step: u32,
+        fail_after: Option<(u32, u32)>,
+        fail_next: bool,
+        resets: usize,
+        mask4: u32,
+        ctrl4: u32,
+        raw_gr: u32,
+        raw_combined: u32,
+        raw_fb: u32,
         boot0: u32,
         coeff: [u32; FBPA_COUNT],
         cfg: [u32; FBPA_COUNT],
@@ -3091,6 +3385,16 @@ mod tests {
         fn new(ndiv: u8) -> Self {
             let c = HbmCoeff(0x0001_0002 | ((ndiv as u32) << 8)).0;
             Self {
+                reference: 0,
+                reference_step: 100_000,
+                fail_after: None,
+                fail_next: false,
+                resets: 0,
+                mask4: 0,
+                ctrl4: 0,
+                raw_gr: 0,
+                raw_combined: 0,
+                raw_fb: 0,
                 boot0: BOOT0_GV100,
                 coeff: [c; FBPA_COUNT],
                 cfg: [CFG_PLL_LOCK; FBPA_COUNT],
@@ -3105,6 +3409,27 @@ mod tests {
 
     impl RegisterIo for MockGv100 {
         fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+            if core::mem::take(&mut self.fail_next) {
+                return Err(NvStatus::INVALID_ARGUMENT);
+            }
+            match offset {
+                0x10_a508 => {
+                    let current = self.reference;
+                    self.reference = current.wrapping_add(self.reference_step);
+                    return Ok(current);
+                }
+                0x10_a50c => return Ok(3),
+                0x10_a514 => return Ok(0x0038_0001),
+                0x10_aa3c => return Ok(0x0070_0000),
+                0x10_a844 => return Ok(7),
+                0x10_a51c => return Ok(2),
+                0x10_a518 => return Ok(self.raw_gr),
+                0x10_a528 => return Ok(self.raw_combined),
+                0x10_a544 => return Ok(self.mask4),
+                0x10_a54c => return Ok(self.ctrl4),
+                0x10_a548 if self.ctrl4 == 2 => return Ok(self.raw_fb),
+                _ => {}
+            }
             if is_forbidden_read(offset) {
                 self.read_forbidden = true;
                 return Err(NvStatus::INVALID_ARGUMENT);
@@ -3130,7 +3455,22 @@ mod tests {
         }
 
         fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
-            self.writes += 1;
+            if self.fail_after == Some((offset, value)) {
+                self.fail_after = None;
+                self.fail_next = true;
+            }
+            match offset {
+                0x10_a544 => self.mask4 = value,
+                0x10_a54c => self.ctrl4 = value,
+                0x10_a548 => {
+                    assert_eq!(value, 0x8000_0000);
+                    self.resets += 1;
+                    if self.ctrl4 == 0 {
+                        self.raw_fb = 0;
+                    }
+                }
+                _ => self.writes += 1,
+            }
             if offset == HBMPLL_COEFF_MC {
                 // The multicast write reaches the partitions that exist; a fused-off one
                 // keeps answering with its bus-error word.
@@ -3302,6 +3642,210 @@ mod tests {
         )
         .expect("the step down after a double-bit error must be applied on an idle card");
         assert_eq!(HbmCoeff(io.card.coeff[0]).ndiv(), STOCK_V100_NDIV);
+    }
+
+    #[test]
+    fn sxm2_setup_and_release_failures_do_not_strand_rollback() {
+        for fault in [
+            (0x10_a544, 0x80),
+            (0x10_a54c, 2),
+            (0x10_a54c, 0),
+            (0x10_a544, 0),
+        ] {
+            let mut gpu = MockGv100::new(65);
+            let boot = Sxm2Boot::new();
+            let mut mem = Sxm2Memory::survey(&mut gpu, &boot).unwrap();
+            let base = mem.factory().unwrap();
+            let high = base.with_ndiv(74);
+            mem.change(&mut gpu, high, |_, _| true, |_| {}).unwrap();
+            gpu.fail_after = Some(fault);
+            let restored = mem.change(&mut gpu, base, |_, _| true, |_| {}).is_some();
+            assert_eq!(restored, fault.1 == 0);
+            assert_eq!(mem.restore_due(), !restored);
+            assert!(mem.cleanup_due());
+            if restored {
+                mem.retry_cleanup(&mut gpu).unwrap();
+            } else {
+                mem.change(&mut gpu, base, |_, _| true, |_| {}).unwrap();
+            }
+            assert_eq!((gpu.mask4, gpu.ctrl4, gpu.writes), (0, 0, 2));
+            assert!(!mem.cleanup_due() && !mem.restore_due() && mem.verified());
+            let mut fresh = Sxm2Memory::survey(&mut gpu, &boot).unwrap();
+            assert!(fresh.change(&mut gpu, high, |_, _| true, |_| {}).is_none());
+            assert_eq!(gpu.writes, 2);
+        }
+    }
+
+    #[test]
+    fn sxm2_release_does_not_take_a_changed_slot() {
+        let mut gpu = MockGv100::new(65);
+        let mut mem = Sxm2Memory::survey(&mut gpu, &Sxm2Boot::new()).unwrap();
+        let base = mem.factory().unwrap();
+        gpu.fail_after = Some((0x10_a54c, 0));
+        mem.change(&mut gpu, base.with_ndiv(74), |_, _| true, |_| {})
+            .unwrap();
+        assert!(mem.cleanup_due() && mem.restore_due());
+        gpu.mask4 = 0x20;
+        assert!(mem.change(&mut gpu, base, |_, _| true, |_| {}).is_none());
+        assert_eq!((gpu.mask4, gpu.resets, gpu.writes), (0x20, 1, 1));
+        gpu.mask4 = 0x80;
+        mem.change(&mut gpu, base, |_, _| true, |_| {}).unwrap();
+        assert_eq!(gpu.writes, 2);
+    }
+
+    #[test]
+    fn sxm2_successor_resumes_only_the_saved_return_or_cleanup() {
+        for restored in [false, true] {
+            let mut gpu = MockGv100::new(65);
+            let mut mem = Sxm2Memory::survey(&mut gpu, &Sxm2Boot::new()).unwrap();
+            let base = mem.factory().unwrap();
+            let high = base.with_ndiv(74);
+            mem.change(&mut gpu, high, |_, _| true, |_| {}).unwrap();
+            gpu.fail_after = Some((0x10_a54c, 0));
+            let ok = mem
+                .change(&mut gpu, base, |_, _| restored, |_| {})
+                .is_some();
+            assert_eq!(ok, restored);
+            let saved = mem.recovery(74, false).unwrap();
+            let first = gpu.coeff[0];
+            gpu.coeff[0] = base.with_ndiv(78).0;
+            assert!(saved.resume(&mut gpu).is_none());
+            gpu.coeff[0] = first;
+            let mut next = saved.resume(&mut gpu).unwrap();
+            assert!(next.cleanup_due());
+            assert_eq!(next.restore_due(), !restored);
+            next.retry_cleanup(&mut gpu).unwrap();
+            if next.restore_due() {
+                next.change(&mut gpu, base, |_, _| true, |_| {}).unwrap();
+            }
+            assert!(next.change(&mut gpu, high, |_, _| true, |_| {}).is_none());
+            assert_eq!((gpu.mask4, gpu.ctrl4, gpu.writes), (0, 0, 2));
+            assert_eq!(gpu.coeff, [base.0; FBPA_COUNT]);
+        }
+    }
+
+    #[test]
+    fn sxm2_rollback_cannot_reuse_target_reference_progress() {
+        use crate::gpu::pmu_pmgr::{IdleLease, Sxm2IdleWindow};
+        let mut gpu = MockGv100::new(65);
+        let mut lease = IdleLease::Free;
+        gpu.reference_step = 100;
+        let mut window = Sxm2IdleWindow::begin(&mut gpu, &mut lease).unwrap();
+        gpu.reference_step = 0;
+        assert_eq!(window.busy(&mut gpu), Some(0));
+        assert_eq!(window.busy(&mut gpu), None);
+        gpu.reference += 100;
+        assert_eq!(window.busy(&mut gpu), Some(0));
+        Sxm2IdleWindow::release(&mut gpu, &mut lease).unwrap();
+    }
+
+    #[test]
+    fn sxm2_requires_reference_progress_and_consumes_refused_attempt() {
+        for (start, delta) in [(0, 99), (100_000, 0), (0x7fff_ffff, 1000)] {
+            let mut gpu = MockGv100::new(65);
+            gpu.reference = start;
+            gpu.reference_step = delta;
+            let boot = Sxm2Boot::new();
+            let mut mem = Sxm2Memory::survey(&mut gpu, &boot).unwrap();
+            let high = mem.factory().unwrap().with_ndiv(74);
+            assert!(mem.change(&mut gpu, high, |_, _| true, |_| {}).is_none());
+            assert_eq!((gpu.mask4, gpu.ctrl4, gpu.writes), (0, 0, 0));
+            gpu.reference_step = 100_000;
+            let mut again = Sxm2Memory::survey(&mut gpu, &boot).unwrap();
+            assert!(again.change(&mut gpu, high, |_, _| true, |_| {}).is_none());
+            assert_eq!(gpu.writes, 0);
+        }
+    }
+
+    #[test]
+    fn sxm2_hbm_does_not_take_another_counter_or_ignore_copy_activity() {
+        for (mask, gr, fb, reason) in [(0x80, 0, 0, 8), (0, 1, 0, 1), (0, 0, 26166, 2)] {
+            let mut gpu = MockGv100::new(65);
+            gpu.mask4 = mask;
+            gpu.raw_gr = gr;
+            gpu.raw_fb = fb;
+            let mut mem = Sxm2Memory::survey(&mut gpu, &Sxm2Boot::new()).unwrap();
+            let high = mem.factory().unwrap().with_ndiv(74);
+            assert!(mem.change(&mut gpu, high, |_, _| true, |_| {}).is_none());
+            assert_eq!(mem.busy_mask(), reason);
+            assert_eq!((gpu.writes, gpu.mask4, gpu.ctrl4), (0, mask, 0));
+        }
+    }
+
+    #[test]
+    fn sxm2_hbm_busy_before_raise_distinguishes_traffic_from_loss_of_contact() {
+        for raw in [1, 0xbad0_0000, u32::MAX] {
+            let mut gpu = MockGv100::new(65);
+            let mut mem = Sxm2Memory::survey(&mut gpu, &Sxm2Boot::new()).unwrap();
+            let high = mem.factory().unwrap().with_ndiv(74);
+            gpu.raw_fb = raw;
+            assert!(mem.change(&mut gpu, high, |_, _| true, |_| {}).is_none());
+            assert_eq!(mem.busy_before_raise(), raw == 1);
+            assert_eq!((gpu.mask4, gpu.ctrl4), (0, 0));
+            gpu.raw_fb = 0;
+            assert!(mem.change(&mut gpu, high, |_, _| true, |_| {}).is_none());
+            assert_eq!(gpu.writes, 0);
+        }
+    }
+
+    #[test]
+    fn sxm2_trials_retain_factory_across_steps_and_revoke_on_failure() {
+        use crate::gpu::pmu_clk_groups::{tests::sxm2_profile_rom, ClkTables};
+        let bios = sxm2_profile_rom();
+        let clk = ClkTables::parse(&bios, 0, u32::MAX, 0).unwrap();
+        for fail in [false, true] {
+            let mut gpu = MockGv100::new(65);
+            let mut mem = Sxm2Memory::survey(&mut gpu, &Sxm2Boot::new()).unwrap();
+            let base = mem.factory().unwrap();
+            let layout = clk.sxm2_hbm_layout(base, 74).unwrap().for_tuning().unwrap();
+            mem.begin_trials(layout).unwrap();
+            let change = |m: &mut Sxm2Memory, g: &mut MockGv100, n| {
+                m.change(g, base.with_ndiv(n), |_, _| true, |_| {})
+            };
+            change(&mut mem, &mut gpu, 70).unwrap();
+            if fail {
+                gpu.fail_after = Some((HBMPLL_COEFF_MC, base.with_ndiv(74).0));
+            }
+            assert_eq!(change(&mut mem, &mut gpu, 74).is_none(), fail);
+            if !fail {
+                assert!(mem.restore_due());
+                assert!(change(&mut mem, &mut gpu, 78).is_none());
+                assert_eq!(gpu.writes, 2);
+                change(&mut mem, &mut gpu, 65).unwrap();
+            }
+            assert!(!mem.restore_due() && mem.verified() && !mem.cleanup_due());
+            assert_eq!(gpu.coeff, [base.0; FBPA_COUNT]);
+            assert!(mem.begin_trials(layout).is_none());
+            assert!(change(&mut mem, &mut gpu, 70).is_none());
+            assert!(!gpu.read_forbidden);
+        }
+    }
+
+    #[test]
+    fn sxm2_hbm_busy_rollback_stays_pending_and_cannot_promote_twice() {
+        let mut gpu = MockGv100::new(65);
+        let mut mem = Sxm2Memory::survey(&mut gpu, &Sxm2Boot::new()).unwrap();
+        let base = mem.factory().unwrap();
+        let high = base.with_ndiv(82);
+        gpu.raw_combined = 2085; // BAR0 survey while FB-only is idle
+        assert!(!is_gv100_pre_write_quiescent(&mut gpu));
+        mem.change(&mut gpu, high, |_, _| true, |_| {}).unwrap();
+        assert_eq!((gpu.mask4, gpu.ctrl4), (0, 0));
+        assert_eq!(gpu.coeff, [high.0; FBPA_COUNT]);
+        assert!(mem.change(&mut gpu, base, |_, _| false, |_| {}).is_none());
+        assert!(mem.restore_due());
+        assert_eq!(gpu.writes, 1);
+        gpu.raw_fb = 1;
+        assert!(mem.change(&mut gpu, base, |_, _| true, |_| {}).is_none());
+        assert!(mem.restore_due());
+        assert_eq!((gpu.writes, gpu.mask4, gpu.ctrl4), (1, 0, 0));
+        gpu.raw_fb = 0;
+        mem.change(&mut gpu, base, |_, _| true, |_| {}).unwrap();
+        assert!(!mem.restore_due());
+        assert!(mem.change(&mut gpu, high, |_, _| true, |_| {}).is_none());
+        assert_eq!(gpu.coeff, [base.0; FBPA_COUNT]);
+        assert_eq!(gpu.writes, 2);
+        assert!(!gpu.read_forbidden);
     }
 
     #[test]
@@ -5365,7 +5909,7 @@ mod tests {
             coeff_writes: 0,
         };
         let (st, fault, retry) =
-            set_gv100_hbm_ndiv_guarded(&mut canary_io, 74, None, |_, _| true, |_| {})
+            set_gv100_hbm_ndiv_guarded(&mut canary_io, 74, None, None, |_, _| true, |_| {})
                 .expect("pre-write canary refusal returns Some");
         assert_eq!(canary_io.coeff_writes, 0);
         assert_eq!(st, HbmUnlockStatus::FailedRolledBack);

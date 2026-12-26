@@ -139,7 +139,11 @@ pub enum Memory {
 struct Range {
     va: u64,
     pages: u64,
+    system: Option<(u64, u64)>,
 }
+
+/// Logical size of the PMU logger allocation (`_nv052320rm`).
+const LOGGER_BYTES: u64 = super::pmu_sample_rings::BUFFER_BYTES as u64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Pending {
@@ -614,13 +618,17 @@ impl Space {
         bar2_setup::flush_bus(io).map_err(status)
     }
 
-    fn record(&mut self, va: u64, count: u64) -> Result<(), NvStatus> {
+    fn record(&mut self, va: u64, count: u64, system: Option<(u64, u64)>) -> Result<(), NvStatus> {
         let slot = self
             .ranges
             .iter()
             .position(Option::is_none)
             .ok_or(NvStatus::NOT_SUPPORTED)?;
-        self.ranges[slot] = Some(Range { va, pages: count });
+        self.ranges[slot] = Some(Range {
+            va,
+            pages: count,
+            system,
+        });
         Ok(())
     }
 
@@ -644,7 +652,7 @@ impl Space {
             pending.va,
             count,
         )?;
-        self.record(pending.va, count)?;
+        self.record(pending.va, count, None)?;
         self.pending = None;
         Ok(NvStatus::OK)
     }
@@ -678,8 +686,36 @@ impl Space {
             return Ok(Err(status));
         }
         self.entries(io, plan, Memory::System, address, va, count)?;
-        self.record(va, count)?;
+        self.record(va, count, Some((address, bytes)))?;
         Ok(Ok(va))
+    }
+
+    /// `_nv052314rm` / `_nv052316rm`. Require a unique live mapping of
+    /// the coherent allocation. Neither CPU pointers nor raw DMA addresses
+    /// may be passed as the PMU virtual address.
+    pub fn logger_init(
+        &self,
+        backing: &crate::dma::Backing,
+        mapping: &crate::dma::DeviceMapping,
+    ) -> Option<[u8; 64]> {
+        self.usable().ok()?;
+        if self.removed
+            || !backing.coherent
+            || backing.token == 0
+            || backing.token != mapping.token
+            || backing.bytes != LOGGER_BYTES
+            || mapping.bytes != LOGGER_BYTES
+        {
+            return None;
+        }
+        let mut owned = self.ranges.iter().flatten().filter(|r| {
+            r.system == Some((mapping.address, mapping.bytes)) && r.pages == pages(LOGGER_BYTES)
+        });
+        let va = owned.next()?.va;
+        if owned.next().is_some() {
+            return None;
+        }
+        Some(super::pmu_sample_rings::request(va))
     }
 
     /// The CPU mapping of the whole surface (_nv052575rm -> _nv018651rm).
@@ -756,6 +792,9 @@ impl Space {
             .position(|range| range.is_some_and(|range| range.va == va))
             .ok_or(NvStatus::INVALID_ARGUMENT)?;
         let range = self.ranges[slot].ok_or(NvStatus::INVALID_ARGUMENT)?;
+        // Even a failed first clear can invalidate PTEs. Keep the range for
+        // a teardown retry, but stop serving logger VAs or new placements.
+        self.removed = true;
         // The surface is the first VA range. Revoke before any removal I/O
         // so a partially failed unmap cannot leave a usable host claim.
         if va == VA_START {
@@ -803,7 +842,6 @@ impl Space {
             }
         }
         self.ranges[slot] = None;
-        self.removed = true;
         if self.in_use() {
             bar2_setup::flush_page_read(io, plan).map_err(status)?;
             self.invalidate(io)?;

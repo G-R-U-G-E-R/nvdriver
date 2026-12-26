@@ -613,6 +613,15 @@ static bool v100_pmu_power = false;
 module_param(v100_pmu_power, bool, 0444);
 MODULE_PARM_DESC(v100_pmu_power, "GV100: force PMU PERF/PMGR groups from VBIOS for live board power even when INA3221 is present (#136/#484; automatic fallback when INA3221 is absent)");
 bool nv_rs_v100_pmu_power(void) { return v100_pmu_power; }
+
+static bool gv100_sxm2_rail;
+module_param(gv100_sxm2_rail, bool, 0444);
+MODULE_PARM_DESC(gv100_sxm2_rail, "GV100 SXM2 fixed-rail native PMGR and boot HBM owner; requires idle_pstate=0 v100_pmu_volt=0 v100_pmu_power=0 v100_p0_volt_uv=0");
+/* Dashboard ABI: both names select the same exclusive runtime owner. */
+module_param_named(gv100_native_pmgr, gv100_sxm2_rail, bool, 0444);
+MODULE_PARM_DESC(gv100_native_pmgr, "Alias of gv100_sxm2_rail for native PMGR clock maps");
+bool nv_rs_gv100_sxm2_rail(void) { return gv100_sxm2_rail; }
+
 void nv_rs_pmu_power_log(u32 gpu_id, u32 stage, u32 a, u32 b, u32 c)
 {
     pr_info("nvidia_rs: GV100 PMU power gpu=0x%08x stage=%u a=0x%x b=0x%x c=0x%x\n",

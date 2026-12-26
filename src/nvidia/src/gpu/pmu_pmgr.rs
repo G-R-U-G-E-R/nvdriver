@@ -786,16 +786,155 @@ pub fn sample_hw_idle_counters<R: RegisterIo>(regs: &mut R) -> Option<HwIdleSamp
 /// Non-destructive check that both live GR and FB/LTC hardware busy counters have recorded
 /// zero busy cycles since the last counter reset.
 pub fn hw_idle_counters_zero<R: RegisterIo>(regs: &mut R) -> bool {
-    let Ok(raw_gr) = regs.read32(PMU_IDLE_COUNT_BASE + PMU_IDLE_STRIDE) else {
-        return false;
-    };
-    let Ok(raw_fb) = regs.read32(PMU_IDLE_COUNT_BASE + 2 * PMU_IDLE_STRIDE) else {
-        return false;
-    };
-    if is_bad_read(raw_gr) || is_bad_read(raw_fb) {
-        return false;
+    checked_idle_counters_zero(regs) == Some(true)
+}
+
+pub(super) fn checked_idle_counters_zero(regs: &mut impl RegisterIo) -> Option<bool> {
+    let gr = idle_count(regs, 1)?;
+    let fb = idle_count(regs, 2)?;
+    Some(gr == 0 && fb == 0)
+}
+
+fn idle_count(regs: &mut impl RegisterIo, index: u32) -> Option<u32> {
+    let raw = regs
+        .read32(PMU_IDLE_COUNT_BASE + index * PMU_IDLE_STRIDE)
+        .ok()?;
+    (!is_bad_read(raw)).then_some(raw & PMU_IDLE_COUNT_MASK)
+}
+
+/// SD-134: measure a separate short window without resetting the shared FB sample.
+/// Under exclusive RM admission and a verified suspension of all runlists,
+/// borrow the stock GV100 FB-only slot for one guarded PLL transaction.
+#[must_use]
+pub(super) struct Sxm2IdleWindow(u32);
+
+/// A slot is reserved by the same runtime owner across retries. A posted
+/// write may have taken effect even if its completion was not observed.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum IdleLease {
+    Free,
+    MaskPosted,
+    ControlPosted,
+    Active,
+    StopPosted,
+    Stopped,
+    ClearPosted,
+}
+
+impl Sxm2IdleWindow {
+    const SLOT: u32 = 4;
+    const MASK: u32 = PMU_IDLE_MASK_BASE + Self::SLOT * PMU_IDLE_STRIDE;
+    const CTRL: u32 = PMU_IDLE_CTRL_BASE + Self::SLOT * PMU_IDLE_STRIDE;
+    const COUNT: u32 = PMU_IDLE_COUNT_BASE + Self::SLOT * PMU_IDLE_STRIDE;
+
+    fn configured(regs: &mut impl RegisterIo, mask: u32, ctrl: u32) -> bool {
+        regs.read32(Self::MASK) == Ok(mask)
+            && regs.read32(Self::CTRL) == Ok(ctrl)
+            && regs.read32(PMU_IDLE_MASK_1_BASE + Self::SLOT * PMU_IDLE_MASK_1_STRIDE) == Ok(0)
+            && regs.read32(PMU_IDLE_MASK_2_BASE + Self::SLOT * PMU_IDLE_MASK_2_STRIDE) == Ok(0)
     }
-    (raw_gr & PMU_IDLE_COUNT_MASK) == 0 && (raw_fb & PMU_IDLE_COUNT_MASK) == 0
+
+    /// No borrowing an active, configured or dirty slot. In particular, never
+    /// reset a pre-existing owner's counts to try to manufacture an idle GPU.
+    pub(super) fn free(regs: &mut impl RegisterIo) -> Option<bool> {
+        for at in [
+            Self::MASK,
+            Self::CTRL,
+            PMU_IDLE_MASK_1_BASE + Self::SLOT * PMU_IDLE_MASK_1_STRIDE,
+            PMU_IDLE_MASK_2_BASE + Self::SLOT * PMU_IDLE_MASK_2_STRIDE,
+        ] {
+            let word = regs.read32(at).ok()?;
+            if is_bad_read(word) {
+                return None;
+            }
+            if word != 0 {
+                return Some(false);
+            }
+        }
+        Some(idle_count(regs, Self::SLOT)? == 0)
+    }
+
+    pub(super) fn begin(regs: &mut impl RegisterIo, lease: &mut IdleLease) -> Option<Self> {
+        if *lease != IdleLease::Free || !Self::free(regs)? {
+            return None;
+        }
+        *lease = IdleLease::MaskPosted;
+        regs.write32(Self::MASK, IDLE_MASK_FB).ok()?;
+        if !Self::configured(regs, IDLE_MASK_FB, 0) {
+            return None;
+        }
+        *lease = IdleLease::ControlPosted;
+        regs.write32(Self::CTRL, PMU_IDLE_CTRL_BUSY).ok()?;
+        if !Self::configured(regs, IDLE_MASK_FB, PMU_IDLE_CTRL_BUSY) {
+            return None;
+        }
+        *lease = IdleLease::Active;
+        regs.write32(Self::COUNT, PMU_IDLE_COUNT_RESET).ok()?;
+        Some(Self(idle_count(regs, 0)?))
+    }
+
+    /// Validate the observed masks again before accepting zero counts. Require
+    /// the reference counter to be ticking as well. Bit 0 = GR/CE, bit 1 = FB.
+    pub(super) fn busy(&mut self, regs: &mut impl RegisterIo) -> Option<u8> {
+        if !Self::configured(regs, IDLE_MASK_FB, PMU_IDLE_CTRL_BUSY)
+            || regs.read32(PMU_IDLE_CTRL_BASE) != Ok(PMU_IDLE_CTRL_ALWAYS)
+            || regs.read32(PMU_IDLE_MASK_BASE + PMU_IDLE_STRIDE) != Ok(IDLE_MASK_GR)
+            || regs.read32(PMU_IDLE_MASK_1_BASE + PMU_IDLE_MASK_1_STRIDE) != Ok(IDLE_MASK_1_GR)
+            || regs.read32(PMU_IDLE_MASK_2_BASE + PMU_IDLE_MASK_2_STRIDE) != Ok(IDLE_MASK_2_GR)
+            || regs.read32(PMU_IDLE_CTRL_BASE + PMU_IDLE_STRIDE) != Ok(PMU_IDLE_CTRL_BUSY)
+        {
+            return None;
+        }
+        // An immediate rollback in this same window needs fresh progress
+        // since the target gate. Keep GR and FB counts cumulative.
+        let now = idle_count(regs, 0)?;
+        if now.checked_sub(self.0)? < 100 {
+            return None;
+        }
+        self.0 = now;
+        let gr = idle_count(regs, 1)?;
+        let fb = idle_count(regs, Self::SLOT)?;
+        Some(u8::from(gr != 0) | (u8::from(fb != 0) << 1))
+    }
+
+    /// Only resume a stage that this owner actually posted. In particular
+    /// a failed read is never evidence that a different configuration is OK.
+    pub(super) fn release(regs: &mut impl RegisterIo, lease: &mut IdleLease) -> Option<()> {
+        use IdleLease::*;
+        if *lease == Free {
+            return Some(());
+        }
+        let mask = regs.read32(Self::MASK).ok()?;
+        if mask == 0 && matches!(*lease, MaskPosted | ClearPosted) {
+            Self::free(regs)?.then_some(())?;
+            *lease = Free;
+            return Some(());
+        }
+        if mask != IDLE_MASK_FB {
+            return None;
+        }
+        let ctrl = regs.read32(Self::CTRL).ok()?;
+        match (*lease, ctrl) {
+            (ControlPosted | Active | StopPosted, PMU_IDLE_CTRL_BUSY) => {
+                Self::configured(regs, mask, ctrl).then_some(())?;
+                *lease = StopPosted;
+                regs.write32(Self::CTRL, 0).ok()?;
+            }
+            (MaskPosted | ControlPosted | StopPosted | Stopped | ClearPosted, 0) => {}
+            _ => return None,
+        }
+        Self::configured(regs, mask, 0).then_some(())?;
+        // Reset while the slot is still identifiable. Never erase counts
+        // after dropping the mask, even if the last read must be retried.
+        *lease = Stopped;
+        regs.write32(Self::COUNT, PMU_IDLE_COUNT_RESET).ok()?;
+        (idle_count(regs, Self::SLOT)? == 0).then_some(())?;
+        *lease = ClearPosted;
+        regs.write32(Self::MASK, 0).ok()?;
+        Self::free(regs)?.then_some(())?;
+        *lease = Free;
+        Some(())
+    }
 }
 
 /// Samples GV100 hardware PMU idle counters and resets them for the next interval.

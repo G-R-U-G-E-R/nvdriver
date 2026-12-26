@@ -105,6 +105,22 @@ struct kernel_param_ops {
     int (*set)(const char *val, const struct kernel_param *kp);
     int (*get)(char *buffer, const struct kernel_param *kp);
 };
+static inline int kstrtou64(const char *s, unsigned int base, u64 *res)
+{
+    u64 v = 0;
+    if (base != 10 || *s < '0' || *s > '9')
+        return -22;
+    while (*s >= '0' && *s <= '9') {
+        unsigned int digit = *s++ - '0';
+        if (v > (UINT64_MAX - digit) / 10)
+            return -22;
+        v = v * 10 + digit;
+    }
+    if (*s != '\0' && strcmp(s, "\n"))
+        return -22;
+    *res = v;
+    return 0;
+}
 static inline int kstrtouint(const char *s, unsigned int base, unsigned int *res)
 {
     unsigned int v = 0;
@@ -150,10 +166,13 @@ struct attribute_group { const char *name; struct attribute **attrs; };
 struct device_attribute {
     struct attribute attr;
     ssize_t (*show)(struct device *dev, struct device_attribute *attr, char *buf);
+    ssize_t (*store)(struct device *dev, struct device_attribute *attr, const char *buf, size_t count);
 };
 #define __stringify(x) #x
 #define __ATTR_RO(_name) { .attr = { .name = __stringify(_name), .mode = 0444 }, .show = _name##_show }
 #define DEVICE_ATTR_RO(_name) struct device_attribute dev_attr_##_name = __ATTR_RO(_name)
+#define DEVICE_ATTR_ADMIN_RW(_name) struct device_attribute dev_attr_##_name = { \
+    .attr = { .name = __stringify(_name), .mode = 0600 }, .show = _name##_show, .store = _name##_store }
 #define ATTRIBUTE_GROUPS(_name) \
     static const struct attribute_group _name##_group = { .attrs = _name##_attrs }; \
     static const struct attribute_group *const _name##_groups[] = { &_name##_group, NULL }
@@ -272,6 +291,8 @@ static inline void mock_run_delayed_work(struct delayed_work *w)
 #define EEXIST 17
 #define EOPNOTSUPP 95
 #define ENODEV 19
+#define EPERM 1
+#define ESTALE 116
 #define ENOMEM 12
 
 #endif

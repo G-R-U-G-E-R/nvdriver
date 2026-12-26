@@ -31,6 +31,9 @@ use crate::gpu::registers::RegisterIo;
 use crate::le;
 use nv_rs_abi::NvStatus;
 
+mod sxm2_setup;
+pub use sxm2_setup::{Sxm2Setup, SETUP_GROUPS};
+
 /// One group as stock sends it: board-object class, super-surface offset of the group,
 /// and the length of the region stock's command covers (zero-filled before writing).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -739,6 +742,42 @@ impl<'a> Vbios<'a> {
         }
         // Stock divergences SD-106 and SD-94: require complete declared rows.
         RomRows::new(table, 3, 2, min_header, min_stride).map(Some)
+    }
+
+    /// Strict subset used by the fixed-rail SXM2 planner. The generic P-state
+    /// encoder also accepts multi-state boards; never infer a P0 floor from
+    /// their idle states or the fallback value in extract_vbios_vf_profile.
+    pub(super) fn sxm2_p0_clocks(&self) -> Option<[[u16; 3]; 10]> {
+        let t = self.table(0)?;
+        let table = self.rom.get(t..)?;
+        if !le::idx::eq(table.get(..10)?, &[0x50, 10, 3, 4, 6, 10, 0, 15, 0, 1]) {
+            return None;
+        }
+        let rows = table.get(10..10 + 4 * 63)?.as_chunks::<63>().0;
+        for row in &rows[..3] {
+            if !le::idx::eq(&row[..3], &[0xff, 0, 0xff]) || row[3..].iter().any(|&v| v != 0) {
+                return None;
+            }
+        }
+        if !le::idx::eq(&rows[3][..3], &[15, 8, 0xff]) {
+            return None;
+        }
+        let mut clocks = [[0; 3]; 10];
+        for (i, dst) in clocks.iter_mut().enumerate() {
+            let at = t + 10 + 3 * 63 + 3 + i * 6;
+            let ([nom, lo, hi], packed) = self.pstate_clock(at)?;
+            if packed >> 28 != 0 || !(lo..=hi).contains(&nom) || (i < 8 && (lo == 0 || hi > 1530)) {
+                return None;
+            }
+            *dst = [nom as u16, lo as u16, hi as u16];
+        }
+        Some(clocks)
+    }
+
+    fn pstate_clock(&self, at: usize) -> Option<([u32; 3], u32)> {
+        let packed = self.u32(at + 2)?;
+        let nom = u32::from(self.u16(at)?);
+        Some(([nom, packed & 0x3fff, (packed >> 14) & 0x3fff], packed))
     }
 
     fn pmgr_dcb(&self) -> Option<&'a [u8]> {
@@ -1456,6 +1495,114 @@ pub fn emit_with_pmgr_support<S: FnMut(u32, u8)>(
     index: usize,
     sink: &mut S,
 ) -> Option<()> {
+    emit_group(vb, support, index, sink, None)
+}
+
+/// SD-279: only the two measured SXM2 layouts. Keep the table identity
+/// bound to the same image as the serializer. The VBIOS TGP index is not
+/// necessarily the PMU board-policy index.
+#[derive(Clone, Copy)]
+pub struct Sxm2Groups<'a> {
+    vb: &'a Vbios<'a>,
+    tgp_slot: u8,
+    bounds: (u32, u32),
+}
+
+// Whole-table identifiers for the two observed layouts. These are CRC-32
+// revision discriminators, not bounds checks or authentication.
+fn table_crc(data: &[u8]) -> u32 {
+    let mut crc = u32::MAX;
+    for &b in data {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            crc = (crc >> 1) ^ (0xedb8_8320 & 0u32.wrapping_sub(crc & 1));
+        }
+    }
+    !crc
+}
+
+impl<'a> Sxm2Groups<'a> {
+    pub fn checked(vb: &'a Vbios<'a>) -> Option<Self> {
+        let fingerprint = |slot, len| {
+            let data = vb.rom.get(vb.table(slot)?..)?.get(..len)?;
+            Some(table_crc(data))
+        };
+        if fingerprint(0x28, 155)? != 0xe1bb_bffe || fingerprint(0x4c, 14)? != 0x4777_a2f5 {
+            return None;
+        }
+        let tgp = vb.b(vb.table(0x2c)? + 10)?;
+        let (min, rated, max) = pwr_policy_tgp_limits(vb)?;
+        if rated != 300_000 || max != rated {
+            return None;
+        }
+        let tgp_slot = match (
+            fingerprint(0x3c, 851)?,
+            fingerprint(0x2c, 1438)?,
+            fingerprint(0x38, 428)?,
+            tgp,
+            min,
+        ) {
+            (0xad5a_16e1, 0x0f79_751d, 0xa813_11f3, 4, 150_000) => 4,
+            (0x0a92_fedc, 0x6f31_6d29, 0x1caf_7ef4, 2, 100_000) => 16,
+            _ => return None,
+        };
+        Some(Self {
+            vb,
+            tgp_slot,
+            bounds: (min, max),
+        })
+    }
+
+    pub fn power_bounds(&self) -> core::ops::RangeInclusive<u32> {
+        self.bounds.0..=self.bounds.1
+    }
+
+    pub fn tgp_slot(&self) -> u8 {
+        self.tgp_slot
+    }
+
+    /// SD-273: equation 41 must be the same voltage min/max graph as on
+    /// both captured boards. Inspect transitive inputs, not just its number.
+    pub(super) fn check_memory(&self, layout: super::pmu_clk_groups::Sxm2HbmLayout) -> Option<()> {
+        if layout.factory() == layout.target() {
+            return Some(());
+        }
+        let vb = self.vb;
+        let f = vfe(vb)?;
+        const EQ: usize = 0x29;
+        if f.ne <= EQ || f.var_n < 8 || vb.b(f.equ(EQ))? != 2 || vb.b(f.equ(EQ) + 23)? != 2 {
+            return None;
+        }
+        for i in 0..f.var_n {
+            let kind = vb.b(f.var(i))?;
+            let expected = matches!(i, 0..=3 | 6 | 7);
+            let used = !matches!(kind, 5 | 6)
+                && eq_dependents(vb, &f, var_dependents(vb, &f, i)?)? & (1 << EQ) != 0;
+            if expected != used || (used && kind != if i == 6 { 3 } else { 4 }) {
+                return None;
+            }
+        }
+        Some(())
+    }
+
+    pub fn emit<S: FnMut(u32, u8)>(&self, index: usize, sink: &mut S) -> Option<()> {
+        emit_group(
+            self.vb,
+            Some(PmgrSensorSupport::GV100),
+            index,
+            sink,
+            Some(self.tgp_slot),
+        )
+    }
+}
+
+fn emit_group<S: FnMut(u32, u8)>(
+    vb: &Vbios<'_>,
+    support: Option<PmgrSensorSupport>,
+    index: usize,
+    sink: &mut S,
+    sxm2_slot: Option<u8>,
+) -> Option<()> {
     let g = command_group(index)?;
     let mut o = Out {
         sink,
@@ -1464,14 +1611,14 @@ pub fn emit_with_pmgr_support<S: FnMut(u32, u8)>(
     match g.class {
         0x19 if index == VFE_VAR_STATUS_CMD => vfe_var_header(vb, &mut o, &vfe(vb)?),
         0x1c => pstate(vb, &mut o),
-        0x1b => vpstate(vb, &mut o),
+        0x1b => vpstate(vb, &mut o, sxm2_slot.is_some()),
         0x19 => vfe_var(vb, &mut o),
         0x1a => vfe_equ(vb, &mut o),
-        0x2a => i2c_dev(vb, &mut o),
+        0x2a => i2c_dev(vb, &mut o, sxm2_slot.is_some()),
         0x26 => pwr_equation(vb, &mut o),
         0x27 => pwr_sensor(vb, support?, &mut o),
-        0x28 => pwr_device(vb, &mut o),
-        0x29 => pwr_policy(vb, &mut o),
+        0x28 => pwr_device(vb, &mut o, sxm2_slot.is_some()),
+        0x29 => pwr_policy(vb, &mut o, sxm2_slot == Some(16)),
         _ => None,
     }
 }
@@ -1810,7 +1957,7 @@ fn vfe_equ<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<()> 
 
 // ------------------------------------------------------------------- PERF
 
-fn vpstate<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<()> {
+fn vpstate<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>, sxm2: bool) -> Option<()> {
     let t = vb.table(0x38)?;
     const HDR: usize = 0x40;
     const STRIDE: usize = 0x110;
@@ -1835,6 +1982,7 @@ fn vpstate<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<()> 
             2 => vb.b(t + 7)?,
             15 => vb.b(t + 9)?,
             1 | 3 | 9 => vb.b(t + 6)?,
+            _ if sxm2 => 0x28, // [O] named VPSTATE unset on both captured layouts
             _ => 0xff,
         };
         o.u8(0x28 + k, v)?;
@@ -1906,10 +2054,8 @@ fn pstate<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<()> {
             let mut d = 0;
             while d < sn {
                 let sb = rec + bs + d * ss;
-                let nom = u32::from(vb.u16(sb)?);
-                let mm = vb.u32(sb + 2)?;
+                let ([nom, lo, hi], mm) = vb.pstate_clock(sb)?;
                 if nom != 0 || mm != 0 {
-                    let (lo, hi) = (mm & 0x3fff, (mm >> 14) & 0x3fff);
                     let k = if d < 8 { 1000 } else { 1 }; // [O] domain 8 is not a clock
                     o.u32(e + 0x14 + d * 12, nom * k)?;
                     o.u32(e + 0x18 + d * 12, lo * k)?;
@@ -2075,7 +2221,7 @@ fn i2c_pmu_port(ccb: &RomRows<'_>, slot: u8) -> Option<(u8, u32)> {
     Some((port, config))
 }
 
-fn i2c_dev<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<()> {
+fn i2c_dev<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>, sxm2: bool) -> Option<()> {
     let dcb = vb.pmgr_dcb()?;
     let devices = vb.dcb_i2c_devices(dcb)?;
     let ccb_table = vb.dcb_table(dcb, 4)?;
@@ -2113,7 +2259,9 @@ fn i2c_dev<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<()> 
         o.u8(e + 0x0c, port)?;
         mask |= 1 << i;
     }
-    o.e32_header(0x2a, slots, mask, 2) // _nv017934rm sets +6 bit 1 for a supplied mask.
+    // _nv017934rm sets +6 bit 1 for a supplied mask. Both SXM2 boot
+    // captures use the full group with the supplied-mask flag clear.
+    o.e32_header(0x2a, slots, mask, if sxm2 { 0 } else { 2 })
 }
 
 fn pwr_equation<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<()> {
@@ -2442,7 +2590,7 @@ fn pwr_devices(vb: &Vbios<'_>) -> Option<PwrDevices> {
 
 // _nv051697rm builds the polling mask through each channel's +0x60 callback.
 // The ROM-only inputs are described in stock divergence SD-74.
-fn pwr_channel_poll_mask(vb: &Vbios<'_>, channels: &PwrDevices) -> Option<u32> {
+fn pwr_channel_poll_mask(vb: &Vbios<'_>, channels: &PwrDevices, sxm2: bool) -> Option<u32> {
     // Match the older topology-only inputs accepted by the existing encoder.
     let Some(devices) = vb.table(0x28).filter(|&offset| offset != 0) else {
         return Some(channels.mask & 0xff);
@@ -2461,7 +2609,11 @@ fn pwr_channel_poll_mask(vb: &Vbios<'_>, channels: &PwrDevices) -> Option<u32> {
         // _nv015452rm forwards the query to the underlying device. The
         // INA3221 channels, including Quadro's channel 10, are polled.
         let device = devices.at(index)?;
-        if pwr_sensor_class(device[0]) == 1 {
+        // SD-279: all four PG503 captures also poll the internal BA1XHW
+        // sensor. Only admit it on the verified sensor/channel table pair.
+        if sxm2 && pwr_sensor_class(device[0]) == 2 && device[1] & 0xf == 9 {
+            mask |= bit;
+        } else if pwr_sensor_class(device[0]) == 1 {
             if i2c_devices.is_none() {
                 i2c_devices = Some(vb.dcb_i2c_devices(vb.pmgr_dcb()?)?);
             }
@@ -2473,7 +2625,7 @@ fn pwr_channel_poll_mask(vb: &Vbios<'_>, channels: &PwrDevices) -> Option<u32> {
     Some(mask)
 }
 
-fn pwr_device<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<()> {
+fn pwr_device<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>, sxm2: bool) -> Option<()> {
     let d = pwr_devices(vb)?;
 
     // Build direct relationship channel indices for computing transitive `dependentChMask`
@@ -2545,7 +2697,12 @@ fn pwr_device<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<(
             // _nv053388rm exports the normalized coefficient and the VBIOS scale
             // separately. Both are unity on most rows, masking the offset difference.
             o.u32(e + 0x0c, 0x1000)?;
-            o.u32(e + 0x18, u32::from(vb.u16(v + 6)?))?;
+            if sxm2 {
+                o.u32(e + 0x18, 0x1000)?;
+                o.u32(e + 0x1c, vb.u32(v + 10)?)?;
+            } else {
+                o.u32(e + 0x18, u32::from(vb.u16(v + 6)?))?;
+            }
             o.u8(e + 0x30, vb.b(v + 14)?)?;
             o.u8(e + 0x31, vb.b(v + 15)?)?;
             if ty == 0x02 {
@@ -2565,7 +2722,7 @@ fn pwr_device<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<(
     o.u16(0x12, 100)?;
     o.u32(0x14, 1)?;
     o.u32(0x18, d.phys_mask)?;
-    o.u32(0x1c, pwr_channel_poll_mask(vb, &d)?)?;
+    o.u32(0x1c, pwr_channel_poll_mask(vb, &d, sxm2)?)?;
     let mut k = 0;
     while k < 5 {
         o.u8(0x20 + k, 0xff)?;
@@ -2666,7 +2823,7 @@ pub fn pwr_policy_input_limits(vb: &Vbios<'_>) -> PwrInputLimits {
         return limits;
     };
     // Without a mask the PMU gets no power tables.
-    let polled = pwr_devices(vb).and_then(|channels| pwr_channel_poll_mask(vb, &channels));
+    let polled = pwr_devices(vb).and_then(|channels| pwr_channel_poll_mask(vb, &channels, false));
     let rows = (0..n).filter_map(|i| {
         let row = first + i * es;
         let ty = vb.b(row)?;
@@ -2764,10 +2921,7 @@ pub fn extract_vbios_vf_profile(vb: &Vbios<'_>) -> Option<Gv100VbiosVfProfile> {
                 let rec = t.checked_add(hs)?.checked_add(i.checked_mul(stride)?)?;
                 if vb.b(rec)? != 0xff {
                     let sb = rec.checked_add(bs)?;
-                    let nom = u32::from(vb.u16(sb)?);
-                    let mm = vb.u32(sb + 2)?;
-                    let lo = mm & 0x3fff;
-                    let hi = (mm >> 14) & 0x3fff;
+                    let ([nom, lo, hi], _) = vb.pstate_clock(sb)?;
                     if lo >= 100 && lo < min_gpc_mhz {
                         min_gpc_mhz = lo;
                     }
@@ -3040,7 +3194,11 @@ fn pwr_policy_tgp<S: FnMut(u32, u8)>(
     Some(())
 }
 
-fn pwr_policy<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<()> {
+fn pwr_policy<S: FnMut(u32, u8)>(
+    vb: &Vbios<'_>,
+    o: &mut Out<'_, S>,
+    software_tgp: bool,
+) -> Option<()> {
     let t = vb.table(0x2c)?;
     let (hs, es, n) = (
         usize::from(vb.b(t + 1)?),
@@ -3054,7 +3212,8 @@ fn pwr_policy<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<(
     let tail = first + es * n;
     let rows = vb.rom.get(first..tail)?.chunks_exact(es);
     let tgp_selector = vb.b(t + 0x0a)?;
-    let extended = vb.b(t)? == 0x30
+    let extended = !software_tgp
+        && vb.b(t)? == 0x30
         && hs >= 0x27
         && es >= 54
         && rows
@@ -3094,8 +3253,11 @@ fn pwr_policy<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<(
     for i in 0..n {
         let v = first + i * es;
         let ty = vb.b(v)?;
-        let class = pwr_policy_class(ty);
-        let bit = 1 << i;
+        // SD-279: PG503-0201 software TGP uses ROM row 2 and PMU slot 16.
+        let board = software_tgp && i == usize::from(tgp_selector);
+        let slot = if board { 16 } else { i };
+        let class = if board { 4 } else { pwr_policy_class(ty) };
+        let bit = 1 << slot;
         let wire_type = match class {
             1 if extended => 0,
             4 => 3,
@@ -3130,7 +3292,7 @@ fn pwr_policy<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<(
             }
             _ => {}
         }
-        let e = PWR_POLICY_HEADER + i * PWR_POLICY_STRIDE;
+        let e = PWR_POLICY_HEADER + slot * PWR_POLICY_STRIDE;
         o.u8(e, wire_type)?;
         o.u8(e + 4, channel)?;
         let initial_clients: u8 = if wire_type == 0x0b {
@@ -3166,7 +3328,15 @@ fn pwr_policy<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<(
         o.u32(e + 0x10, if extended { rated } else { max })?;
         o.u32(e + 0x14, u32::MAX)?;
         o.u32(e + 0x18, u32::MAX)?;
-        o.u32(e + 0x1c, 0x100)?;
+        o.u32(e + 0x1c, if board { 0x200 } else { 0x100 })?;
+        if board {
+            // Preserve the second, independent rated-power client.
+            o.u32(e + 0x30, 0xfd)?;
+            o.u32(e + 0x34, rated)?;
+        } else if software_tgp && i == 0 {
+            o.u32(e + 8, 70_000)?;
+            o.u32(e + 0x70, u32::MAX)?;
+        }
         o.u32(e + 0x20, rated)?;
         o.u32(e + 0x24, if extended { rated } else { max })?;
         o.u32(e + 0x28, 0xfe)?;
@@ -3212,7 +3382,11 @@ fn pwr_policy<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<(
     // _nv053486rm. This subset has no host-only policy exclusions.
     o.e32_header(
         0x29,
-        if extended { pwr_device_slots(mask) } else { 16 },
+        if extended || software_tgp {
+            pwr_device_slots(mask)
+        } else {
+            16
+        },
         mask,
         0,
     )?;
@@ -3226,7 +3400,7 @@ fn pwr_policy<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<(
     for k in 0x11..0x24 {
         o.u8(k, 0xff)?;
     }
-    o.u8(0x12, tgp_selector)?;
+    o.u8(0x12, if software_tgp { 16 } else { tgp_selector })?;
     o.u8(0x15, limit_selector)?;
     o.u8(0x16, alternate_selector)?;
     o.copy(0x24, vb, t + 4, 4)?;

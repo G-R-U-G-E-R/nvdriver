@@ -125,6 +125,8 @@ unsafe extern "C" {
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_rmapi_node_trylock() -> i32;
     #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_sxm2_io_idle() -> bool;
+    #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_pci_is_removed(pci: *mut core::ffi::c_void) -> bool;
@@ -8774,6 +8776,17 @@ pub(crate) unsafe fn uvm_hw_finish_unbind_ce_channel(
 pub(crate) struct RmapiNodeLockGuard(());
 
 impl RmapiNodeLockGuard {
+    #[cfg(not(nv_rs_edu_guest))]
+    pub(crate) fn trial_idle(&self, gpu: u32, retired: bool) -> bool {
+        // SAFETY: this guard excludes RM open/close and engine mutations.
+        unsafe {
+            RMAPI_NODE_PTR.as_ref().is_some_and(|node| {
+                node.gpus.minor_of(gpu).is_some() && node.gpus.all_clients_closed()
+            }) && (*ptr::addr_of!(LIVE_ENGINES)).sxm2_bar1_idle(gpu, retired)
+                && nv_rs_sxm2_io_idle()
+        }
+    }
+
     /// # Safety
     /// The caller can sleep, observes RM lock order, and releases the guard on the same task.
     #[inline(always)]
@@ -9870,6 +9883,10 @@ struct HbmInstabilitySlot {
     /// or `clock_unknown` is true (including bits originally disabled by RC/CE so RC
     /// cannot re-enable a runlist before the HBM clock is verified).
     sched_guard_mask: AtomicU32,
+    /// Exact saved coefficient while an SXM2 boot raise still needs rollback.
+    sxm2_factory: AtomicU32,
+    sxm2_boot: nv_rs_core::gpu::hbm_clock::Sxm2Boot,
+    trials: nv_rs_core::gpu::gv100_sxm2::trial::Mailbox,
     clock_unknown: core::sync::atomic::AtomicBool,
 }
 
@@ -9881,6 +9898,9 @@ impl HbmInstabilitySlot {
             reason_mask: AtomicU32::new(0),
             sched_pause_mask: AtomicU32::new(0),
             sched_guard_mask: AtomicU32::new(0),
+            sxm2_factory: AtomicU32::new(0),
+            sxm2_boot: nv_rs_core::gpu::hbm_clock::Sxm2Boot::new(),
+            trials: nv_rs_core::gpu::gv100_sxm2::trial::Mailbox::new(),
             clock_unknown: core::sync::atomic::AtomicBool::new(false),
         }
     }
@@ -9944,6 +9964,8 @@ fn reset_hbm_instability_slot(gpu_id: u32) {
             // reset between removal and re-probe, the next probe must inherit these
             // guards and resurvey/restore before permitting workloads or reclocking.
             if slot.clock_unknown.load(Ordering::Acquire)
+                || slot.sxm2_factory.load(Ordering::Acquire) != 0
+                || slot.sxm2_boot.spent()
                 || slot.sched_pause_mask.load(Ordering::Acquire) != 0
                 || slot.sched_guard_mask.load(Ordering::Acquire) != 0
             {
@@ -9968,6 +9990,39 @@ fn reset_hbm_instability_slot(gpu_id: u32) {
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) fn reserve_hbm_instability_slot(gpu_id: u32) -> bool {
     hbm_instability_slot(gpu_id, true).is_some()
+}
+
+/// A new runtime on the same GPU must not issue a second boot permit.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn sxm2_boot(gpu_id: u32) -> Option<&'static nv_rs_core::gpu::hbm_clock::Sxm2Boot> {
+    hbm_instability_slot(gpu_id, false).map(|s| &s.sxm2_boot)
+}
+
+pub(crate) fn trial_slot(gpu: u32) -> Option<&'static nv_rs_core::gpu::gv100_sxm2::trial::Mailbox> {
+    hbm_instability_slot(gpu, false).map(|s| &s.trials)
+}
+
+/// Zero reads status. Writes compare session and previously observed divider.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_sxm2_trial(gpu: u32, word: u64) -> u64 {
+    let Some(slot) = trial_slot(gpu) else { return 0 };
+    if word == 0 { return slot.status(); }
+    // SD-271: serialize admission even across independent userspace namespaces.
+    // A worker can retire a request concurrently but cannot start one here.
+    let now = crate::clock::LinuxClock.monotonic_ns();
+    let _guard = lock_hbm_slots();
+    if HBM_INSTABILITY_EPOCHS.iter().any(|s| {
+        !core::ptr::eq(&s.trials, slot) && s.trials.pending()
+    }) { return 0; }
+    u64::from(slot.submit(word, now))
+}
+
+/// Only the owning GPU's locked worker can arm or discharge the obligation.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn sxm2_factory_guard(gpu_id: u32, from: u32, to: u32) -> bool {
+    hbm_instability_slot(gpu_id, false).is_some_and(|s| {
+        s.sxm2_factory.compare_exchange(from, to, Ordering::AcqRel, Ordering::Acquire).is_ok()
+    })
 }
 
 #[inline]

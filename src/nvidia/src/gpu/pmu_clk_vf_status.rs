@@ -42,15 +42,43 @@ pub struct ClkVfPoint {
 
 /// Borrowed, validated view of the GPC VF curve and fixed-domain LOGIC-rail floors.
 pub struct ClkVfStatus<'a> {
-    entries: &'a [[u8; ENTRY_STRIDE]; POINT_COUNT],
+    entries: &'a [[u8; ENTRY_STRIDE]],
 }
 
 impl<'a> ClkVfStatus<'a> {
+    /// Strict view for a copy of the selected SXM2 table. `epoch` must have
+    /// been observed both before and after the copy. A second MCLK point
+    /// changes the ownership of slot 129, so do not parse it as a DISP row.
+    pub(super) fn sxm2_snapshot(status: &'a [u8], epoch: u32, count: usize) -> Option<Self> {
+        if !(POINT_COUNT..=POINT_COUNT + 5).contains(&count) {
+            return None;
+        }
+        let vf = Self::parse_count(status, count)?;
+        if matches!(epoch, 0 | u32::MAX)
+            || idx::u32(status, 0x108) != epoch
+            || idx::u32(status, 4) != count as u32
+            || idx::u32(status, MASK_OFFSET + 16) != (1u32 << (count - GPC_POINTS)) - 1
+            || status[MASK_OFFSET + 20..0x108].iter().any(|&b| b != 0)
+            || vf.entries.iter().any(|e| {
+                let stamp = idx::u64(e, 4);
+                matches!(stamp, 0 | u64::MAX)
+            })
+        {
+            return None;
+        }
+        Some(vf)
+    }
+
     /// Read the first 132 slots from a completed GET_STATUS window.
     /// The buffer starts at `CLK_VF_POINT_STATUS_OFFSET` and may be trimmed to
     /// `MIN_READ_BYTES`. GPC frequencies may plateau as voltage increases.
     pub fn parse(status: &'a [u8]) -> Option<Self> {
-        let (header, entries) = status.get(..MIN_READ_BYTES)?.split_at(HEADER_BYTES);
+        Self::parse_count(status, POINT_COUNT)
+    }
+
+    fn parse_count(status: &'a [u8], count: usize) -> Option<Self> {
+        let bytes = HEADER_BYTES + count * ENTRY_STRIDE;
+        let (header, entries) = status.get(..bytes)?.split_at(HEADER_BYTES);
         if header[0] != GROUP_TYPE
             || header[2] != CLASS_ID
             || !(POINT_COUNT..=MAX_SLOTS).contains(&usize::from(idx::u16(header, 4)))
@@ -58,7 +86,7 @@ impl<'a> ClkVfStatus<'a> {
             return None;
         }
 
-        let entries = entries.as_chunks::<ENTRY_STRIDE>().0.first_chunk()?;
+        let entries = entries.as_chunks::<ENTRY_STRIDE>().0;
         let mut last_freq = 0;
         let mut last_volt = 0;
         for (slot, entry) in entries.iter().enumerate() {
@@ -92,7 +120,12 @@ impl<'a> ClkVfStatus<'a> {
     }
 
     pub fn disp_points(&self) -> [ClkVfPoint; DISP_POINTS] {
-        core::array::from_fn(|i| decode_vf_status(&self.entries[GPC_POINTS + 1 + i]))
+        let first = self.entries.len() - DISP_POINTS;
+        core::array::from_fn(|i| decode_vf_status(&self.entries[first + i]))
+    }
+
+    pub(super) fn fixed_points(&self) -> impl Iterator<Item = ClkVfPoint> + '_ {
+        self.entries[GPC_POINTS..].iter().map(decode_vf_status)
     }
 
     /// Lowest recorded voltage that provides at least `target_mhz`.
@@ -136,7 +169,7 @@ fn decode_vf_status(entry: &[u8; ENTRY_STRIDE]) -> ClkVfPoint {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     extern crate std;
 
     use super::*;
@@ -157,7 +190,7 @@ mod tests {
         HEADER_BYTES + slot * ENTRY_STRIDE
     }
 
-    fn fixture(mclk: (u32, u32), bytes: usize) -> Vec<u8> {
+    pub(in crate::gpu) fn fixture(mclk: (u32, u32), bytes: usize) -> Vec<u8> {
         let mut status = vec![0; bytes];
         status[0] = 5;
         status[2] = 5;

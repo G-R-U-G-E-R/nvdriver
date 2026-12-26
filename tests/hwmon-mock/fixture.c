@@ -38,6 +38,18 @@ void nv_rs_rmapi_node_unlock(void) { assert(mock_rmapi_lock_depth > 0); mock_rma
 
 /* the built-in provider's RUSD session: a test changes it to model a relink */
 static u32 mock_session;
+static u64 trial_status;
+u64 nv_rs_sxm2_trial(u32 gpu, u64 word)
+{
+    assert(gpu == 6);
+    if (!word)
+        return trial_status;
+    if (trial_status && word == trial_status + 256) {
+        trial_status = word;
+        return 1;
+    }
+    return 0;
+}
 u32 nv_rs_ga10x_hwmon_session(u32 gpu_id) { (void)gpu_id; return mock_session; }
 
 int nv_rs_ga10x_hwmon_poll(u32 gpu_id, struct nv_rs_hwmon_sample *out)
@@ -267,6 +279,28 @@ static void test_invalidated_voltage_is_gone_at_once(void)
     CHECK(read_volt(&volt) == 0 && volt == 718, "a voltage published later shows");
     nv_rs_hwmon_unregister_dev(&mock_dev);
     mock_set_hwmon_poll_ms(500);
+}
+
+static void test_trial_mailbox(void)
+{
+    struct device_attribute *attr = &dev_attr_sxm2_hbm_trial;
+    char buf[64];
+    int n;
+
+    reset_slot();
+    CHECK(nv_rs_hwmon_register_dev(&mock_dev, 6) == 0, "register trial");
+    CHECK(attr->attr.mode == 0600 && attr->show(&mock_dev, attr, buf) == -ENODATA, "no owner");
+    trial_status = UINT64_C(0xff00112233440141);
+    n = snprintf(buf, sizeof(buf), "%llu\n", (unsigned long long)(trial_status + 256));
+    CHECK(attr->store(&mock_dev, attr, buf, n) == -EPERM, "non-admin refused");
+    mock_admin = true;
+    CHECK(attr->store(&mock_dev, attr, "0", 1) == -EINVAL, "zero is not a request");
+    CHECK(attr->store(&mock_dev, attr, buf, n) == n, "submit full 64-bit token");
+    CHECK(attr->store(&mock_dev, attr, buf, n) == -ESTALE, "reject stale request");
+    CHECK(attr->show(&mock_dev, attr, buf) == n, "read status");
+    mock_admin = false;
+    trial_status = 0;
+    nv_rs_hwmon_unregister_dev(&mock_dev);
 }
 
 static void test_invalidated_memory_clock_is_gone_at_once(void)
@@ -1923,6 +1957,7 @@ int main(void)
     test_repeated_read_errors();
     test_partial_sample_without_temperature();
     test_invalidated_voltage_is_gone_at_once();
+    test_trial_mailbox();
     test_invalidated_memory_clock_is_gone_at_once();
     test_poll_does_not_restore_an_invalidated_voltage();
     test_passive_mirror_expiry();

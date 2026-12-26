@@ -1,4 +1,37 @@
 extern crate std;
+
+fn logger_pair() -> (crate::dma::Backing, crate::dma::DeviceMapping) {
+    let b = crate::dma::Backing {
+        token: 7,
+        cpu_token: 7,
+        bytes: LOGGER_BYTES,
+        alignment: PAGE,
+        coherent: true,
+    };
+    let m = crate::dma::DeviceMapping {
+        token: 7,
+        address: 0x1234_5000,
+        bytes: LOGGER_BYTES,
+    };
+    (b, m)
+}
+
+#[test]
+fn logger_mapping_must_be_unique_and_owned() {
+    let (b, m) = logger_pair();
+    let mut space = Space::new(0x1000, 64);
+    assert!(space.logger_init(&b, &m).is_none());
+    let own = Some((m.address, LOGGER_BYTES));
+    space.record(VA_START, 2, own).unwrap();
+    assert_eq!(
+        crate::le::idx::u64(&space.logger_init(&b, &m).unwrap(), 20),
+        VA_START
+    );
+    let wrong = crate::dma::DeviceMapping { token: 8, ..m };
+    assert!(space.logger_init(&b, &wrong).is_none());
+    space.record(VA_START + 2 * PAGE, 2, own).unwrap();
+    assert!(space.logger_init(&b, &m).is_none());
+}
 use super::*;
 use crate::gpu::gmmu_fault_buffer_size as fault_size;
 use crate::gpu::registers::RegisterIo;
@@ -678,6 +711,7 @@ struct Quiet {
     fail_at: Option<u32>,
     /// Every call of this service fails with `REMOVAL_ERROR`.
     fail_removal: Option<Removal>,
+    fills_before_error: Option<usize>,
     allocated: u32,
     released: u32,
     unbound: u32,
@@ -699,6 +733,7 @@ impl Quiet {
             next: 0x10_0000,
             fail_at: None,
             fail_removal: None,
+            fills_before_error: None,
             allocated: 0,
             released: 0,
             unbound: 0,
@@ -743,6 +778,9 @@ impl Io for Quiet {
         Ok(())
     }
     fn bar2_fill(&mut self, _: u32, _: u8, _: u32) -> Result<(), NvStatus> {
+        if let Some(left) = &mut self.fills_before_error {
+            *left = left.checked_sub(1).ok_or(REMOVAL_ERROR)?;
+        }
         self.removal(Removal::Fill)?;
         self.writes += 1;
         Ok(())
@@ -825,6 +863,28 @@ fn revoked_surface_claim_stays_invalid_across_same_offset_remap() {
     assert!(replacement_claim.0 > new.0);
     assert_eq!(replacement.claimed_surface_offset(new), None);
     assert_eq!(space.claimed_surface_offset(replacement_claim), None);
+}
+
+#[test]
+fn logger_is_revoked_before_either_clear_pass_and_unmap_can_retry() {
+    let plan = v100_plan();
+    let (b, m) = logger_pair();
+    for pass in 0..=1 {
+        let mut io = Quiet::new();
+        let mut space = Space::new(0x2000, 2);
+        map_claim_test_surface(&mut space, &mut io, &plan);
+        let va = space
+            .map_system(&mut io, &plan, m.address, m.bytes)
+            .unwrap()
+            .unwrap();
+        assert!(space.logger_init(&b, &m).is_some());
+        io.fills_before_error = Some(pass);
+        assert_eq!(space.unmap(&mut io, &plan, va), Err(REMOVAL_ERROR));
+        assert!(space.logger_init(&b, &m).is_none());
+        io.fills_before_error = None;
+        assert_eq!(space.unmap(&mut io, &plan, va), Ok(NvStatus::OK));
+        assert!(space.logger_init(&b, &m).is_none());
+    }
 }
 
 #[test]

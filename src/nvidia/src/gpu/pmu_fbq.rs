@@ -237,6 +237,33 @@ impl FixedSurface {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Route {
+    Ordinary(Option<FixedSurface>),
+    FanLoad,
+    Sxm2Perf,
+    Sxm2Control,
+}
+
+pub(super) const PERF_BYTES: usize = 0xd4;
+pub(super) const PERF_HEADER: [u8; 4] = [3, 0x13, 0x0a, 0];
+
+fn completed_sxm2_header(header: &[u8], expected: &[u8; 4]) -> bool {
+    // Per-unit task identifiers from 580.178.04 retirements. Byte 5,
+    // not byte 4, carries the firmware return code.
+    let task = match expected[1] {
+        4 => 10,
+        13 | 14 | 19 => 16,
+        20 => 12,
+        24 => 9,
+        _ => return false,
+    };
+    crate::le::idx::eq(&header[..4], expected)
+        && header[4] == task
+        && header[6..12].iter().all(|&b| b == 0)
+        && crate::le::idx::u32(header, 12) != 0
+}
+
 /// How [`Transport::receive`] copied a matched PMU reply.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ReplyCopy {
@@ -580,6 +607,7 @@ struct Pending {
     sequence: u8,
     bytes: usize,
     done: bool,
+    sxm2_header: Option<[u8; 4]>,
     reply_copy: ReplyCopy,
     fixed_surface: Option<FixedSurface>,
     /// True when the original outbound request before copy was a live
@@ -742,6 +770,11 @@ pub struct Transport {
     /// queue-rejected MSGQ frames throughout that call independently of the
     /// saturating diagnostic counters.
     execute_irregular: bool,
+    /// Evidence belongs to one initialized queue, not to the current RPC.
+    /// A unit 11 channel owner cannot coexist with the fixed-rail owner.
+    sxm2_blocked: bool,
+    sxm2_vote: Option<u32>,
+    sxm2_claimed: bool,
     /// Private authoritative GV100 fan cooling record bound to this transport.
     fan_cooling: TransportFanCooling,
     /// True while inside `Transport::poll` (memory, queue, reply, and public
@@ -788,6 +821,9 @@ impl Default for Transport {
             interrupt_entry: None,
             last_execute_published: false,
             execute_irregular: false,
+            sxm2_blocked: false,
+            sxm2_vote: None,
+            sxm2_claimed: false,
             fan_cooling: TransportFanCooling::default(),
             in_poll: false,
         }
@@ -944,6 +980,7 @@ impl Transport {
         // shutdown latched `voltage_authority_lost`, keeping STATUS and
         // unrelated traffic independent.
         if self.failed
+            || self.sxm2_claimed
             || self.pending.is_some()
             || (requires_voltage_authority && self.voltage_authority_lost)
         {
@@ -1108,6 +1145,9 @@ impl Transport {
         // acknowledgement before `ready = true` becomes visible, including if
         // `io.init_done()` subsequently returns `Err` (stock divergence SD-29).
         self.fan_cooling.on_queue_init();
+        self.sxm2_blocked = false;
+        self.sxm2_vote = None;
+        self.sxm2_claimed = false;
         self.ready = true;
         io.init_done()?;
         Ok(NvStatus::OK)
@@ -1172,6 +1212,7 @@ impl Transport {
             let expected_number = self.next_number;
             let frame_irregular = message.number != expected_number || !message.checksum_ok;
             if frame_irregular {
+                self.sxm2_blocked = true;
                 self.irregular_messages = self.irregular_messages.saturating_add(1);
                 self.execute_irregular = true;
             }
@@ -1182,6 +1223,7 @@ impl Transport {
                 || message.unit >= UNIT_LIMIT
                 || (message.unit != 0 && message.bytes > MESSAGE_BYTES_LIMIT);
             if rejected {
+                self.sxm2_blocked = true;
                 self.execute_irregular = true;
                 io.write32(MSGQ_TAIL, position)?;
                 self.rejected_messages = self.rejected_messages.saturating_add(1);
@@ -1216,6 +1258,20 @@ impl Transport {
                 self.next_number = expected_number.wrapping_add(1);
             }
             if !pmu_events::is_reply(&self.message) {
+                // Observe only the bytes read in this pass. An earlier longer
+                // frame must never supply a missing vote. Do not post from here.
+                if message.unit == 0x11 || (declared > 5 && element[5] == 0x11) {
+                    self.sxm2_blocked = true;
+                }
+                if message.unit == 0x13 || (declared > 5 && element[5] == 0x13) {
+                    if declared < 7 || message.unit != element[5] {
+                        self.sxm2_blocked = true;
+                    } else if element[6] == 0 {
+                        self.sxm2_vote = super::gv100_sxm2::PerfVotes::from_message(&element)
+                            .and_then(super::gv100_sxm2::PerfVotes::ceiling_khz);
+                        self.sxm2_blocked |= self.sxm2_vote.is_none();
+                    }
+                }
                 let now = io.event_time()?;
                 self.statistics.record(now, &self.message);
                 let key = (self.message[5], self.message[6]);
@@ -1293,7 +1349,13 @@ impl Transport {
                 reply_copy: ReplyCopy::None,
                 ..pending
             });
-            let copied = Self::copy_reply(io, &pending, flags, reply);
+            let copied = if pending.sxm2_header.is_some_and(|id| {
+                message.unit != UNIT_INIT || message.bytes != 24 || flags != id[0]
+            }) {
+                Err(INVALID_STATE)
+            } else {
+                Self::copy_reply(io, &pending, flags, reply)
+            };
             if let (Ok(reply_copy), Some(active)) = (copied, self.pending.as_mut()) {
                 active.reply_copy = reply_copy;
             }
@@ -1323,12 +1385,24 @@ impl Transport {
         if flags & 2 != 0 {
             let mut short = [0u8; 0x10];
             io.surface_read(source, &mut short)?;
+            // SD-272: for PERF only, prove completion from the private header
+            // while we still own this slot. The last dword is PMU timing.
+            if let Some(id) = pending.sxm2_header
+                && (!completed_sxm2_header(&short, &id) || short[5] != 0)
+            {
+                return Err(INVALID_STATE);
+            }
             Ok(ReplyCopy::PrivateShort)
         } else {
             // A caller's buffer shorter than the pending request is a
             // refusal, never an index past its end.
             let target = reply.get_mut(..pending.bytes).ok_or(INVALID_STATE)?;
             io.surface_read(source, target)?;
+            if let Some(id) = pending.sxm2_header
+                && !completed_sxm2_header(target, &id)
+            {
+                return Err(INVALID_STATE);
+            }
             Ok(ReplyCopy::CallerFull)
         }
     }
@@ -1443,18 +1517,18 @@ impl Transport {
         io: &mut S,
         out: &mut [u8; super::pmu_clk_vf_status::RM_WINDOW_BYTES],
     ) -> Result<(), NvStatus> {
-        use super::pmu_clk_vf_status::{
-            build_clk_vf_point_get_status_rpc, CLK_VF_POINT_STATUS_OFFSET, HEADER_BYTES,
-        };
+        self.request_vf_status(io, Route::Ordinary(Some(FixedSurface::ClkVfPointStatus)))?;
+        io.surface_read(
+            super::pmu_clk_vf_status::CLK_VF_POINT_STATUS_OFFSET as u32,
+            out,
+        )
+    }
 
+    fn request_vf_status<S: Io>(&mut self, io: &mut S, route: Route) -> Result<(), NvStatus> {
+        use super::pmu_clk_vf_status::{build_clk_vf_point_get_status_rpc, HEADER_BYTES};
         let mut request = build_clk_vf_point_get_status_rpc();
-        let outcome = self.execute_with_scratch_outcome(
-            io,
-            Queue::Low,
-            &mut request,
-            HEADER_BYTES,
-            Some(FixedSurface::ClkVfPointStatus),
-        );
+        let outcome =
+            self.execute_with_scratch_gated(io, Queue::Low, &mut request, HEADER_BYTES, route);
         let status = outcome.status?;
         if status != NvStatus::OK {
             return Err(status);
@@ -1462,7 +1536,30 @@ impl Transport {
         if self.failed || !outcome.published || !outcome.has_clean_caller_reply() {
             return Err(INVALID_STATE);
         }
-        io.surface_read(CLK_VF_POINT_STATUS_OFFSET as u32, out)
+        if route == Route::Sxm2Control
+            && (request[5] != 0 || request[16] != 5 || request[17] != 1 || !self.sxm2_available())
+        {
+            return Err(INVALID_STATE);
+        }
+        Ok(())
+    }
+
+    /// SD-274: the Rail owner supplies the exact requested prefix, holds the
+    /// mapping through the copy and brackets that copy with epoch reads.
+    pub(super) fn read_sxm2_vf_status<S: Io>(&mut self, io: &mut S, out: &mut [u8]) -> Option<u32> {
+        use super::gv100_sxm2::{owner::generation, rpc::ready};
+        if !self.sxm2_claimed || !ready(self, io) {
+            return None;
+        }
+        self.request_vf_status(io, Route::Sxm2Control).ok()?;
+        ready(self, io).then_some(())?;
+        let epoch = generation(io)?;
+        io.surface_read(
+            super::pmu_clk_vf_status::CLK_VF_POINT_STATUS_OFFSET as u32,
+            out,
+        )
+        .ok()?;
+        (epoch == generation(io)? && ready(self, io)).then_some(epoch)
     }
 
     /// _nv052461rm with its queue argument.
@@ -1538,7 +1635,92 @@ impl Transport {
         scratch_bytes: usize,
         fixed_surface: Option<FixedSurface>,
     ) -> ExecuteOutcome {
-        self.execute_with_scratch_gated(io, queue, request, scratch_bytes, fixed_surface, false)
+        self.execute_with_scratch_gated(
+            io,
+            queue,
+            request,
+            scratch_bytes,
+            Route::Ordinary(fixed_surface),
+        )
+    }
+
+    /// SD-272: `_nv015019rm` posts without a caller callback. Wait for the
+    /// corresponding `_nv052433rm` short retirement before committing a vote.
+    pub(super) fn notify_sxm2_perf<S: Io>(
+        &mut self,
+        io: &mut S,
+        rpc: &mut [u8; PERF_BYTES],
+    ) -> bool {
+        let out = self.execute_with_scratch_gated(io, Queue::Low, rpc, 0, Route::Sxm2Perf);
+        out.published
+            && out.status == Ok(NvStatus::OK)
+            && out.reply_copy == ReplyCopy::PrivateShort
+            && !out.irregular
+            && self.sxm2_available()
+    }
+
+    pub fn sxm2_available(&self) -> bool {
+        self.ready
+            && !self.failed
+            && !self.is_falcon_halted()
+            && !self.has_lost_voltage_authority()
+            && !self.has_unretired_voltage_mutation_or_rail_set()
+            && self.fixed_surface_owners == u64::MAX
+            && !self.sxm2_blocked
+            && self.pending.is_none()
+            && self.cancelled_mask == 0
+    }
+
+    pub fn sxm2_ceiling_khz(&self) -> Option<u32> {
+        self.sxm2_available().then_some(self.sxm2_vote).flatten()
+    }
+
+    pub(super) fn claim_sxm2(&mut self) -> Option<u64> {
+        if self.sxm2_claimed || !self.sxm2_available() {
+            return None;
+        }
+        self.sxm2_claimed = true;
+        Some(self.transport_id)
+    }
+
+    pub(super) fn owns_sxm2(&self, id: u64) -> bool {
+        self.sxm2_claimed && self.transport_id == id && self.sxm2_available()
+    }
+
+    /// Full replies only. A PMU rejection is distinct from an error after
+    /// publication, when it may be unsafe to send even a controller release.
+    pub(super) fn sxm2_control<S: Io>(
+        &mut self,
+        io: &mut S,
+        rpc: &mut [u8],
+    ) -> super::gv100_sxm2::transition::Reply {
+        self.sxm2_command(io, rpc, 0)
+    }
+
+    pub(super) fn sxm2_command<S: Io>(
+        &mut self,
+        io: &mut S,
+        rpc: &mut [u8],
+        scratch: usize,
+    ) -> super::gv100_sxm2::transition::Reply {
+        use super::gv100_sxm2::transition::Reply;
+        let out = self.execute_with_scratch_gated(io, Queue::Low, rpc, scratch, Route::Sxm2Control);
+        if !self.sxm2_available() || out.irregular {
+            return Reply::Uncertain;
+        }
+        if !out.published {
+            return Reply::Refused;
+        }
+        match out.status {
+            Ok(st) if out.reply_copy.is_caller_full() && st != TIMEOUT => {
+                if st == NvStatus::OK && rpc[5] == 0 {
+                    Reply::Confirmed
+                } else {
+                    Reply::Refused
+                }
+            }
+            _ => Reply::Uncertain,
+        }
     }
 
     fn execute_with_scratch_gated<S: Io>(
@@ -1547,8 +1729,7 @@ impl Transport {
         queue: Queue,
         request: &mut [u8],
         scratch_bytes: usize,
-        fixed_surface: Option<FixedSurface>,
-        allow_fan_load: bool,
+        route: Route,
     ) -> ExecuteOutcome {
         self.execute_irregular = false;
         self.last_execute_published = false;
@@ -1557,18 +1738,39 @@ impl Transport {
             Err(INVALID_STATE)
         } else if request.len() < 0x10 {
             Err(NvStatus::INVALID_ARGUMENT)
-        } else if !allow_fan_load && is_fan_load_rpc(request) {
+        } else if self.sxm2_claimed
+            && !matches!(route, Route::Sxm2Perf | Route::Sxm2Control)
+            && (matches!(request[1], 13 | 14 | 17 | 19 | 20 | 24)
+                || matches!(route, Route::Ordinary(Some(_)) | Route::FanLoad))
+        {
+            // SD-274: no other clock/power owner until transport teardown.
+            Err(INVALID_STATE)
+        } else if route != Route::FanLoad && is_fan_load_rpc(request) {
             // Refuse untracked raw `FAN_LOAD` on all public `execute*` routes
             // regardless of payload length, flags, `bLoad`, queue, scratch, or
             // fixed surface (stock divergence SD-29).
             Err(NOT_SUPPORTED)
+        } else if matches!(route, Route::Sxm2Perf | Route::Sxm2Control)
+            && (queue != Queue::Low
+                || !self.sxm2_available()
+                || request[4..16].iter().any(|&b| b != 0)
+                || match route {
+                    Route::Sxm2Perf => {
+                        scratch_bytes != 0
+                            || request.len() != PERF_BYTES
+                            || !crate::le::idx::eq(&request[..4], &PERF_HEADER)
+                    }
+                    _ => !super::gv100_sxm2::rpc::allowed(request, scratch_bytes),
+                })
+        {
+            Err(INVALID_STATE)
         } else {
             self.execute_with_scratch_inner(
                 io,
                 queue,
                 request,
                 scratch_bytes,
-                fixed_surface,
+                route,
                 &mut reply_copy,
             )
         };
@@ -1587,9 +1789,22 @@ impl Transport {
         queue: Queue,
         request: &mut [u8],
         scratch_bytes: usize,
-        fixed_surface: Option<FixedSurface>,
+        route: Route,
         reply_copy: &mut ReplyCopy,
     ) -> Result<NvStatus, NvStatus> {
+        let fixed_surface = match route {
+            Route::Ordinary(surface) => surface,
+            Route::Sxm2Control if request[2] == 0 && request.len() == 20 => {
+                match (request[1], request[16], request[17]) {
+                    (13, 5, 1) => Some(FixedSurface::ClkVfPointStatus),
+                    (14, 0x12, 0) => Some(FixedSurface::VoltRailSet),
+                    (20, 0x22, 0) => Some(FixedSurface::ThermDeviceSet),
+                    (20, 0x23, 0) => Some(FixedSurface::ThermChannelSet),
+                    _ => None,
+                }
+            }
+            Route::FanLoad | Route::Sxm2Perf | Route::Sxm2Control => None,
+        };
         // Identify live `VOLT_SET_VOLTAGE` (`0x0e/0x02`) from the original
         // outbound request before any wait or reply copy can overwrite it
         // (stock divergence SD-36).
@@ -1614,6 +1829,7 @@ impl Transport {
         match request[0] & 3 {
             0 => {}
             1 => return Ok(NO_CALLBACK),
+            3 if route == Route::Sxm2Perf => {}
             _ => return Err(NOT_SUPPORTED),
         }
         let Some(sequence) = self.next_sequence() else {
@@ -1672,12 +1888,19 @@ impl Transport {
             }
         };
         self.last_execute_published = true;
+        // SD-274: a channel command may own per-channel state even if the
+        // acknowledgement never arrives. Only a fresh queue resets this.
+        self.sxm2_blocked |= request[1] == 0x11;
         self.elements[queue as usize].in_use |= Elements::bit(slot.index);
         self.pending = Some(Pending {
             slot,
             sequence,
             bytes: request.len(),
             done: false,
+            sxm2_header: match route {
+                Route::Sxm2Perf | Route::Sxm2Control => request.first_chunk().copied(),
+                _ => None,
+            },
             reply_copy: ReplyCopy::None,
             fixed_surface,
             live_voltage_set,
@@ -1702,6 +1925,15 @@ impl Transport {
         let status = waited?;
         if status != NvStatus::OK {
             return Ok(status);
+        }
+        if route == Route::Sxm2Perf {
+            // The caller's +5 is the *posted* status. Only a verified private
+            // copy can complete this route; never map the caller's byte.
+            return if *reply_copy == ReplyCopy::PrivateShort {
+                Ok(NvStatus::OK)
+            } else {
+                Err(INVALID_STATE)
+            };
         }
         Ok(match firmware_status(request[5]) {
             NvStatus(0x2a) => NOT_SUPPORTED,
@@ -1914,7 +2146,7 @@ impl Transport {
 
     fn execute_pmu_fan_load_private<S: Io>(&mut self, io: &mut S, load: bool) -> PmuFanLoadReply {
         let mut rpc = build_pmu_fan_load_rpc(load);
-        let outcome = self.execute_with_scratch_gated(io, Queue::Low, &mut rpc, 0, None, true);
+        let outcome = self.execute_with_scratch_gated(io, Queue::Low, &mut rpc, 0, Route::FanLoad);
         classify_pmu_fan_load_reply(outcome, self.failed)
     }
 

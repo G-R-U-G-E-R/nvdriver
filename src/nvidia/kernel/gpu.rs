@@ -1628,6 +1628,17 @@ impl LockedGpuRegisters {
             ok
         }
     }
+    /// A BDF alone is not evidence that the worker owns the same die.
+    #[cfg(not(nv_rs_edu_guest))]
+    pub(crate) fn sxm2_recovery<T>(
+        &mut self,
+        f: impl FnOnce(&mut Option<(u32, nv_rs_core::gpu::hbm_clock::Sxm2Recovery)>) -> T,
+    ) -> Option<T> {
+        // SAFETY: this operation guard pins the GPU and its immutable generation.
+        let generation = unsafe { (*self.registers.gpu.raw.as_ptr()).gv100_owner_gen };
+        with_sxm2_recovery(generation, f)
+    }
+
     /// Releases a clean GV100 recovery reservation (and its `THIS_MODULE` pin) once
     /// teardown has confirmed that both P0 clocks and PMU VOLT are back at baseline.
     /// Leaves the slot and module pin intact if any P0 or PMU VOLT recovery remains pending.
@@ -2623,6 +2634,7 @@ struct RetainedGv100Slot {
     p0_baseline: Option<nv_rs_core::gpu::gv100_p0_boost::SavedP0State>,
     pmu_volt: Option<PendingPmuVoltRestore>,
     idle_pcie_gen: Option<nv_rs_core::gpu::pcie_bif::PcieSpeed>,
+    sxm2: Option<(u32, nv_rs_core::gpu::hbm_clock::Sxm2Recovery)>,
 }
 
 const EMPTY_RETAINED_GV100: RetainedGv100Slot = RetainedGv100Slot {
@@ -2635,6 +2647,7 @@ const EMPTY_RETAINED_GV100: RetainedGv100Slot = RetainedGv100Slot {
     p0_baseline: None,
     pmu_volt: None,
     idle_pcie_gen: None,
+    sxm2: None,
 };
 
 struct RetainedGv100Table(UnsafeCell<[RetainedGv100Slot; 32]>);
@@ -2863,6 +2876,21 @@ fn retire_waiting_gv100_recovery_after_verified_reset(
     )
 }
 
+#[cfg(not(nv_rs_edu_guest))]
+fn with_sxm2_recovery<T>(
+    generation: u64,
+    f: impl FnOnce(&mut Option<(u32, nv_rs_core::gpu::hbm_clock::Sxm2Recovery)>) -> T,
+) -> Option<T> {
+    let _guard = Gv100RetentionGuard::lock();
+    // SAFETY: the retention guard serializes table access; callbacks only
+    // read or replace the compact checkpoint and cannot borrow it on return.
+    let slots = unsafe { &mut *RETAINED_GV100_RECOVERY.0.get() };
+    let slot = slots.iter_mut().find(|s| {
+        s.occupied && s.reserved && s.module_pinned && s.owner_gen == generation
+    })?;
+    Some(f(&mut slot.sxm2))
+}
+
 fn is_gv100_slot_owned_by(owner_gen: u64) -> bool {
     if owner_gen == 0 {
         return false;
@@ -2948,6 +2976,7 @@ fn reserve_gv100_recovery_payload_with_hooks(
                         p0_baseline: None,
                         pmu_volt: None,
                         idle_pcie_gen: None,
+                        sxm2: None,
                     };
                     allocated = true;
                     break;
@@ -3129,7 +3158,7 @@ fn handoff_gv100_recovery_payload_at_removal_with_hooks(
                 if !slot.reserved {
                     break;
                 }
-                if p0_baseline.is_none() && pmu_volt.is_none() && idle_pcie_gen.is_none() {
+                if p0_baseline.is_none() && pmu_volt.is_none() && idle_pcie_gen.is_none() && slot.sxm2.is_none() {
                     put = slot.module_pinned;
                     *slot = EMPTY_RETAINED_GV100;
                 } else {

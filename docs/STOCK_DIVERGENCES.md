@@ -24,6 +24,94 @@ a new entry starts at SD-26.
 
 ## PMU and FBQ
 
+### SD-272: wait for the SXM2 PERF change notification to retire
+
+- **Stock [A/O]:** `_nv015019rm` posts `13/0a` without a caller callback.
+  `_nv052433rm` copies only a private header on this path. All 24 captured
+  retirements on the four boards had flags 3 and a nonzero final timing word.
+- **Replacement:** `pmu_fbq::Transport` requires matching private retirement
+  before committing a governor vote. Stop on ambiguous completion.
+- **Why:** the posted status byte alone cannot establish completion.
+- **Stock's likely reason:** the caller needs no synchronous result.
+- **Suspect it when:** a controller stays held despite correct readback.
+- **Status:** intentional, opt-in SXM2 path only.
+
+### SD-274: fixed-rail clock transactions on GV100 SXM2
+
+- **Stock [A/O]:** the captured sequence brackets changes with `0d/0a`,
+  reason 4 (`_nv020700rm`), checks voltage, orders `0e/02` and `0d/0b`
+  according to direction and posts `11/02` for both channels before release.
+  `_nv052383rm` consults per-channel state before posting.
+- **Replacement:** `gv100_sxm2::transition` admits only plans covered by the
+  observed rail, never requests voltage changes and does not synthesize
+  channel state. Unit 11 traffic excludes this owner. Check two divider
+  samples before PERF and one after. A PERF event (`_nv050826rm` /
+  `_nv015017rm`) before publication invalidates the plan; a later one
+  informs the next decision. Verify the same rail, memory, VF generation,
+  thermal tier and host requests. Only this owner may submit while active.
+  Recheck generation around a copy of the needed prefix of the 0x50110-byte
+  window (`_nv020035rm`, SD-107), limiting periodic BAR2 traffic.
+- **Why:** do not assume successful voltage sequencing. At 100 W a two-step
+  recovery skipped an intermediate frequency. After crossing the limit,
+  approach the last over-budget divider from below; require 32 accepted
+  adjacent votes before retry and two more before further increases. A
+  budget change clears this history. These are host policy constants.
+- **Stock's likely reason:** full sequencing coordinates voltage and clocks.
+- **Suspect it when:** recovery pauses, a second owner is refused or a
+  valid-looking VF copy is rejected after a generation change.
+- **Status:** experimental. Captures do not establish that omitting stock
+  channel commands is equivalent to stock behavior.
+
+### SD-279: match the PG503 power policy to the board tables
+
+- **Stock [A/O]:** `_nv013040rm` and PMGR constructors handle multiple
+  topologies. Both PG503-0201 captures place TGP ROM row 2 in slot 16 with
+  FE/FD. PG503-0203 uses slot 4. All four class 0x28 poll masks at +0x1c
+  include channel 1 (class 0x27 slot 6, BA1XHW type 9), giving 0x83.
+- **Replacement:** `gv100_pmu_tables::Sxm2Groups` checks source tables and
+  TGP bounds before using measured slot, monitor, VPSTATE and I2C defaults.
+  CRCs identify revisions only. See SD-74 for generic polling behavior.
+- **Why:** reusing a generic layout can target a different policy.
+- **Stock's likely reason:** the full board constructors resolve these links.
+- **Suspect it when:** a new ROM is refused or a TGP client is missing.
+- **Status:** restricted to the two observed layouts.
+
+### SD-273: additional P0 MCLK points on PG503
+
+- **Stock [A/O]:** `_nv020035rm` configures CLK VF windows. Four captures
+  show a single MCLK point (program 3, equation 0x29, 877 MHz), then DISP.
+- **Replacement:** `pmu_clk_groups` may extend only P0's MCLK maximum, keep
+  slot 128 for factory and add one manual point or the SD-271 trial points under program 3. Shift the three
+  display ranges and require a matching PMU status layout and rail floor.
+  Both supported layouts use the GV100 memory ceiling. The TGP policy slot
+  selects a power row, not an HBM bin. SD-271 honors per-device fault history.
+- **Why:** preserve a distinct factory point and avoid identifying a point
+  by frequency alone. See SD-192 and SD-134 for the transition guards.
+- **Stock's likely reason:** stock stays within qualified memory timings.
+- **Suspect it when:** VF snapshots are rejected, clocks differ or ECC rises.
+- **Status:** experimental host policy. The extra point is absent from stock.
+
+### SD-271: bounded HBM calibration by the native PG503 owner
+
+- **Stock [A/O]:** the captured 580.178.04 CLK tables contain a single factory
+  MCLK (SD-273). `_nv060973rm` checks voltage and `_nv015019rm` reports PERF.
+  The captures provide no evidence for a userspace OC ladder.
+- **nvdriver:** each explicitly selected BDF may use its first survey permit
+  for one ascending sequence. Trials run serially. The driver owns the PLL and reports a trial
+  only after VF, power, idle, ECC, PLL and PERF checks. `nvdriver-tune` uses
+  its HBM streaming verifier and never writes an HBM map on this route.
+- **Why:** provide a trial bound to a particular worker and divider, with a
+  deadline independent of the CUDA process and a retained factory obligation.
+- **Stock's likely reason:** validated timing and voltage are board-specific.
+- **Suspect it when:** a multi-point VF image is rejected, a transition stalls
+  at factory or the owner requests rollback after the probe disappears.
+- **Code:** `gpu/gv100_sxm2/{trial,owner}.rs`, `gpu/hbm_clock.rs`,
+  `kernel/gv100_rail.rs`, `hwmon_adapter.c`, `nvdriver-tune/src/calibrate/trial.rs`.
+- **Status:** experimental. Host replay simulates additional VF rows and PMU
+  responses. The pre-port build in #3095 passed short trials up to NDIV 82 on
+  both 1db1 and 1db5. Corrected ECC was observed above 74 on individual 1db1
+  cards in earlier, longer workloads. Short trials do not establish stability.
+
 ### SD-28 — Stricter `FAN_LOAD` reply validation (full caller copy and clean MSGQ framing)
 
 - **Stock**: 580.178.04 `nv-kernel.o_binary` (`_nv013403rm` `0x5736fc`–`0x573708`, `_nv028644rm` `0x574006`/`0x574015`, `_nv052433rm` `0xa07828`/`0xa07b60`, `_nv052461rm` `0xa06515`/`0xa065ab`, `_nv013281rm` `0x45d7e9`). After a synchronous post, `_nv052461rm` maps caller byte `+5` (`0` -> `OK`, `0x04`/`0x13` -> `0x65`, `0x15` -> `0x2a` -> `0x56`) without requiring a full caller copy (`flags & 2 != 0` copies `0x10` bytes into private scratch and leaves outbound `0` at `+5`) or clean MSGQ framing: `_nv013403rm` logs number/checksum mismatches (rejoining copy and retirement) and checks `length + 4` against element capacity (`0x5736fc`–`0x573708`), while `_nv028644rm` checks `unit >= 0x22` (`0x574006`) and `unit != 0 && bytes > 0x30` (`0x574015`), stopping queue drain without failing an earlier matched reply in the same pass.
@@ -115,6 +203,30 @@ a new entry starts at SD-26.
 - **Status**: Open.
 
 ---
+
+### SD-134: isolated FB idle observation during an SXM2 memory transition
+
+- **Stock [A/O]:** `_nv050960rm` reads a 31-bit count and resets it with bit 31.
+  The GV100 capture has an FB-only mask (`0x80`) at `0x10a544`. Stock stays
+  within its qualified memory timings; this is not evidence of stock overclocking.
+- **nvdriver:** the caller retains one `Sxm2Boot` per GPU for the lifetime
+  of the loaded driver. Its first valid survey takes the only promotion
+  permit (one boot raise or one SD-271 sequence). Re-survey never renews it. Under RM admission with
+  every runlist paused, `Sxm2IdleWindow` in `pmu_pmgr.rs` borrows slot 4 only
+  if clear. Each write guard requires 100 new reference cycles, intact masks and
+  zero GR/CE, PGRAPH and FB activity. Slot 2 retains upstream's FB-only mask. The
+  owner must reserve slot 4 across retries and check `cleanup_due` separately
+  from factory restoration. Only a matching interrupted stage may resume.
+- **Why:** keep an independent short observation during the final survey.
+  With the former PCIe-inclusive mask on four
+  V100-SXM2 boards adjacent reads added about 32 cycles. On one 16 GiB board
+  slot 4 was quiet for 48/48 adjacent pairs and detected 10/10 host/device
+  copies of 16 MiB. This does not establish coverage of every DMA source.
+- **Stock's likely reason:** Guess: count framebuffer use separately from host traffic.
+- **Suspect it when:** a busy window defers rollback or leaves memory at factory.
+- **Code:** `src/nvidia/src/gpu/hbm_clock.rs` (`Sxm2Memory`, `Sxm2Boot`),
+  `src/nvidia/src/gpu/pmu_pmgr.rs` (`Sxm2IdleWindow`, `IdleLease`).
+- **Status:** experimental primitive; no change to the generic idle requirement.
 
 ### SD-67: the GV100 memory idle counter also counts PCIe activity
 
@@ -319,7 +431,7 @@ a new entry starts at SD-26.
 - **Code:** `src/nvidia/kernel/pmu_bringup.rs` (`pmu_ask_vfe_vars`, `log_card_rail`), comment `stock divergence
   SD-211`. **Status:** open.
 
-### SD-213: the PMU gets its sample rings on GV100, but nothing fills or reads them
+### SD-213: GV100 sample rings have no client reader
 
 - **Stock:** RM tells the PMU once per start where its two sample rings are (unit 0x04, function 0, `_nv052316rm`).
   The power policies write to ring 0 after PMGR LOAD. The performance monitor writes to ring 1. RM sets it up with
@@ -329,14 +441,15 @@ a new entry starts at SD-26.
 - **nvdriver:** sends the same command, but only after the PMU has accepted all board-object groups for its power
   readings. Without those groups, after a refused one, or when the PMU refuses the command, the rings stay closed.
   When the answer does not come in time, their state is unknown: the PMU may still open them. Until it answers there
-  are no power readings either, as after any other request without an answer (SD-211). The driver sends neither PMGR
-  LOAD nor the commands of unit 0x11, so both rings stay empty, and no control reads them.
+  are no power readings either, as after any other request without an answer (SD-211). The generic path sends neither PMGR
+  LOAD nor the commands of unit 0x11. The opt-in PG503 owner (SD-274) checks the unique live mapping and the
+  write-position reply before PMGR LOAD, so ring 0 can receive samples. No control reads the rings.
 - **Why:** without the groups the PMU has no power policy that could write. No control of this driver
   takes a value from the rings.
 - **Stock's likely reason:** guess: the rings give clients a history of samples without a request to the PMU for each.
 - **Suspect it when:** a client gets no history of GPU load or power samples. Or the PMU halts at `0x2a03c` of its
   code after PMGR LOAD: then the rings were not open. Stage 26 of the power log has the status and the answer. A start
-  without a stage 26 did not send the command.
+  without a stage 26 did not send the command on the generic path.
 - **Code:** `src/nvidia/src/gpu/pmu_sample_rings.rs`, `src/nvidia/kernel/pmu_bringup.rs` (`pmu_open_sample_rings`),
   comment `stock divergence SD-213`.
 - **Status:** open.
@@ -3114,7 +3227,9 @@ a new entry starts at SD-26.
   On a Quadro GV100 that includes the balance row: it moves the duty of a PWM (`0xe118`) to shift load between the
   power inputs (`0x143a1`). A Tesla V100 PCIe has no such row. The policies change no clock themselves: the PMU sends
   a message, and the RM sets its clock limits from it (`_nv050826rm` `0x8680f0`).
-- **nvdriver:** does not send LOAD. If it reads the power through the PMU, it uploads the tables of these policies,
+- **nvdriver:** the generic path does not send LOAD. Only the opt-in fixed-rail PG503 owner
+  (`gv100_sxm2/owner.rs`, SD-274) sends it after CLK and PERF, with verified PROM tables and a private FBQ.
+  This does not resolve input balancing on Quadro. If the generic path reads the power through the PMU, it uploads the tables of these policies,
   because the readings need them. The clock governor keeps the limits (SD-186). Nothing balances the inputs, and the
   PWM pin stays low.
 - **Why not LOAD alone:** its first evaluation looks for the GPC clock domain in the clock groups, which nvdriver does

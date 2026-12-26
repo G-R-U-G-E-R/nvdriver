@@ -21,6 +21,7 @@
  */
 #include <linux/atomic.h>
 #include <linux/build_bug.h>
+#include <linux/capability.h>
 #include <linux/device.h>
 #include <linux/hwmon.h>
 #include <linux/hwmon-sysfs.h>
@@ -1320,6 +1321,42 @@ static ssize_t mem_clock_mhz_show(struct device *dev,
 }
 static DEVICE_ATTR_RO(mem_clock_mhz);
 
+/* SD-271. No MMIO or PMU traffic from sysfs. The unregister path pins
+ * gpu_id until the last attribute callback returns. */
+extern u64 nv_rs_sxm2_trial(u32 gpu, u64 word);
+static ssize_t sxm2_hbm_trial_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+    struct nv_rs_hwmon_slot *slot = dev_get_drvdata(dev);
+    u64 status;
+    (void)attr;
+
+    if (!slot || READ_ONCE(slot->removing))
+        return -ENODEV;
+    status = nv_rs_sxm2_trial(READ_ONCE(slot->gpu_id), 0);
+    if (!status)
+        return -ENODATA;
+    return sysfs_emit(buf, "%llu\n", (unsigned long long)status);
+}
+
+static ssize_t sxm2_hbm_trial_store(struct device *dev, struct device_attribute *attr,
+                                    const char *buf, size_t count)
+{
+    struct nv_rs_hwmon_slot *slot = dev_get_drvdata(dev);
+    u64 word;
+    (void)attr;
+
+    if (!slot || READ_ONCE(slot->removing))
+        return -ENODEV;
+    if (!capable(CAP_SYS_ADMIN))
+        return -EPERM;
+    if (kstrtou64(buf, 10, &word) || !word)
+        return -EINVAL;
+    if (!nv_rs_sxm2_trial(READ_ONCE(slot->gpu_id), word))
+        return -ESTALE;
+    return count;
+}
+static DEVICE_ATTR_ADMIN_RW(sxm2_hbm_trial);
+
 static ssize_t gpu_util_pct_show(struct device *dev,
                                  struct device_attribute *attr,
                                  char *buf)
@@ -1377,6 +1414,7 @@ static DEVICE_ATTR_RO(pstate);
 static struct attribute *nv_rs_hwmon_extra_attrs[] = {
     &dev_attr_gpc_clock_mhz.attr,
     &dev_attr_mem_clock_mhz.attr,
+    &dev_attr_sxm2_hbm_trial.attr,
     &dev_attr_gpu_util_pct.attr,
     &dev_attr_mem_util_pct.attr,
     &dev_attr_pstate.attr,

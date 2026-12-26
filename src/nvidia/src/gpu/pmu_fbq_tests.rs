@@ -33,6 +33,9 @@ struct Model {
     reply_copy_succeeded: bool,
     /// Byte written to `REQUEST_OFFSET + 4` by `interrupt_pass` (default `0`).
     reply_byte4: u8,
+    perf_header: Option<[u8; 16]>,
+    rail_board: Option<crate::gpu::gv100_sxm2::transition::Readback>,
+    rail_replay: Option<RailReplay>,
     /// Optional GV100 fan session binding (`Some((expected_transport, id))`; `None` ptr matches any).
     fan_binding: Option<(
         Option<*const Transport>,
@@ -63,6 +66,9 @@ impl Model {
             reply_copy_failed: false,
             reply_copy_succeeded: false,
             reply_byte4: 0,
+            perf_header: None,
+            rail_board: None,
+            rail_replay: None,
             fan_binding: None,
             fail_init_done: None,
             published_lpq: Vec::new(),
@@ -221,6 +227,7 @@ impl Io for Model {
             .iter()
             .copied()
             .find(|reply| reply.0 == self.passes)
+            .or_else(|| self.rail_replay.as_ref().map(|_| self.rail_reply()))
         else {
             return Ok(false);
         };
@@ -232,7 +239,17 @@ impl Io for Model {
             .unwrap_or(self.surface[start + 0xb]);
         self.surface[start + 0x18] = self.reply_byte4;
         self.surface[start + 0x19] = reply.4;
-        self.surface[start + 0x24] = 0x77;
+        if self.rail_board.is_some() {
+            self.surface[start + 0x20] = 1;
+        }
+        if let Some(header) = self.perf_header.take() {
+            self.surface[start + 0x14..start + 0x24].copy_from_slice(&header);
+        }
+        if self.rail_replay.is_some() {
+            self.complete_rail(start + 0x14);
+        } else {
+            self.surface[start + 0x24] = 0x77;
+        }
         let message = (MSGQ_OFFSET + reply.1 * MESSAGE_ELEMENT) as usize;
         self.surface[message..message + MESSAGE_ELEMENT as usize]
             .copy_from_slice(&reply_message(sequence, reply));
@@ -369,6 +386,593 @@ fn ready() -> (Model, Transport) {
     model.registers.insert(MSGQ_HEAD, 1);
     model.trace.clear();
     (model, transport)
+}
+
+fn perf_fixture() -> (Model, Transport, [u8; PERF_BYTES]) {
+    let (mut model, transport) = ready();
+    let mut rpc = [0; PERF_BYTES];
+    rpc[..4].copy_from_slice(&PERF_HEADER);
+    rpc[0x14..0x18].copy_from_slice(&555000u32.to_le_bytes());
+    let mut header = [0; 16];
+    header[..4].copy_from_slice(&PERF_HEADER);
+    header[4] = 0x10;
+    header[12] = 1;
+    model.perf_header = Some(header);
+    model.replies.push((1, 1, 1, 3, 0, 0, 4));
+    model.checks.push(TIMEOUT.0);
+    (model, transport, rpc)
+}
+
+impl crate::gpu::gv100_sxm2::rpc::Board for Model {
+    fn owns_clocks(&self) -> bool {
+        self.rail_board.is_some()
+    }
+
+    fn read_board(
+        &mut self,
+        transport: &mut Transport,
+    ) -> Option<crate::gpu::gv100_sxm2::transition::Readback> {
+        assert!(transport.sxm2_available());
+        let mut r = self.rail_board?;
+        if self.rail_replay.is_none() && self.published_lpq.len() >= 4 {
+            r.ndiv = [74, 74, 74, 66];
+        }
+        Some(r)
+    }
+
+    fn wait_for_clocks(&mut self) {}
+
+    fn trial_requested(&mut self) -> bool {
+        self.rail_replay.as_ref().is_some_and(|s| s.advance)
+    }
+
+    fn trial_applied(&mut self, previous: u8, current: u8) {
+        assert!(current > previous);
+        let &(unit, func, _) = self.published_lpq.last().unwrap();
+        assert_eq!((unit, func), (19, 10));
+        self.rail_replay.as_mut().unwrap().advance = false;
+    }
+
+    fn raise_memory(
+        &mut self,
+        _: &mut Transport,
+        generation: u32,
+        target: crate::gpu::hbm_clock::HbmCoeff,
+    ) -> Option<crate::gpu::gv100_sxm2::rpc::MemoryBoot> {
+        use crate::gpu::gv100_sxm2::rpc::MemoryBoot;
+        let board = self.rail_board.as_mut()?;
+        assert_eq!(board.generation, generation);
+        assert!(board.memory.ndiv() < target.ndiv());
+        assert_eq!(self.published_lpq.last()?.0, 14);
+        assert_eq!(self.published_lpq.last()?.1, 5);
+        let replay = self.rail_replay.as_ref()?;
+        if replay.busy {
+            return Some(MemoryBoot::Busy);
+        }
+        assert!(target.ndiv() <= replay.target);
+        board.memory = target;
+        Some(MemoryBoot::Raised)
+    }
+}
+
+// Test-only scripted PMU. These are stored stock *inputs* to the host
+// state machine, including status independent of the last SET image.
+struct RailReplay {
+    advance: bool,
+    target: u8,
+    busy: bool,
+    policy: Vec<u8>,
+    reduced: Vec<u8>,
+    restored: Vec<u8>,
+    monitor: Vec<u8>,
+    vf: Vec<u8>,
+    reloads: usize,
+    stale: bool,
+}
+
+impl Model {
+    fn rail_reply(&self) -> Reply {
+        let index = (self.registers[&LPQ_HEAD] + ELEMENTS - 1) % ELEMENTS;
+        let flags = self.element(index)[REQUEST_OFFSET as usize];
+        (
+            self.passes,
+            self.registers[&MSGQ_TAIL],
+            self.passes as u16,
+            flags,
+            0,
+            0,
+            4,
+        )
+    }
+
+    fn complete_rail(&mut self, at: usize) {
+        use crate::gpu::{gv100_sxm2::power, pmu_clk_vf_status as vf};
+        use crate::le::idx;
+        let sim = self.rail_replay.as_mut().unwrap();
+        let board = self.rail_board.as_mut().unwrap();
+        let unit = self.surface[at + 1];
+        let func = self.surface[at + 2];
+        assert_eq!(self.surface[at + 3], 0);
+        assert_ne!((unit, func), (14, 2));
+        assert_ne!(unit, 17);
+        self.surface[at + 4] = match unit {
+            4 => 10,
+            20 => 12,
+            24 => 9,
+            13 | 14 | 19 => 16,
+            _ => panic!("unexpected unit {unit}"),
+        };
+        let class = self.surface[at + 16];
+        let get = self.surface[at + 17];
+        let (base, src) = match (unit, func, class, get) {
+            (4, 0, _, _) => {
+                idx::put_u32(&mut self.surface, at + 16, 4);
+                return;
+            }
+            (14, 4, _, _) => {
+                idx::put_u32(&mut self.surface, at + 16, board.rail_uv);
+                return;
+            }
+            (13, 0, 5, 1) => (vf::CLK_VF_POINT_STATUS_OFFSET, &sim.vf),
+            (24, 0, 0x29, 0) => {
+                if self.surface[0x1bcf0 + 0x5c] == 1 {
+                    sim.reloads += 1;
+                }
+                return;
+            }
+            (24, 0, 0x29, 1) => {
+                let buf = match sim.reloads {
+                    _ if sim.stale => &sim.policy,
+                    0 => &sim.policy,
+                    1 => &sim.reduced,
+                    2 => &sim.restored,
+                    _ => panic!("unexpected reload"),
+                };
+                (power::POLICY_STATUS_BASE as usize, buf)
+            }
+            (24, 0, 0x28, 1) => {
+                let stamp = idx::u64(&sim.monitor, 20);
+                idx::put_u64(&mut sim.monitor, 20, stamp + 1);
+                (power::CHANNEL_STATUS_BASE as usize, &sim.monitor)
+            }
+            (13, 11, 4, 0) => {
+                for i in 0..4 {
+                    let off = at + 20 + i * 12;
+                    let domain = match idx::u32(&self.surface, off) {
+                        2 => 0,
+                        0x100000 => 1,
+                        4 => 2,
+                        1 => 3,
+                        _ => panic!("bad clock domain"),
+                    };
+                    let khz = idx::u32(&self.surface, off + 4);
+                    board.ndiv[domain] = crate::gpu::gv100_p0_boost::khz_to_gpc_ndiv(khz);
+                }
+                return;
+            }
+            _ => return,
+        };
+        self.surface[base..base + src.len()].copy_from_slice(src);
+    }
+}
+
+#[test]
+#[ignore = "requires saved 580 SXM2 PROMs, status, logger, ADC and VF data"]
+fn sxm2_owner_replay() {
+    use crate::gpu::{
+        gv100_pmu_tables::{Sxm2Groups, Vbios},
+        gv100_sxm2::{owner::*, transition::Readback, Sxm2Profile},
+        hbm_clock::HbmCoeff,
+        pmu_clk_groups::ClkTables,
+        pmu_ls_start, rom_bit,
+    };
+    use crate::le::idx;
+    let lab = std::path::PathBuf::from(std::env::var_os("GV100_POLICY_ORACLE").unwrap());
+    for (bus, base, expansion) in [("0100", 0xe400, 0x11c00), ("0300", 0xe600, 0x10e00)] {
+        let rom = std::fs::read(lab.join(format!("{bus}.prom-prefix"))).unwrap();
+        let bit = rom_bit::locate(&rom, 0).unwrap().offset;
+        let vb = Vbios::new(&rom, bit, base, expansion).unwrap();
+        let groups = Sxm2Groups::checked(&vb).unwrap();
+        use crate::gpu::{fan_cooler::VbiosCoolingConfig, gv100_pmu_tables as pm};
+        let mut words = pm::Gv100FanCoolerWords::ASSUMED;
+        let cooling = VbiosCoolingConfig::from_summary(vb.gv100_fan_table_summary(&mut words));
+        assert_eq!(cooling, VbiosCoolingConfig::ConfirmedPassive);
+        // The owner reads total board power (channel 0) and enforces <=300 W.
+        assert!(
+            pm::pwr_policy_input_limits(&vb)
+                .iter()
+                .all(|i| i.limit_mw == 0 || (i.channel == 0 && i.limit_mw >= 300_000)),
+            "{bus}: {:?}",
+            pm::pwr_policy_input_limits(&vb)
+        );
+        let clocks = ClkTables::parse(&rom, bit, base, expansion).unwrap();
+        let memory = HbmCoeff(0x0001_4102);
+        // The same trial image must work with both policy slots. These are
+        // simulated VF rows, not evidence that either board is stable at 82.
+        let target = crate::gpu::hbm_clock::MAX_SAFE_NDIV;
+        let read = |file: &str| {
+            std::fs::read(lab.join(format!("native-pmgr/oracle-inputs/{bus}-{file}.buf"))).unwrap()
+        };
+        for (requested, stale, busy, tuning) in [
+            (0, false, false, false),
+            (0, true, false, false),
+            (74, false, false, false),
+            (target, false, false, false),
+            (target, false, true, false),
+            (target, false, false, true),
+        ] {
+            let profile =
+                Sxm2Profile::from_rom_with_hbm(&rom, bit, base, expansion, memory, requested)
+                    .unwrap();
+            let profile = if tuning {
+                profile.enable_hbm_trials().unwrap()
+            } else {
+                profile
+            };
+            let extras: Vec<_> = [70, 74, 78, 80, 82]
+                .into_iter()
+                .filter(|&n| n == requested || (tuning && n < requested))
+                .collect();
+            let count = 132 + extras.len();
+            let mask = (1 << (count - 128)) - 1;
+            let (mut io, mut transport) = ready();
+            // A 0x7d0-byte policy status scratch plus the command occupies
+            // 64 DMEM blocks. The allocator tracks at most 128 blocks.
+            transport.memory = Some(CommandMemory::new(0x100, 0x1000).unwrap());
+            io.surface.resize(0x207a00, 0);
+            io.registers.insert(pmu_irq_service::IRQSTAT, 0);
+            io.registers.insert(pmu_ls_start::CPUCTL, 2);
+            let mut status = read("live-vf-points");
+            if requested != 0 {
+                // Simulated MCLK suffix; only the 132 original rows were captured.
+                use crate::gpu::pmu_clk_vf_status::{ENTRY_STRIDE, HEADER_BYTES, MIN_READ_BYTES};
+                let at = HEADER_BYTES + 129 * ENTRY_STRIDE;
+                status.resize(MIN_READ_BYTES + extras.len() * ENTRY_STRIDE, 0);
+                status.copy_within(at..MIN_READ_BYTES, at + extras.len() * ENTRY_STRIDE);
+                idx::put_u32(&mut status, 4, count as u32);
+                idx::put_u32(&mut status, 24, mask);
+                let target = memory.with_ndiv(requested);
+                for (i, &n) in extras.iter().enumerate() {
+                    let row = at + i * ENTRY_STRIDE;
+                    status.copy_within(at - ENTRY_STRIDE..at, row);
+                    idx::put_u32(&mut status, row + 12, memory.with_ndiv(n).khz() / 1000);
+                    idx::put_u32(&mut status, row + 16, 681_250);
+                }
+                let epoch = idx::u32(&status, 0x108);
+                assert!(profile
+                    .snapshot(&status, epoch, epoch, 681_249, target)
+                    .is_none());
+                assert!(profile
+                    .snapshot(&status, epoch, epoch, 681_250, target)
+                    .is_some());
+                assert!(profile
+                    .snapshot(&status, epoch, epoch + 1, 718_750, target)
+                    .is_none());
+                status[24] = 15;
+                assert!(profile
+                    .snapshot(&status, epoch, epoch, 718_750, target)
+                    .is_none());
+                idx::put_u32(&mut status, 24, mask);
+                assert!(profile
+                    .snapshot(&status[..status.len() - 1], epoch, epoch, 718_750, target)
+                    .is_none());
+            }
+            let r = Readback {
+                ndiv: [74; 4],
+                memory,
+                rail_uv: 718_750,
+                generation: idx::u32(&status, 0x108),
+                limit_mw: 300_000,
+                perf_ceiling_khz: 1_530_000,
+                requested_ndiv: 172,
+                temperature_c: 46,
+            };
+            io.rail_board = Some(r);
+            io.rail_replay = Some(RailReplay {
+                advance: false,
+                target: requested,
+                busy,
+                policy: read("policy-status-initial"),
+                reduced: read("policy-status-200W"),
+                restored: read("policy-status-restored"),
+                monitor: read("channel-status"),
+                vf: status,
+                reloads: 0,
+                stale,
+            });
+            let adc = read("unit0d-class03");
+            let mut logger: [u8; 64] = read("perf-ring-1").try_into().unwrap();
+            logger[4] = 0;
+            let mut boot = Boot {
+                profile,
+                groups,
+                clocks: &clocks,
+                calibration: core::array::from_fn(|i| {
+                    let rec = &adc[48 + i * 64..];
+                    (rec[4], rec[24] as i8, rec[25] as i8)
+                }),
+                logger,
+            };
+            let mut work = vec![0; WORK_BYTES];
+            let mut mirror = vec![0; MIRROR_BYTES];
+            let mut owner = boot
+                .start(&mut transport, &mut io, &mut work, &mut mirror, |_, _| {
+                    Some(r.reported_clocks())
+                })
+                .unwrap_or_else(|| {
+                    panic!(
+                        "{bus}: boot stopped after {:?}; last accesses {:?}",
+                        io.published_lpq,
+                        &io.trace[io.trace.len().saturating_sub(12)..]
+                    )
+                });
+            if requested != 0 {
+                use crate::gpu::pmu_clk_groups::ClkGroup;
+                let prog = ClkGroup::Prog.set_window();
+                let vf = ClkGroup::VfPoint.set_window();
+                let table = &io.surface[prog.offset + prog.header..];
+                let end = (count - 4) as u32;
+                assert_eq!(table[3 * prog.entry + 14], 0x29);
+                assert_eq!(idx::u32(table, 3 * prog.entry + 16), (end << 16) | 128);
+                assert_eq!(idx::u32(table, 16), (end + 1) * 0x10001);
+                assert_eq!(idx::u32(table, 2 * prog.entry + 16), (end + 3) * 0x10001);
+                let points = &io.surface[vf.offset..];
+                assert_eq!(idx::u32(points, 4), count as u32);
+                assert_eq!(idx::u32(points, 24), mask);
+                for (i, mhz) in [877]
+                    .into_iter()
+                    .chain(extras.iter().map(|&n| memory.with_ndiv(n).khz() / 1000))
+                    .chain([810, 1080, 1325])
+                    .enumerate()
+                {
+                    assert_eq!(
+                        idx::u16(points, vf.header + (128 + i) * vf.entry + 6),
+                        mhz as u16
+                    );
+                }
+            }
+            let mut buf = [0; 216];
+            let (limit, initial) = owner.arm(&mut transport, &mut io, &mut buf).unwrap();
+            let active = if busy || tuning {
+                65
+            } else {
+                requested.max(65)
+            };
+            assert_eq!(io.rail_board.unwrap().memory.ndiv(), active);
+            assert_eq!(limit, 300_000);
+            assert_eq!(initial.mw, idx::u32(&read("rm-status"), 8));
+            assert_ne!(initial.stamp, 0);
+            io.rail_board.as_mut().unwrap().limit_mw = 200_000;
+            let reduced = owner.tick(&mut transport, &mut io, &mut buf, 200_000);
+            if stale {
+                assert!(reduced.is_none());
+                assert_eq!(owner.failure_evidence(), (2, 0));
+                let posts = io.published_lpq.len();
+                assert!(owner
+                    .tick(&mut transport, &mut io, &mut buf, 300_000)
+                    .is_none());
+                assert_eq!(io.published_lpq.len(), posts);
+                continue;
+            }
+            assert_eq!(reduced.unwrap().0, 200_000);
+            io.rail_board.as_mut().unwrap().limit_mw = 300_000;
+            let restored = owner
+                .tick(&mut transport, &mut io, &mut buf, 300_000)
+                .unwrap();
+            assert_eq!(restored.0, 300_000);
+            assert!(io.rail_board.unwrap().ndiv[3] > 74);
+            if tuning {
+                for n in extras {
+                    io.rail_replay.as_mut().unwrap().advance = true;
+                    owner
+                        .tick(&mut transport, &mut io, &mut buf, 300_000)
+                        .unwrap();
+                    assert!(!io.rail_replay.as_ref().unwrap().advance);
+                    assert_eq!(io.rail_board.unwrap().memory.ndiv(), n);
+                }
+            }
+            owner.finish(&mut transport, &mut io, &mut buf).unwrap();
+            assert_eq!(
+                io.rail_board.unwrap().memory.ndiv(),
+                if tuning { requested } else { active }
+            );
+            assert_eq!(io.rail_board.unwrap().ndiv, [74; 4]);
+            let mut expected = read("class29");
+            expected[0x5c] = 1;
+            assert_eq!(mirror, expected);
+        }
+    }
+}
+
+#[test]
+fn sxm2_session_uses_one_fbq_and_fences_on_ambiguous_control_or_perf() {
+    use crate::gpu::{
+        gv100_sxm2::{rpc::PmuClockLink, transition::*, MonitorSample, Snapshot, Sxm2Profile},
+        hbm_clock::HbmCoeff,
+        pmu_clk_groups::tests::sxm2_profile_rom,
+        pmu_clk_vf_status::{tests::fixture, ENTRY_STRIDE, HEADER_BYTES, MIN_READ_BYTES},
+        pmu_ls_start,
+    };
+    let memory = HbmCoeff(0x0001_4102);
+    let profile = Sxm2Profile::from_rom(&sxm2_profile_rom(), 0, u32::MAX, 0, memory).unwrap();
+    let mut bytes = fixture((877, 650_000), MIN_READ_BYTES);
+    crate::le::idx::put_u32(&mut bytes, 0x108, 12);
+    for row in bytes[HEADER_BYTES..].as_chunks_mut::<ENTRY_STRIDE>().0 {
+        crate::le::idx::put_u64(row, 4, 1);
+    }
+    let view = Snapshot::checked(&bytes, 12, 12, 850_000, memory).unwrap();
+    let s = MonitorSample {
+        stamp: 1,
+        measured_mw: 133_247,
+        limit_mw: 100_000,
+        applied: [184, 180, 188, 74],
+        requested_ndiv: 172,
+        perf_ceiling_khz: 1_530_000,
+        temperature_c: 46,
+    };
+    for fault in 0..=7 {
+        let (mut io, mut t) = ready();
+        io.rail_board = Some(Readback {
+            ndiv: s.applied,
+            memory,
+            rail_uv: 850_000,
+            generation: 12,
+            limit_mw: s.limit_mw,
+            perf_ceiling_khz: s.perf_ceiling_khz,
+            requested_ndiv: s.requested_ndiv,
+            temperature_c: s.temperature_c,
+        });
+        io.registers.insert(pmu_irq_service::IRQSTAT, 0);
+        io.registers.insert(pmu_ls_start::CPUCTL, 2);
+        io.reply_byte4 = 0x10;
+        for i in 1..=5 {
+            let flags = if i == 5 { 3 } else { 0 };
+            io.replies.push((i, i, i as u16, flags, 0, 0, 4));
+        }
+        match fault {
+            1..=5 => io.replies[fault - 1].3 ^= 1,
+            6 => io.replies[1].4 = 2,
+            7 => io.replies[2].4 = 4,
+            _ => {}
+        }
+        let mut rpc = [0; 216];
+        let link = PmuClockLink::new(&mut t, &mut io, profile, &mut rpc);
+        let mut owner = Session::new(profile, link).unwrap();
+        let result = owner.tick(&view, s);
+        let expected = match fault {
+            0 => {
+                assert!(matches!(result, Ok(Outcome::Applied(_))));
+                assert_eq!(owner.confirmed(), Some([74, 74, 74, 66]));
+                5
+            }
+            6 => {
+                assert_eq!(result, Err(Fault::Refused));
+                assert_eq!(owner.confirmed(), Some(s.applied));
+                3
+            }
+            _ => {
+                assert!(result.is_err());
+                assert_eq!(owner.confirmed(), None);
+                assert_eq!(owner.tick(&view, s), Err(Fault::RecoveryRequired));
+                if fault == 7 {
+                    3
+                } else {
+                    fault
+                }
+            }
+        };
+        let mut sequence = [
+            (13, 10, 3),
+            (14, 5, 1),
+            (13, 11, 4),
+            (13, 10, 3),
+            (19, 10, 0),
+        ];
+        if fault == 6 {
+            sequence[2] = sequence[3];
+        }
+        assert_eq!(io.published_lpq, sequence[..expected]);
+    }
+}
+
+#[test]
+fn sxm2_claim_excludes_ordinary_writers_and_keeps_timeout_scopes() {
+    use crate::gpu::gv100_sxm2::transition::Reply;
+    for (unit, class, get, bytes, scope) in [
+        (13, 5, true, 0x110, FixedSurface::ClkVfPointStatus),
+        (14, 0x12, false, 0x50, FixedSurface::VoltRailSet),
+        (20, 0x22, false, 0x20, FixedSurface::ThermDeviceSet),
+        (20, 0x23, false, 0x30, FixedSurface::ThermChannelSet),
+    ] {
+        let (mut io, mut t) = ready();
+        let id = t.claim_sxm2().unwrap();
+        assert!(t.claim_sxm2().is_none());
+        assert_eq!(
+            t.try_acquire_fixed_surface(&mut io, scope),
+            Err(INVALID_STATE)
+        );
+        assert_eq!(t.try_acquire_voltage_set(&mut io), Err(INVALID_STATE));
+        let mut rpc = pmu_volt::build_unit_boardobjgrp_rpc(unit, class, get);
+        assert_eq!(t.execute(&mut io, &mut rpc), Err(INVALID_STATE));
+        assert!(io.published_lpq.is_empty());
+        assert!(t.owns_sxm2(id));
+        io.checks.push(TIMEOUT.0);
+        assert_eq!(t.sxm2_command(&mut io, &mut rpc, bytes), Reply::Uncertain);
+        assert_eq!(t.fixed_surface_owner(scope), Some(1));
+        assert!(!t.owns_sxm2(id));
+        assert_eq!(io.published_lpq.len(), 1);
+    }
+}
+
+#[test]
+fn sxm2_perf_requires_private_retirement_without_mutating_the_payload() {
+    let (mut io, mut t, mut rpc) = perf_fixture();
+    let free = command_free(&t);
+    assert_eq!(t.execute(&mut io, &mut rpc), Err(NOT_SUPPORTED));
+    assert!(!t.last_execute_published());
+    rpc[4] = 0;
+    let mut posted = rpc;
+    posted[4] = STATUS_PRESET;
+    assert!(t.notify_sxm2_perf(&mut io, &mut rpc));
+    assert_eq!(rpc, posted);
+    assert_eq!(command_free(&t), free);
+    assert_eq!(io.published_lpq, [(0x13, 10, 0)]);
+    assert!(io.trace.contains(&format!(
+        "l:{:x}+10",
+        SURFACE + u64::from(LPQ_OFFSET + REQUEST_OFFSET)
+    )));
+    for at in 0..16 {
+        let (mut io, mut t, mut rpc) = perf_fixture();
+        rpc[at] ^= 1;
+        assert!(!t.notify_sxm2_perf(&mut io, &mut rpc));
+        assert!(io.published_lpq.is_empty());
+    }
+}
+
+#[test]
+fn sxm2_perf_rejects_bad_headers_framing_copy_and_retirement_errors() {
+    for fault in 0..=23 {
+        let (mut io, mut t, mut rpc) = perf_fixture();
+        match fault {
+            0..=12 => io.perf_header.as_mut().unwrap()[fault] ^= 1,
+            13 => io.perf_header.as_mut().unwrap()[4] = STATUS_PRESET,
+            14 => io.replies[0].2 += 1,
+            15 => io.replies[0].5 = 1,
+            16 => io.reply_sequence = Some(2),
+            17 => io.fail_reply_copy = true,
+            18 => io.fail_head_after_successful_copy = true,
+            19 => io.trailing = 1,
+            20 => io.replies[0].3 = 0,
+            21 => io.replies[0].3 = 2,
+            22 => io.replies[0].3 = 7,
+            _ => io.perf_header = None,
+        }
+        assert!(!t.notify_sxm2_perf(&mut io, &mut rpc), "fault {fault}");
+        assert!(t.last_execute_published());
+        assert_eq!(rpc[4], STATUS_PRESET);
+        assert_eq!(rpc[5], 0);
+    }
+}
+
+#[test]
+fn sxm2_perf_timeout_cannot_be_completed_by_a_late_or_truncated_reply() {
+    let (mut io, mut t, mut rpc) = perf_fixture();
+    let free = command_free(&t);
+    io.replies.clear();
+    assert!(!t.notify_sxm2_perf(&mut io, &mut rpc));
+    assert!(t.cancelled_offset(1).is_some());
+    rpc[4] = 0;
+    assert!(!t.notify_sxm2_perf(&mut io, &mut rpc));
+    assert_eq!(io.published_lpq.len(), 1);
+    let untouched = rpc;
+    enqueue_raw(&mut io, &message_element(15, 24, 17, 15, 4, 1, 3, 1, 0));
+    assert_eq!(t.receive(&mut io, &mut rpc), Err(NOT_SUPPORTED));
+    assert!(t.cancelled_offset(1).is_some());
+    enqueue_raw(&mut io, &reply_message(1, (0, 0, 2, 3, 0, 0, 4)));
+    assert_eq!(t.receive(&mut io, &mut rpc), Ok(()));
+    assert_eq!(rpc, untouched);
+    assert!(!io.reply_copy_succeeded);
+    assert_eq!(command_free(&t), free);
 }
 
 #[test]
@@ -687,6 +1291,7 @@ fn a_reply_for_a_longer_request_is_refused_not_indexed() {
         sequence: 5,
         bytes: 0x18,
         done: false,
+        sxm2_header: None,
         reply_copy: ReplyCopy::None,
         fixed_surface: None,
         live_voltage_set: false,
@@ -1725,6 +2330,45 @@ fn enqueue_raw(model: &mut Model, raw: &[u8; MESSAGE_ELEMENT as usize]) {
     model.registers.insert(MSGQ_HEAD, (head + 1) % ELEMENTS);
 }
 
+#[test]
+fn sxm2_vote_is_queue_local_and_channel_events_fence_only_the_rail_path() {
+    let (model, mut t) = ready();
+    let mut io = EventModel::new(model);
+    let mut scratch = [0; 64];
+    assert_eq!(t.sxm2_ceiling_khz(), None);
+    for (n, khz) in [(1, 405_000u32), (2, u32::MAX)] {
+        let mut frame = message_element(19, 48, 44, 19, 0, 0, 0, n, 0);
+        frame[28..32].copy_from_slice(&khz.to_le_bytes());
+        frame[40..44].copy_from_slice(&1_230_000u32.to_le_bytes());
+        frame[14..16].fill(0);
+        let sum = frame[..48]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .fold(0u16, |acc, &w| acc.wrapping_add(u16::from_le_bytes(w)));
+        frame[14..16].copy_from_slice(&sum.wrapping_neg().to_le_bytes());
+        enqueue_raw(&mut io.inner, &frame);
+        t.receive(&mut io, &mut scratch).unwrap();
+        assert_eq!(t.sxm2_ceiling_khz(), Some(khz.min(1_230_000)));
+    }
+    enqueue_raw(
+        &mut io.inner,
+        &message_element(17, 24, 20, 17, 1, 0, 0, 3, 0),
+    );
+    t.receive(&mut io, &mut scratch).unwrap();
+    assert!(t.is_ready() && !t.has_failed() && !t.sxm2_available());
+    assert_eq!(t.sxm2_ceiling_khz(), None);
+    assert!(io.inner.published_lpq.is_empty());
+    assert_eq!(io.events.len(), 3);
+    t.shut_down();
+    let mut model = Model::new(0);
+    model.surface[MSGQ_OFFSET as usize..][..MESSAGE_ELEMENT as usize]
+        .copy_from_slice(&init_message(&BTreeMap::new()));
+    assert_eq!(t.receive_init(&mut model), Ok(NvStatus::OK));
+    assert!(t.sxm2_available());
+    assert_eq!(t.sxm2_ceiling_khz(), None);
+}
+
 fn arm_active_lpq_pending(io: &mut EventModel, transport: &mut Transport, fw_status: u8) {
     let Allocation::Allocated { offset } = transport.memory.as_mut().unwrap().allocate(0x40) else {
         panic!("expected command memory allocation");
@@ -1742,6 +2386,7 @@ fn arm_active_lpq_pending(io: &mut EventModel, transport: &mut Transport, fw_sta
         sequence: 1,
         bytes: 0x18,
         done: false,
+        sxm2_header: None,
         reply_copy: ReplyCopy::None,
         fixed_surface: None,
         live_voltage_set: false,

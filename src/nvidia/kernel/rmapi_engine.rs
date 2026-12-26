@@ -12056,6 +12056,16 @@ impl LiveEnginePool {
         self.engines.iter().any(|engine| Self::retains_recovery(engine, gpu_id))
     }
 
+    /// SD-271: the final factory return runs after run_runtime_hold has
+    /// retired the engine. A retained or quarantined mapping is still busy.
+    #[cfg(not(nv_rs_edu_guest))]
+    pub(crate) fn sxm2_bar1_idle(&self, gpu: u32, retired: bool) -> bool {
+        !self.has_retained_recovery(gpu) && match self.by_gpu(gpu) {
+            Some(engine) => !retired && !engine.has_bar1_pinned_vram(),
+            None => retired,
+        }
+    }
+
     #[cfg(not(nv_rs_edu_guest))]
     #[inline(never)]
     pub(crate) fn retry_retained_recovery(&mut self, gpu_id: u32, pci: *mut c_void, generation: u64) -> bool {
@@ -27502,6 +27512,8 @@ mod tests {
             Ok(())
         );
         pool.engines[0].pci_generation = 1;
+        assert!(pool.sxm2_bar1_idle(GPU_A, false));
+        assert!(!pool.sxm2_bar1_idle(GPU_A, true));
         let cookie1 = pool
             .by_gpu_mut(GPU_A)
             .unwrap()
@@ -27520,7 +27532,9 @@ mod tests {
 
         // 2. Deactivation while NVKMS still holds `cookie1` and `cookie2` MUST NOT report clean,
         //    MUST keep the span & hardware PDE intact, and MUST block reactivation (`-EBUSY`).
+        assert!(!pool.sxm2_bar1_idle(GPU_A, false));
         assert!(!pool.deactivate_gpu(GPU_A));
+        assert!(!pool.sxm2_bar1_idle(GPU_A, true));
         assert!(pool.has_retained_recovery(GPU_A));
         assert!(Engine::has_bar1_pinned_vram(&pool, GPU_A));
         assert_eq!(pool.engines[0].dyn_bar1.alloc.active_span_count(), 1);
@@ -27562,6 +27576,7 @@ mod tests {
 
         // 5. While hardware TLB invalidation fails, retirement retry keeps `pending_unmap_ops`
         //    and VRAM pinned.
+        assert!(!pool.sxm2_bar1_idle(GPU_A, true));
         mock.with(|m| m.fail_tlb_flush = true);
         assert!(!pool.retry_retained_recovery(GPU_A, mock.pci(), 1));
         assert_eq!(pool.engines[0].dyn_bar1.pending_unmap_ops.len(), 1);
@@ -27578,6 +27593,8 @@ mod tests {
         );
         assert!(!pool.has_retained_recovery(GPU_A));
         assert!(!Engine::has_bar1_pinned_vram(&pool, GPU_A));
+        assert!(pool.sxm2_bar1_idle(GPU_A, true));
+        assert!(!pool.sxm2_bar1_idle(GPU_A, false));
         assert_eq!(pool.engines[0].gpu_id, 0);
         assert_eq!(
             pool.activate(

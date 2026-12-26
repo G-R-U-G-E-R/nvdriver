@@ -564,6 +564,8 @@ impl PowerPolicyState {
 ///   ([`Self::tick_without_reading`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PowerCapGovernor {
+    /// A zero readback vote is a real cap, unlike the constructor sentinel.
+    zero_vote: bool,
     max_tdp_mw: u32,
     floor_ndiv: u16,
     closed_loop_cap: u16,
@@ -596,6 +598,7 @@ impl PowerCapGovernor {
 
     pub const fn new(max_tdp_mw: u32, floor_ndiv: u16, initial_ndiv: u16) -> Self {
         Self {
+            zero_vote: false,
             max_tdp_mw,
             floor_ndiv,
             closed_loop_cap: initial_ndiv,
@@ -725,11 +728,12 @@ impl PowerCapGovernor {
     fn next_cap(&mut self, limit_mw: u32, target_ndiv: u16, hw_power_mw: Option<u32>) -> u16 {
         let late_raise = core::mem::take(&mut self.late_raise);
         if target_ndiv <= self.floor_ndiv || limit_mw == 0 {
+            self.zero_vote = false;
             self.closed_loop_cap = target_ndiv;
             return target_ndiv;
         }
         if let Some(mw) = hw_power_mw {
-            if self.closed_loop_cap == 0 || self.closed_loop_cap > target_ndiv {
+            if self.needs_seed() || self.closed_loop_cap > target_ndiv {
                 self.closed_loop_cap = target_ndiv;
             }
             if mw > limit_mw {
@@ -749,9 +753,11 @@ impl PowerCapGovernor {
                 };
                 self.closed_loop_cap = self.closed_loop_cap.saturating_add(step).min(target_ndiv);
             }
+            self.zero_vote &= self.closed_loop_cap == 0;
             return self.closed_loop_cap;
         }
         // Open-loop fallback when no live I2C/PMU power sensor is present.
+        self.zero_vote = false;
         self.closed_loop_cap = self
             .limit_estimate(limit_mw, target_ndiv)
             .unwrap_or(target_ndiv);
@@ -774,11 +780,39 @@ impl PowerCapGovernor {
         Some(cap.clamp(self.floor_ndiv, target_ndiv))
     }
 
+    const fn needs_seed(&self) -> bool {
+        self.closed_loop_cap == 0 && !self.zero_vote
+    }
+
+    /// One fresh sample with an independently observed clock. A lower firmware
+    /// or VF ceiling can leave the vote far above the actual frequency. If we
+    /// are over budget, step down from the lower of the two, never below the
+    /// floor supplied by the clock owner. A zero target still disables boost.
+    pub fn tick_with_readback(
+        &mut self,
+        limit_mw: u32,
+        target_ndiv: u16,
+        applied_ndiv: u16,
+        measured_mw: u32,
+    ) -> u16 {
+        if measured_mw > limit_mw && limit_mw != 0 {
+            if self.needs_seed() {
+                self.closed_loop_cap = target_ndiv;
+            }
+            self.clamp_closed_loop_cap(applied_ndiv.max(self.floor_ndiv));
+            self.zero_vote = self.closed_loop_cap == 0;
+        }
+        let cap = self.tick(limit_mw, target_ndiv, Some(measured_mw));
+        // The downstep itself can also reach zero from a positive readback.
+        self.zero_vote = cap == 0 && target_ndiv != 0 && limit_mw != 0;
+        cap
+    }
+
     /// The highest clock that a wake or a thermal restoration may set before the next [`Self::tick`]:
     /// the cap (or the lower estimate of a tick without a reading), or `u16::MAX` without a power limit or before the
     /// first cap.
     pub const fn ceiling(&self, limit_mw: u32) -> u16 {
-        if limit_mw != 0 && self.closed_loop_cap > 0 {
+        if limit_mw != 0 && !self.needs_seed() {
             if self.limit_cap < self.closed_loop_cap {
                 self.limit_cap
             } else {
@@ -1392,6 +1426,63 @@ mod tests {
             80
         );
         assert_eq!(inverted.compute_pwm_hi(50), 540);
+    }
+
+    #[test]
+    fn zero_readback_holds_then_recovers_one_step_at_a_time() {
+        for observed in [0, 3] {
+            let mut gov = PowerCapGovernor::new(300_000, 0, 172);
+            assert_eq!(gov.tick_with_readback(100_000, 172, observed, 125_754), 0);
+            assert_eq!(gov.tick_with_readback(100_000, 172, 0, 95_000), 0);
+            assert_eq!(gov.tick_with_readback(100_000, 172, 0, 90_000), 0);
+            assert_eq!(gov.tick_with_readback(100_000, 172, 0, 70_000), 2);
+            assert_eq!(gov.tick_with_readback(100_000, 172, 2, 0), 8);
+            assert_eq!(gov.tick_with_readback(100_000, 172, 0, 120_000), 0);
+            assert_eq!(gov.tick_with_readback(0, 172, 0, 95_000), 172);
+            assert_eq!(gov.tick_with_readback(100_000, 172, 0, 120_000), 0);
+            assert_eq!(gov.tick_with_readback(100_000, 0, 0, 95_000), 0);
+            assert_eq!(gov.tick_with_readback(100_000, 172, 0, 95_000), 172);
+        }
+    }
+
+    #[test]
+    fn over_budget_zero_readback_cannot_reseed_a_high_vote() {
+        for initial in [0, 172] {
+            let mut gov = PowerCapGovernor::new(300_000, 0, initial);
+            for _ in 0..2 {
+                assert_eq!(gov.tick_with_readback(100_000, 172, 0, 125_754), 0);
+                assert_eq!(gov.ceiling(100_000), 0);
+                assert_eq!(gov.skip_read(100_000, 172, true), 0);
+                assert_eq!(gov.tick(300_000, 172, None), 0);
+                assert_eq!(gov.ceiling(0), u16::MAX);
+            }
+            let mut positive = PowerCapGovernor::new(300_000, 18, initial);
+            assert_eq!(positive.tick_with_readback(100_000, 172, 0, 125_754), 18);
+            assert_eq!(positive.tick_with_readback(100_000, 0, 0, 125_754), 0);
+        }
+    }
+
+    #[test]
+    fn power_cap_governor_uses_actual_clock_and_respects_the_owner_floor() {
+        // [Replacement hardware] 03:00.0 on d086457: FP16 averaged 125754 mW with
+        // a 100 W request, 555 MHz observed, boost disabled. Readback alone
+        // cannot enforce that limit when the clock owner cannot go lower.
+        let mut boot = PowerCapGovernor::new(300_000, 74, 172);
+        assert_eq!(boot.tick_with_readback(100_000, 0, 74, 125_754), 0);
+        assert_eq!(boot.tick_with_readback(100_000, 74, 74, 125_754), 74);
+        assert_eq!(boot.tick_with_readback(100_000, 172, 74, 125_754), 74);
+
+        // [A] A different clock owner with a validated lower P0 floor can
+        // react on the first sample, even with an outstanding 1290 MHz vote.
+        let mut native = PowerCapGovernor::new(300_000, 18, 172);
+        assert_eq!(native.tick_with_readback(100_000, 172, 74, 125_754), 68);
+        assert_eq!(native.tick_with_readback(100_000, 172, 74, 125_754), 62);
+        assert_eq!(native.tick_with_readback(100_000, 172, 62, 95_000), 62);
+        assert_eq!(native.tick_with_readback(300_000, 172, 62, 95_000), 68);
+        assert_eq!(native.tick_with_readback(100_000, 172, 19, 125_754), 18);
+        assert_eq!(native.tick_with_readback(0, 172, 18, 125_754), 172);
+        assert_eq!(native.tick_with_readback(100_000, 0, 74, 125_754), 0);
+        assert_eq!(native.tick_with_readback(100_000, 172, 74, 125_754), 68);
     }
 
     #[test]

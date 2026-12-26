@@ -4,6 +4,8 @@
 use crate::le::{get, idx, set};
 
 use super::gv100_pmu_tables::{contiguous_count, pmu_rom_offset};
+use super::hbm_clock::{is_bus_error, HbmCoeff, MAX_SAFE_NDIV, STOCK_V100_NDIV};
+use super::pmu_clk_vf_status::ClkVfPoint;
 use super::pmu_pmgr::write_boardobjgrp_e32_header;
 use super::pmu_surface_size::GV100_SUPER_SURFACE_BYTES;
 use super::rom_bit::{self, BitClockPtrs, BitTokenId};
@@ -83,6 +85,125 @@ const VF_PROGRAM_DOMAINS: [usize; VF_PROGRAM_COUNT] = [0, 2, 7, 7, 7]; // GPC, M
 const VF_COUNT: usize = GPC_VF_POINTS + VF_PROGRAM_COUNT - 1;
 const LUT_MIN_UV: u32 = 450_000;
 const LUT_STEP_UV: u32 = 6_250;
+const SXM2_DISPLAY_MHZ: [u32; 3] = [810, 1080, 1325];
+
+/// Host-side plan for the two SXM2 ROM layouts observed in #573. A plan is
+/// not a voltage request or permission to write a PLL. The kernel still needs
+/// to verify VFE inputs, freshness, lock and ECC for the individual device.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Sxm2HbmLayout {
+    factory: HbmCoeff,
+    target: HbmCoeff,
+    tuning: bool,
+}
+
+impl Sxm2HbmLayout {
+    // SD-271: ordered by the MCLK program, never by the DISP frequencies.
+    const STEPS: [u8; 5] = [70, 74, 78, 80, MAX_SAFE_NDIV];
+
+    pub(super) fn is_step(ndiv: u8) -> bool {
+        Self::STEPS.contains(&ndiv)
+    }
+
+    pub(super) fn for_tuning(mut self) -> Option<Self> {
+        if !Self::is_step(self.target.ndiv()) {
+            return None;
+        }
+        self.tuning = true;
+        Some(self)
+    }
+
+    pub fn tuning(self) -> bool {
+        self.tuning
+    }
+
+    fn extra(self) -> impl Iterator<Item = HbmCoeff> {
+        Self::STEPS
+            .into_iter()
+            .filter(move |&n| n == self.target.ndiv() || (self.tuning && n < self.target.ndiv()))
+            .map(move |n| self.factory.with_ndiv(n))
+    }
+
+    pub fn next_step(self, current: HbmCoeff) -> Option<HbmCoeff> {
+        if !self.tuning || !self.accepts(current) {
+            return None;
+        }
+        self.extra().find(|c| c.ndiv() > current.ndiv())
+    }
+
+    pub(super) fn accepts_report(self, khz: u32) -> bool {
+        self.extra().any(|c| c.khz() / 1000 * 1000 == khz)
+    }
+
+    pub fn target(self) -> HbmCoeff {
+        self.target
+    }
+
+    pub fn factory(self) -> HbmCoeff {
+        self.factory
+    }
+
+    pub fn accepts(self, memory: HbmCoeff) -> bool {
+        memory == self.factory || self.extra().any(|c| c == memory)
+    }
+
+    pub(super) fn write_vf_header(self, out: &mut [u8]) {
+        vf_header(out, self.point_count());
+    }
+
+    pub fn target_khz(self) -> u32 {
+        self.target.khz()
+    }
+
+    /// Inclusive ranges in the VF table. The additional memory row precedes
+    /// all three DISP rows. It cannot be inferred by looking for a MHz value.
+    pub fn mclk_slots(self) -> core::ops::RangeInclusive<usize> {
+        GPC_VF_POINTS..=GPC_VF_POINTS + self.extra().count()
+    }
+
+    pub fn point_count(self) -> usize {
+        VF_COUNT + self.extra().count()
+    }
+
+    /// Evaluate only already-decoded, generation-matched fixed-domain rows.
+    /// The caller must pass the full ordered suffix after GPC, including the
+    /// three display points. Only the first DISP program is active in P0.
+    pub fn fixed_floor_uv(
+        self,
+        rows: &[ClkVfPoint],
+        active: HbmCoeff,
+        measured_rail_uv: u32,
+    ) -> Option<u32> {
+        if rows.len() != self.point_count() - GPC_VF_POINTS
+            || !(super::pmu_volt::PMU_LIVE_VOLT_MIN_UV..=super::pmu_volt::MAX_SAFE_VOLT_UV)
+                .contains(&measured_rail_uv)
+            || !self.accepts(active)
+        {
+            return None;
+        }
+        let (memory, display) = rows.split_at(self.mclk_slots().count());
+        if memory[0].freq_mhz != self.factory.khz() / 1000
+            || memory.last()?.freq_mhz != self.target_khz() / 1000
+            || !display.iter().map(|p| p.freq_mhz).eq(SXM2_DISPLAY_MHZ)
+            || rows
+                .iter()
+                .any(|p| !(LUT_MIN_UV..=super::pmu_volt::MAX_SAFE_VOLT_UV).contains(&p.volt_uv))
+        {
+            return None;
+        }
+        let mut floor = memory[0].volt_uv.max(display[0].volt_uv);
+        for (i, coeff) in self.extra().enumerate() {
+            let candidate = memory[i + 1];
+            if candidate.freq_mhz != coeff.khz() / 1000 || candidate.volt_uv < memory[i].volt_uv {
+                return None;
+            }
+            if coeff == active {
+                floor = floor.max(candidate.volt_uv);
+            }
+        }
+        (floor <= measured_rail_uv).then_some(floor)
+    }
+}
 
 const DOMAIN_COUNT: u8 = DOMAIN_META.len() as u8;
 const PROG_COUNT: u8 = 23;
@@ -148,10 +269,72 @@ pub struct ClkTables<'a> {
     naflls: Table<'a>,
     adcs: Table<'a>,
     controllers: Table<'a>,
+    legacy_g503_controller: bool,
     vf_programs: [u8; VF_PROGRAM_COUNT],
 }
 
 impl<'a> ClkTables<'a> {
+    pub(super) fn sxm2_gpc_program(&self) -> Option<usize> {
+        let index = self.gpc_program();
+        let mut seen = 0u8;
+        for slave in prog_slaves(self.progs.row(index)) {
+            match slave[0] {
+                0xff => continue,
+                id @ (1 | 3 | 5) if seen & (1 << id) == 0 => seen |= 1 << id,
+                _ => return None,
+            }
+        }
+        (seen == 0b10_1010).then_some(index)
+    }
+
+    /// Select a layout only for the observed memory master and program 3,
+    /// not for a display program with a matching frequency. No SET is issued.
+    pub fn sxm2_hbm_layout(&self, factory: HbmCoeff, requested: u8) -> Option<Sxm2HbmLayout> {
+        if is_bus_error(factory.0)
+            || (factory.ndiv(), factory.mdiv(), factory.pldiv()) != (STOCK_V100_NDIV, 2, 1)
+            || (!matches!(requested, 0 | STOCK_V100_NDIV) && !Sxm2HbmLayout::is_step(requested))
+            || !idx::eq(&self.vf_programs[1..], &[3, 0, 1, 2])
+        {
+            return None;
+        }
+        let mclk = self.progs.row(3);
+        if mclk[0] >> 7 != 1
+            || mclk[PROG_VF_OFFSET] != 0x29
+            || u32::from(get::u16(mclk, 1)?) != factory.khz() / 1000
+        {
+            return None;
+        }
+        for (program, mhz) in SXM2_DISPLAY_MHZ.into_iter().enumerate() {
+            if u32::from(get::u16(self.progs.row(program), 1)?) != mhz {
+                return None;
+            }
+        }
+        Some(Sxm2HbmLayout {
+            factory,
+            target: factory.with_ndiv(requested.max(STOCK_V100_NDIV)),
+            tuning: false,
+        })
+    }
+
+    /// `_nv037435rm` expands BIT 'i' before `_nv060089rm` splits board
+    /// and SKU into separate strings. `_nv060129rm` uses a strict upper
+    /// changelist bound, not a test of the amount of installed HBM.
+    fn legacy_g503(rom: &[u8], bit: u32) -> Option<bool> {
+        let Some(token) = rom_bit::find_bit_token(rom, bit, BitTokenId::InternalUse).ok()? else {
+            return Some(false);
+        };
+        if token.data_version != 2 || token.data_size != 0x60 {
+            return Some(false);
+        }
+        let data = rom.get(token.data_ptr as usize..)?.get(..0x60)?;
+        let sku = &data[0x38..0x3c];
+        Some(
+            idx::eq(&data[0x34..0x38], b"G503")
+                && (idx::eq(sku, b"0201") || idx::eq(sku, b"0202"))
+                && get::u32(data, 7)? < 0x0159_cecb,
+        )
+    }
+
     /// Table pointers above the legacy image length (`base`) are adjusted by `expansion`.
     pub fn parse(rom: &'a [u8], bit: u32, base: u32, expansion: u32) -> Option<Self> {
         if !rom_bit::is_valid_bit_header_at(rom, bit as usize) {
@@ -182,6 +365,7 @@ impl<'a> ClkTables<'a> {
             naflls: table(nafll_table_ptr, [6, 15], NAFLL_COUNT, true)?,
             adcs: table(adc_table_ptr, [9, 3], ADC_COUNT, true)?,
             controllers: table(freq_controller_table_ptr, [7, 42], NAFLL_COUNT, true)?,
+            legacy_g503_controller: Self::legacy_g503(rom, bit)?,
             vf_programs: [0; VF_PROGRAM_COUNT],
         };
         tables.validate()?;
@@ -274,6 +458,28 @@ impl<'a> ClkTables<'a> {
         out: &mut [u8],
         adc_calibration: Option<&[(u8, i8, i8); ADC_COUNT]>,
     ) -> Option<()> {
+        self.encode_layout(group, out, adc_calibration, None)
+    }
+
+    pub(super) fn encode_layout(
+        &self,
+        group: ClkGroup,
+        out: &mut [u8],
+        adc_calibration: Option<&[(u8, i8, i8); ADC_COUNT]>,
+        layout: Option<Sxm2HbmLayout>,
+    ) -> Option<()> {
+        let extra = layout.filter(|l| l.factory != l.target);
+        if let Some(l) = extra {
+            let checked = self.sxm2_hbm_layout(l.factory, l.target.ndiv())?;
+            if (if l.tuning {
+                checked.for_tuning()?
+            } else {
+                checked
+            }) != l
+            {
+                return None;
+            }
+        }
         let out = out.get_mut(..group.set_window().len)?;
         let calibration = if group == ClkGroup::Adc {
             let pairs = adc_calibration?;
@@ -291,10 +497,10 @@ impl<'a> ClkTables<'a> {
         idx::zero(out);
         match group {
             ClkGroup::Domain => self.encode_domains(out),
-            ClkGroup::Prog => self.encode_progs(out),
+            ClkGroup::Prog => self.encode_progs(out, extra),
             ClkGroup::Adc => self.encode_adcs(out, calibration?),
             ClkGroup::Nafll => self.encode_naflls(out),
-            ClkGroup::VfPoint => self.encode_vf_points(out),
+            ClkGroup::VfPoint => self.encode_vf_points(out, extra),
             ClkGroup::FreqController => self.encode_controllers(out),
         }
         Some(())
@@ -391,7 +597,7 @@ impl<'a> ClkTables<'a> {
         }
     }
 
-    fn encode_progs(&self, out: &mut [u8]) {
+    fn encode_progs(&self, out: &mut [u8], extra: Option<Sxm2HbmLayout>) {
         write_clk_header(out, ClkGroup::Prog, 2, 0xff, PROG_COUNT);
         out[0x28] = PROG_SLAVE_COUNT as u8;
         out[0x29] = 1;
@@ -426,7 +632,15 @@ impl<'a> ClkTables<'a> {
         let mut first = 0;
         for (i, &program) in self.vf_programs.iter().enumerate() {
             let entry = clk_entry(out, PROG_SET, usize::from(program));
-            let end = first + if i == 0 { GPC_VF_POINTS } else { 1 };
+            let mut end = first + if i == 0 { GPC_VF_POINTS } else { 1 };
+            // SD-273: extend program 3 only. Subsequent DISP ranges follow
+            // its inclusive end even when one has the same MHz as MCLK.
+            if i == 1
+                && let Some(l) = extra
+            {
+                set::u16(entry, 8, (l.target_khz() / 1000) as u16);
+                end += l.extra().count();
+            }
             set::u16(entry, 0x10, first as u16);
             set::u16(entry, 0x12, (end - 1) as u16);
             first = end;
@@ -507,20 +721,32 @@ impl<'a> ClkTables<'a> {
         }
     }
 
-    fn encode_vf_points(&self, out: &mut [u8]) {
-        write_clk_header(out, ClkGroup::VfPoint, 5, 0xff, VF_COUNT as u8);
+    fn encode_vf_points(&self, out: &mut [u8], extra: Option<Sxm2HbmLayout>) {
+        vf_header(out, extra.map_or(VF_COUNT, Sxm2HbmLayout::point_count));
         for i in 0..GPC_VF_POINTS {
             let entry = clk_entry(out, VF_SET, i);
             entry[0] = 3;
             set::u32(entry, 8, LUT_MIN_UV + i as u32 * LUT_STEP_UV);
         }
-        for (i, &program) in self.vf_programs[1..].iter().enumerate() {
-            let entry = clk_entry(out, VF_SET, GPC_VF_POINTS + i);
+        let mut slot = GPC_VF_POINTS;
+        for &program in &self.vf_programs[1..] {
+            let entry = clk_entry(out, VF_SET, slot);
             entry[0] = 2;
             idx::copy(
                 &mut entry[6..8],
                 &self.progs.row(usize::from(program))[1..3],
             );
+            slot += 1;
+            if program == 3
+                && let Some(l) = extra
+            {
+                for coeff in l.extra() {
+                    let entry = clk_entry(out, VF_SET, slot);
+                    entry[0] = 2;
+                    set::u16(entry, 6, (coeff.khz() / 1000) as u16);
+                    slot += 1;
+                }
+            }
         }
     }
 
@@ -541,6 +767,13 @@ impl<'a> ClkTables<'a> {
             set::u32(entry, 8, DOMAIN_META[row[1] as usize].1);
             idx::copy(&mut entry[0x0c..0x14], &row[26..34]);
             idx::copy(&mut entry[0x24..0x38], &row[6..26]);
+            // `_nv020377rm` adjusts only these three type-1 coefficients.
+            // validate_controllers has already checked every active type.
+            if self.legacy_g503_controller {
+                set::u32(entry, 0x24, 0x0010_d000);
+                set::u32(entry, 0x30, (-31_250i32) as u32);
+                set::u32(entry, 0x34, 31_250);
+            }
             entry[0x38] = row[4];
             entry[0x39] = row[5] & 1;
             entry[0x3a] = row[38];
@@ -553,6 +786,10 @@ impl<'a> ClkTables<'a> {
 
 fn prog_source(row: &[u8]) -> u8 {
     (row[0] >> 4) & 7
+}
+
+fn vf_header(out: &mut [u8], count: usize) {
+    write_clk_header(out, ClkGroup::VfPoint, 5, 0xff, count as u8);
 }
 
 fn write_clk_header(out: &mut [u8], group: ClkGroup, kind: u8, tag: u8, count: u8) -> u32 {

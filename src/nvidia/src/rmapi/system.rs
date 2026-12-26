@@ -215,6 +215,12 @@ impl GpuTable {
         };
         Ok(())
     }
+    /// SD-271: an open peer can also originate traffic through NVLink.
+    pub fn all_clients_closed(&self) -> bool {
+        self.gpus.iter().flatten().all(|gpu| gpu.opens == 0)
+            && self.kernel_clients.iter().all(|&count| count == 0)
+    }
+
     /// `pGpu->externalKernelClientCount` of `gpu_id`; 0 for a GPU that is not in the table.
     pub fn external_kernel_clients(&self, gpu_id: u32) -> u32 {
         self.gpus

@@ -11,7 +11,7 @@
 //! * Ring 1: the 64-byte records of the performance monitor (unit 0x11).
 //!
 //! The RM reads the rings only when a client asks for samples (`_nv052317rm`, `_nv052318rm`). This
-//! driver has no such reader and starts neither writer (stock divergence SD-213).
+//! driver has no such reader. Only the opt-in PG503 policy owner starts the first writer (SD-213).
 use super::pmu_ls_start::DMA_INDEX_VIRTUAL;
 use crate::le::idx;
 

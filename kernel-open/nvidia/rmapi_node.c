@@ -11748,6 +11748,20 @@ static DEFINE_MUTEX(nv_rs_rmapi_io_lock);
 static LIST_HEAD(nv_rs_rmapi_io_files);
 static u8 nv_rs_rmapi_io_paused[NV_RS_RMAPI_MAX_GPUS];
 #define NV_RS_IO_PAUSED 1 /* an access waits */
+/* SD-271: the caller holds the RM node mutex, excluding new GPU files.
+ * A VMA can outlive close(2); reject even an unrelated mapped peer. */
+bool nv_rs_sxm2_io_idle(void);
+bool nv_rs_sxm2_io_idle(void)
+{
+    bool idle;
+
+    lockdep_assert_held(&nv_rs_rmapi_lock);
+    if (!mutex_trylock(&nv_rs_rmapi_io_lock))
+        return false;
+    idle = list_empty(&nv_rs_rmapi_io_files);
+    mutex_unlock(&nv_rs_rmapi_io_lock);
+    return idle;
+}
 #define NV_RS_IO_GONE 2 /* it ends with SIGBUS: the GPU is off and the program's state given up */
 
 static int nv_rs_rmapi_release(struct inode *inode, struct file *file)
