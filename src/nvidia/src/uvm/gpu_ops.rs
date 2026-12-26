@@ -543,10 +543,10 @@ fn nvlink_status(
     subdevice: u32,
     buffer: &mut [u8; NVLINK_STATUS_SIZE],
 ) -> Result<NvStatus, Unavailable> {
-    buffer.fill(0);
+    crate::le::idx::zero(buffer);
     let result = api.control(client, subdevice, 0x2080_3002, buffer)?;
     if result == status::NOT_SUPPORTED {
-        buffer.fill(0);
+        crate::le::idx::zero(buffer);
         return Ok(status::OK);
     }
     Ok(result)
@@ -563,7 +563,7 @@ fn info_entry(
     block: &mut [u8],
     index: u32,
 ) -> Result<(NvStatus, u32), Unavailable> {
-    block.fill(0);
+    crate::le::idx::zero(block);
     block[0..4].copy_from_slice(&1u32.to_le_bytes());
     block[4..8].copy_from_slice(&index.to_le_bytes());
     let result = api.control(client, subdevice, command, block)?;

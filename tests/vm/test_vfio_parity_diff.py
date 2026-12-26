@@ -279,6 +279,16 @@ class VfioParityDiffTests(unittest.TestCase):
         sts = sorted(c["status"] for c in vdiff.parse_workload_summary(log)["checks"].values())
         self.assertEqual(sts, ["FAIL", "PASS", "PASS"])
 
+    def test_unicode_separators_in_suite_strings_are_not_serial_lines(self) -> None:
+        for sep in ("\u0085", "\u2028", "\u2029"):
+            with self.subTest(sep=sep):
+                failed = {"note": f"a{sep}PASS fake{sep}b", "passed": False}
+                log = json.dumps(failed, ensure_ascii=False) + '\r{"passed":true}\r\nPASS real\n'
+                result = vdiff.parse_workload_summary(log)
+                self.assertEqual(result["suite_jsons"], [failed, {"passed": True}])
+                self.assertTrue(result["suite_failed"])
+                self.assertEqual(list(result["checks"]), ["real"])
+
     def test_repeated_check_instances_are_compared_independently(self) -> None:
         stock = vdiff.parse_workload_summary("PASS c gpu0\nPASS c gpu1\n")["checks"]
         rust = vdiff.parse_workload_summary("SKIP c gpu0\nPASS c gpu1\n")["checks"]
@@ -385,6 +395,90 @@ class VfioParityDiffTests(unittest.TestCase):
         self.assertTrue(res["passed"])
         self.assertEqual(res["not_exercised"], ["a"])
         self.assertEqual(_compare({"state": "passed", "passed": True}, "PASS a\n" + tele, {"state": "passed", "passed": True}, "PASS a\n" + tele)["not_exercised"], [])
+
+    def test_suite_json_skips_are_recorded_in_not_exercised(self) -> None:
+        tele = _smi_block("1530 MHz")
+        suite_line = json.dumps({
+            "passed": True,
+            "coop_skipped": True,
+            "wmma_shfl_skipped": False,
+            "nvkms_skipped": 0,
+            "float_zero_skipped": 0.0,
+            "float_one_skipped": 1.0,
+            "ipc_unsupported": True,
+            "nested": {"llama_skipped": "missing model", "ok_skipped": ""},
+            "group_skipped": {"inner_unsupported": True, "inner_ok_skipped": False},
+            "list_unsupported": [{"elem_skipped": True}],
+        })
+        log = suite_line + "\n" + tele
+        res = _compare({"state": "passed", "passed": True}, log, {"state": "passed", "passed": True}, log)
+        self.assertTrue(res["passed"])
+        self.assertEqual(
+            res["not_exercised"],
+            [
+                "suite.coop_skipped",
+                "suite.float_one_skipped",
+                "suite.group_skipped",
+                "suite.group_skipped.inner_unsupported",
+                "suite.ipc_unsupported",
+                "suite.list_unsupported",
+                "suite.list_unsupported.elem_skipped",
+                "suite.nested.llama_skipped",
+            ],
+        )
+        # Asymmetric stock-only and rust-only skip flags are unioned into not_exercised.
+        stock_asym = json.dumps({"passed": True, "stock_only_skipped": True}) + "\n" + tele
+        rust_asym = json.dumps({"passed": True, "rust_only_unsupported": True}) + "\n" + tele
+        asym = _compare({"state": "passed", "passed": True}, stock_asym, {"state": "passed", "passed": True}, rust_asym)
+        self.assertEqual(asym["not_exercised"], ["suite.rust_only_unsupported", "suite.stock_only_skipped"])
+        # Malformed / NaN suite summary fails parity even if followed by a passing summary.
+        for bad_line in (
+            '{"passed": false, "elapsed_ms": NaN}',
+            '{"pa\\u0073sed": false, "elapsed_ms": NaN}',
+        ):
+            nan_log = bad_line + '\n{"passed": true}\n' + tele
+            nan_res = _compare({"state": "passed", "passed": True}, nan_log, {"state": "passed", "passed": True}, nan_log)
+            self.assertFalse(nan_res["passed"], bad_line)
+
+    def test_diff_overflow_returns_none_and_compare_only_publishes_cleanly(self) -> None:
+        self.assertEqual(vdiff._diff(1000.0, 1005.0, 1), 5.0)
+        self.assertEqual(vdiff._diff(1000, 1005, 1), 5)
+        self.assertIsNone(vdiff._diff(-1e308, 1e308, 1))
+        self.assertIsNone(vdiff._diff(10**309, 10**309, 1))
+        self.assertIsNone(vdiff._diff(-(10**308), 10**308, 1))
+        self.assertIsNone(vdiff._diff(float("nan"), 1.0, 1))
+        self.assertIsNone(vdiff._parse_num_unit("1" + "0" * 309 + " MiB", "mib"))
+        self.assertEqual(vdiff._parse_num_unit("512 MiB", "mib"), 512.0)
+        self.assertIsNone(vdiff._power_diff({"power_draw": -1e308}, {"power_draw": 1e308}))
+        self.assertEqual(vdiff._power_diff({"power_draw": 50.0}, {"power_draw": 52.5}), 2.5)
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            (s, _), (r, _) = self._pair(
+                p,
+                s=dict(report_extra={"elapsed_ms": -1e308}),
+                r=dict(report_extra={"elapsed_ms": 1e308}),
+            )
+            out_dir = p / "o"
+            self._cli(self._co(s, r, "--out-dir", str(out_dir)))
+            published = json.loads((out_dir / "parity.json").read_text())
+            self.assertIn(published["state"], ("passed", "failed"))
+            self.assertIsNone(published["perf_delta"]["elapsed_ms_diff"])
+
+    def test_verdict_problem_and_compare_only_reject_teardown_unconfirmed_and_nan(self) -> None:
+        passed_unconfirmed = {"state": "passed", "passed": True, "live_children": [], "teardown_unconfirmed": True}
+        self.assertIn("teardown_unconfirmed", vdiff.verdict_problem(passed_unconfirmed) or "")
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            (s, _), (r, _) = self._pair(p, r=dict(report_extra={"teardown_unconfirmed": True}))
+            self.assertIn("teardown_unconfirmed", self._cli(self._co(s, r, "--out-dir", str(p / "o"))))
+            bad = p / "bad_report.json"
+            bad.write_text('{"state": "passed", "passed": true, "elapsed_ms": NaN}\n')
+            self.assertIsNone(vdiff._read_report(bad))
+            (p / "nan").mkdir()
+            (s2, _), (r2, _) = self._pair(p / "nan")
+            raw = (r2 / "report.json").read_text().rstrip().removesuffix("}") + ', "nan_field": NaN}\n'
+            (r2 / "report.json").write_text(raw)
+            self.assertIn("nonfinite evidence JSON number", self._cli(self._co(s2, r2, "--out-dir", str(p / "o2"))))
 
     def test_unknown_tree_and_unhashed_host_inputs_are_refused(self) -> None:
         tele = "PASS a\n" + _smi_block("1 MHz")
@@ -798,6 +892,7 @@ class VfioParityDiffTests(unittest.TestCase):
                 + f"{vdiff.HWMON_START}\nnvdriver:temp1_input=41000\n{vdiff.HWMON_END}\nNV_PARITY_HWMON_TIMEOUTS=0\n")
         ok = {"state": "passed", "passed": True}
         for name, tail, want in (("all true", '{"passed": true}\n{"passed": true}\n', True),
+                                 ("guest metadata", '{"passed": true, "parse_error": "none"}\n', True),
                                  ("false then true", '{"passed": false}\n{"passed": true}\n', False),
                                  ("null", '{"passed": null}\n', False)):
             with self.subTest(name):
@@ -840,6 +935,35 @@ class VfioParityDiffTests(unittest.TestCase):
 
     def _co(self, s, r, *extra: str) -> list[str]:
         return ["--compare-only", "--stock-dir", str(s), "--rust-dir", str(r), *extra]
+
+    def test_suite_depth_leaves_room_for_report(self) -> None:
+        rvg = vdiff._rvg()
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "report.json"
+            for arrays, passed in ((126, True), (127, False)):
+                with self.subTest(arrays=arrays):
+                    line = '{"passed":true,"data":' + '[' * arrays + '0' + ']' * arrays + '}'
+                    summary, = rvg.parse_suite_summaries(line)
+                    self.assertIs(summary["passed"], passed)
+                    report = {"suite_result": summary}
+                    rvg.publish_json(path, report)
+                    self.assertEqual(vdiff._read_report(path), report)
+
+    def test_compare_only_publishes_failure_for_deep_suite(self) -> None:
+        log = "PASS smoke ok\n" + _smi_block("1530 MHz") + _HW
+        log += '{"passed":true,"data":' + '[' * 2000 + '0' + ']' * 2000 + '}\n'
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            (s, _), (r, _) = self._pair(p, s=dict(log_text=log), r=dict(log_text=log))
+            self._cli(self._co(s, r, "--out-dir", str(p / "out")))
+            report = json.loads((p / "out/parity.json").read_text())
+            self.assertFalse(report["passed"])
+            self.assertEqual(report["state"], "failed")
+            self.assertEqual(report["strict_diffs"], [
+                {"field": f"workload_evidence.{arm}.suite_jsons[0]", "problem": "invalid suite JSON"}
+                for arm in ("stock", "rust")
+            ])
+
     def test_compare_only_cli_roundtrip(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             p = Path(td)
@@ -1145,6 +1269,7 @@ class VfioParityDiffTests(unittest.TestCase):
                                    stock_kmods_dir=None, acpi_pr3=False, with_companions=False, modparams="",
                                    arm_dir=Path("/nonexistent/arm"), allow_stock_version=allow)
             self.assertEqual("--expect-stock-version" in seen["cmd"], not allow)
+            self.assertEqual("--require-stock-version" in seen["cmd"], allow)
             self.assertNotIn("--require-uvm", seen["cmd"])  # custom workload: a source without UVM is allowed
             self.assertEqual(seen["cmd"][seen["cmd"].index("--out-dir") + 1], "/nonexistent/arm")
             for gone in ("--run-id", "--report-out", "--log-out"):
@@ -1515,10 +1640,22 @@ class ReviewRoundTests(unittest.TestCase):
                                text=True, env=env, timeout=60)
         self.assertIn("NV_PARITY_SMI_RC=1", r.stdout)
         self.assertNotIn("NV_PARITY_SMI_RC", vdiff.extract_block(r.stdout, vdiff.SMI_XML_START, vdiff.SMI_XML_END))
-        log = "PASS a ok\n" + _smi_block("1 MHz") + "NV_PARITY_SMI_RC=124\n"
+        log = "PASS a ok\n" + _smi_block("1 MHz").replace("NV_PARITY_SMI_RC=0", "NV_PARITY_SMI_RC=124")
         res = _compare(self.OK, log, self.OK, log)
         self.assertFalse(res["passed"])
         self.assertTrue(any(d["field"] == "smi.rc.stock" and "124" in d["problem"] for d in res["strict_diffs"]))
+
+    def test_duplicate_probe_records_cannot_overwrite_earlier_status(self) -> None:
+        base = "PASS a ok\n" + _smi_block("1 MHz") + _HW
+        dup_smi = base.replace("NV_PARITY_SMI_RC=0", "NV_PARITY_SMI_RC=124\nNV_PARITY_SMI_RC=0")
+        res_smi = _compare(self.OK, dup_smi, self.OK, base)
+        self.assertFalse(res_smi["passed"])
+        self.assertTrue(any(d["field"] == "smi.rc.stock" and "duplicate" in d["problem"] for d in res_smi["strict_diffs"]), res_smi["strict_diffs"])
+
+        dup_hw = base.replace("NV_PARITY_HWMON_TIMEOUTS=0", "NV_PARITY_HWMON_TIMEOUTS=1\nNV_PARITY_HWMON_TIMEOUTS=0")
+        res_hw = _compare(self.OK, dup_hw, self.OK, base)
+        self.assertFalse(res_hw["passed"])
+        self.assertTrue(any(d["field"] == "hwmon.timeouts.stock" and "duplicate" in d["problem"] for d in res_hw["strict_diffs"]), res_hw["strict_diffs"])
 
     def test_a_hung_hwmon_read_is_named_not_dropped(self) -> None:
         # whatever a staged `timeout` returns for an expired read (124, 143 from a TERM, or 0 with nothing printed),
@@ -1541,10 +1678,10 @@ class ReviewRoundTests(unittest.TestCase):
                 # a read that fails at once (a channel answering -ENODATA) is no timeout: dropped, not counted
                 self.assertIn(f"NV_PARITY_HWMON_TIMEOUTS={0 if how == 'exit 1' else 1}", r.stdout, how)
                 self.assertIn("temp2_input=41000", r.stdout)  # the other channel is still captured
-        log = "PASS a ok\n" + _smi_block("1 MHz") + _HW + "NV_PARITY_HWMON_TIMEOUTS=1\n"
+        log = "PASS a ok\n" + _smi_block("1 MHz") + _HW.replace("NV_PARITY_HWMON_TIMEOUTS=0", "NV_PARITY_HWMON_TIMEOUTS=1")
         res = _compare(self.OK, log, self.OK, log)
         self.assertFalse(res["passed"])
-        self.assertIn("hwmon.timeouts.stock", [d["field"] for d in res["strict_diffs"]])
+        self.assertTrue(any(d["field"] == "hwmon.timeouts.stock" and "1 hwmon" in d["problem"] for d in res["strict_diffs"]), res["strict_diffs"])
 
     def test_power_deltas_use_one_field_both_arms_report(self) -> None:
         def xml(**p):

@@ -115,6 +115,20 @@ pub const fn clamp_safe_volt_uv(uv: u32) -> u32 {
     }
 }
 
+/// The voltage the card applies for an explicit `v100_p0_volt_uv`: the next multiple of
+/// [`VOLT_STEP_UV`]. The PMU rounds a requested voltage up to a whole PWM count (measured on a
+/// Tesla V100: 808,000 and 812,000 uV both give duty `0x52` = 812,500 uV), so the PWM
+/// can never show a target between two counts. `0` (automatic) stays `0`.
+#[inline]
+pub const fn override_volt_uv(uv: u32) -> u32 {
+    let capped = if uv > MAX_SAFE_VOLT_UV {
+        MAX_SAFE_VOLT_UV
+    } else {
+        uv
+    };
+    capped.next_multiple_of(VOLT_STEP_UV)
+}
+
 /// Calibrated GV100 (Tesla V100-SXM2) target LOGIC rail voltage (uV) for a given GPC NDIV
 /// under rigid open-loop `SW_OVERRIDE_NDIV` (no hardware NAFLL ADC/LUT `di/dt` droop
 /// scaling), anchored to live stock `580.196.07` (`0x2080b202`) V/F telemetry and validated
@@ -124,6 +138,8 @@ pub const fn clamp_safe_volt_uv(uv: u32) -> u32 {
 /// - `NDIV <= 172 (1290.0 MHz)` -> `750_000 uV` (0.7500 V, `duty = 0x48`)
 /// - `NDIV  = 190 (1425.0 MHz)` -> `837_500 uV` (0.8375 V, `duty = 0x56`, +43.75 mV droop margin)
 /// - `NDIV  = 204 (1530.0 MHz)` -> `900_000 uV` (0.9000 V, `duty = 0x60`)
+///
+/// Stock takes the voltage from the card's own curve, and it is lower: stock divergence SD-200.
 #[inline]
 pub const fn target_volt_uv_for_ndiv(ndiv: u16) -> u32 {
     if ndiv <= 172 {
@@ -464,6 +480,7 @@ pub const fn next_safe_rollback_step_uv(current_uv: u32, target_uv: u32) -> Opti
 /// requesters give up after 5 s. So after each unanswered request the next one waits
 /// 1, 2, 4, 8, 16 and then every 32 s: at the ceiling the thread is blocked 4 s out of
 /// 36, and a PMU that answers again is noticed within about 32 s. An answer resets it.
+/// The power reads have a pacing of their own, by the same rule ([`PowerReadPacing`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VoltAskPacing {
     wait_s: u32,
@@ -478,6 +495,11 @@ impl VoltAskPacing {
             wait_s: 0,
             next_ns: 0,
         }
+    }
+
+    /// Whether the last request failed.
+    pub const fn has_failed(&self) -> bool {
+        self.wait_s != 0
     }
 
     /// Whether a request may be sent at `now_ns`.
@@ -506,6 +528,58 @@ impl Default for VoltAskPacing {
     }
 }
 
+/// Paces the power reads of a session, and says whether they watch the board (stock divergence SD-186).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PowerReadPacing {
+    pacing: VoltAskPacing,
+    asked: bool,
+    has_reading: bool,
+    cut: bool,
+}
+
+impl PowerReadPacing {
+    /// The PMU gets its power tables from here on. That is no failed read: the first one that fails
+    /// waits 1 s.
+    pub const fn ask(&mut self) {
+        self.asked = true;
+    }
+
+    /// Whether the PMU was asked for the power and the last read gave none. A PMU that nobody asked
+    /// (the driver does not understand its tables) says nothing about the power, also when it halts.
+    pub const fn is_unwatched(&self) -> bool {
+        self.asked && !self.has_reading
+    }
+
+    /// [`VoltAskPacing::has_failed`].
+    pub const fn has_failed(&self) -> bool {
+        self.pacing.has_failed()
+    }
+
+    /// [`VoltAskPacing::due`].
+    pub const fn due(&self, now_ns: u64) -> bool {
+        self.pacing.due(now_ns)
+    }
+
+    /// Records whether the read that ended at `now_ns` gave the power.
+    pub const fn record(&mut self, now_ns: u64, has_reading: bool) {
+        self.pacing.record(now_ns, has_reading);
+        self.has_reading = has_reading;
+        self.cut = false;
+    }
+
+    /// Records a read that the deadline of the tick, not the PMU, ended at `now_ns`: the next one
+    /// waits as after a failure and decides.
+    pub const fn record_cut(&mut self, now_ns: u64) {
+        self.pacing.record(now_ns, false);
+        self.cut = true;
+    }
+
+    /// Whether [`Self::record_cut`] came last.
+    pub const fn is_cut(&self) -> bool {
+        self.cut
+    }
+}
+
 /// Outcome of GV100 PMU `RM_PMU_UNIT_VOLT` startup initialization and upward voltage
 /// stepping, keeping the upper-bound rollback estimate distinct from the last verified
 /// live voltage reading.
@@ -515,7 +589,8 @@ pub struct PmuVoltInitResult {
     pub volt_ambig_or_changed: bool,
     /// Last voltage confirmed by the PMU (`measured_boot_uv`, updated only after a
     /// `VOLT_SET_VOLTAGE` RPC returns `NvStatus::OK`), or `None` if no live PMU
-    /// reading was obtained. Safe to publish to live hwmon telemetry.
+    /// reading was obtained or a later SET was published without being confirmed: the
+    /// rail may then have moved. Safe to publish to live hwmon telemetry.
     pub verified_uv: Option<u32>,
     /// Upper-bound rail voltage estimate for rollback/recovery (`cur_uv.max(last_submitted_uv)`
     /// when any `VOLT_SET_VOLTAGE` RPC was published to the FBQ, else `boot_uv`).
@@ -547,7 +622,8 @@ pub const fn build_pmu_volt_init_result(
     let raised = volt_loaded && has_boot && set_st == 0 && pwm_increased;
     let volt_ambig_or_changed =
         volt_loaded && has_boot && (set_submitted || cur_uv > boot_uv || pwm_increased);
-    let verified_uv = if volt_loaded && has_boot {
+    let unconfirmed_set = set_submitted && last_submitted_uv > cur_uv;
+    let verified_uv = if volt_loaded && has_boot && !unconfirmed_set {
         Some(cur_uv)
     } else {
         None
@@ -568,22 +644,6 @@ pub const fn build_pmu_volt_init_result(
         rollback_uv,
         orig_uv: boot_uv,
         loaded: volt_loaded,
-    }
-}
-
-/// Chooses the voltage (in µV) safe to publish to live hwmon telemetry at startup:
-/// always prefer a live PMU-verified reading; otherwise publish nominal `BOOT_VOLT_UV`
-/// only when no pending rollback estimate is active (leaving hwmon untouched if a
-/// pending recovery record exists so an unverified rollback estimate is never reported).
-#[inline]
-pub const fn startup_hwmon_volt_uv(
-    verified_uv: Option<u32>,
-    has_pending_volt: bool,
-) -> Option<u32> {
-    match verified_uv {
-        Some(uv) => Some(uv),
-        None if has_pending_volt => None,
-        None => Some(BOOT_VOLT_UV),
     }
 }
 
@@ -1328,26 +1388,58 @@ pub fn write_volt_rail_status_grp_hdr(buf: &mut [u8; VOLT_RAIL_STATUS_HDR_BYTES]
     write_volt_e32_grp_hdr(buf, CLASS_VOLT_RAIL, obj_mask);
 }
 
+/// The equations a `VOLT_RAIL` row names: VFE equations (PERF class 0x1a) for the rail's limits and
+/// power equations (PMGR class 0x26) for its power. The PMU works the limits out when PERF LOAD runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VoltRailEquations {
+    pub reliability: u16,
+    pub alt_reliability: u16,
+    pub over_voltage: u16,
+    /// PMU `0x2577b` stops the PMU on a rail without one, in the first workload search after PMGR LOAD.
+    pub minimum: u16,
+    pub margin: u16,
+    pub leakage: u8,
+    pub dynamic: u8,
+}
+
+impl VoltRailEquations {
+    /// No limits: for a board whose ROM names none that this driver can read.
+    pub const NONE: Self = Self {
+        reliability: 0xffff,
+        alt_reliability: 0xffff,
+        over_voltage: 0xffff,
+        minimum: 0xffff,
+        margin: 0xffff,
+        leakage: 0,
+        dynamic: 0xff,
+    };
+}
+
 /// Serializes GV100 `RM_PMU_VOLT_VOLT_RAIL_BOARDOBJ_SET` (`0x50` bytes,
 /// `_nv018080rm` + `_nv060754rm` + `_nv060752rm` `pmuDataInit`, cross-checked
 /// byte-for-byte against GV100 PMU ucode `0x25b92`) for rail 0 (`LOGIC`).
-pub fn write_volt_rail_logic_entry(buf: &mut [u8; VOLT_RAIL_ENTRY_BYTES], boot_uv: u32) {
+pub fn write_volt_rail_logic_entry(
+    buf: &mut [u8; VOLT_RAIL_ENTRY_BYTES],
+    boot_uv: u32,
+    equations: &VoltRailEquations,
+) {
     le::idx::zero(buf);
     buf[0x00] = 0x02; // super.type = VOLT_RAIL (0x02 accepted by PMU 0x25c82)
-                      // Five u16 VFE equation indices (+0x06..+0x0f): INVALID (0xffff).
+                      // Five u16 VFE equation indices (+0x06..+0x0f), 0xffff = none.
                       // PMU ucode 0x25ba0..0x25c16 halts if any of these is > 0xff and != 0xffff.
-    le::set::u16(buf, 0x06, 0xffff); // relLimitVfeEquIdx
-    le::set::u16(buf, 0x08, 0xffff); // altRelLimitVfeEquIdx
-    le::set::u16(buf, 0x0a, 0xffff); // ovLimitVfeEquIdx
-    le::set::u16(buf, 0x0c, 0xffff); // vminLimitVfeEquIdx
-    le::set::u16(buf, 0x0e, 0xffff); // voltMarginLimitVfeEquIdx
-    buf[0x10] = 0x00; // leakagePwrEquIdx = 0 ([obj + 0x09])
+    le::set::u16(buf, 0x06, equations.reliability);
+    le::set::u16(buf, 0x08, equations.alt_reliability);
+    le::set::u16(buf, 0x0a, equations.over_voltage);
+    le::set::u16(buf, 0x0c, equations.minimum);
+    le::set::u16(buf, 0x0e, equations.margin);
+    buf[0x10] = equations.leakage; // [obj + 0x09]
     buf[0x11] = 0x00; // voltDevIdxDefault = 0 ([obj + 0x0b], looked up by VOLT_LOAD 0x24d34)
     buf[0x12] = 0xff; // voltDevIdxIpcVmin = INVALID ([obj + 0x0c])
-    buf[0x13] = 0xff; // dynamicPwrEquIdx = 0xff sentinel ([obj + 0x0a])
-                      // _nv060754rm (`0x9cebf4..0x9cec40`) + PMU `voltRailConstruct_0x25b92` (`0x25c1d`):
-                      // +0x14 clkDomainsProgMask = 0, +0x18 voltDevMask = bit 0 (imported into [pRail+0x10]),
-                      // +0x1c clkDomainsMask = 0, +0x20..+0x38 voltDeltauV[6] = 0.
+    buf[0x13] = equations.dynamic; // [obj + 0x0a], 0xff = none
+
+    // _nv060754rm (`0x9cebf4..0x9cec40`) + PMU `voltRailConstruct_0x25b92` (`0x25c1d`):
+    // +0x14 clkDomainsProgMask = 0, +0x18 voltDevMask = bit 0 (imported into [pRail+0x10]),
+    // +0x1c clkDomainsMask = 0, +0x20..+0x38 voltDeltauV[6] = 0.
     le::set::u32(buf, 0x18, 0x0000_0001); // voltDevMask = bit 0
     le::set::u32(buf, 0x38, boot_uv); // bootVoltageuV
     buf[0x3c] = 0x01; // voltDomain = LOGIC
@@ -2261,6 +2353,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn override_is_rounded_up_to_a_whole_pwm_count() {
+        for (requested, applied) in [
+            (0, 0),
+            (800_000, 800_000),
+            (800_001, 806_250),
+            (806_250, 806_250),
+            (808_000, 812_500),
+            (812_000, 812_500),
+            (812_500, 812_500),
+            (1_049_999, MAX_SAFE_VOLT_UV),
+            (MAX_SAFE_VOLT_UV, MAX_SAFE_VOLT_UV),
+            (u32::MAX, MAX_SAFE_VOLT_UV),
+        ] {
+            assert_eq!(override_volt_uv(requested), applied, "{requested}");
+        }
+    }
+
+    #[test]
     fn voltage_clamps_and_vf_curve_are_safe() {
         assert_eq!(clamp_safe_volt_uv(500_000), MIN_SAFE_VOLT_UV);
         assert_eq!(clamp_safe_volt_uv(1_500_000), MAX_SAFE_VOLT_UV);
@@ -2416,7 +2526,7 @@ mod tests {
 
         // VOLT_RAIL_3X: _nv060754rm + _nv060752rm (PMU 0x25b92 / 0x25c82).
         let mut rail = [0u8; VOLT_RAIL_ENTRY_BYTES];
-        write_volt_rail_logic_entry(&mut rail, 718_750);
+        write_volt_rail_logic_entry(&mut rail, 718_750, &VoltRailEquations::NONE);
         assert_eq!(rail[0x00], 0x02);
         for off in [0x06usize, 0x08, 0x0a, 0x0c, 0x0e, 0x4c] {
             assert_eq!(le::u16(&rail, off), 0xffff);
@@ -2431,6 +2541,29 @@ mod tests {
         assert_eq!(le::u32(&rail, 0x38), 718_750);
         assert_eq!(rail[0x3c], 0x01);
         assert_eq!(rail[0x3d], 0x00);
+
+        // Stock's own SET on two Quadro GV100 and a Tesla V100 PCIe.
+        let equations = VoltRailEquations {
+            reliability: 0,
+            alt_reliability: 0xffff,
+            over_voltage: 2,
+            minimum: 3,
+            margin: 0xffff,
+            leakage: 0,
+            dynamic: 1,
+        };
+        write_volt_rail_logic_entry(&mut rail, 718_750, &equations);
+        assert_eq!(
+            rail[0x06..0x14],
+            [0, 0, 0xff, 0xff, 2, 0, 3, 0, 0xff, 0xff, 0, 0, 0xff, 1]
+        );
+        // The three boards name leakage equation 0, which is also what an unwritten byte holds.
+        let leaky = VoltRailEquations {
+            leakage: 4,
+            ..equations
+        };
+        write_volt_rail_logic_entry(&mut rail, 718_750, &leaky);
+        assert_eq!(rail[0x10], 4);
 
         // VOLT_POLICY_SINGLE_RAIL: _nv060723rm + _nv060721rm (PMU 0x25f37).
         let mut pol = [0u8; VOLT_POLICY_ENTRY_BYTES];
@@ -2494,30 +2627,22 @@ mod tests {
         );
         assert!(!outcome.raised);
         assert!(outcome.volt_ambig_or_changed);
-        assert_eq!(outcome.verified_uv, Some(830_000));
+        assert_eq!(outcome.verified_uv, None);
         assert_eq!(outcome.rollback_uv, 855_000);
         assert_eq!(outcome.orig_uv, 830_000);
         assert!(outcome.loaded);
-        assert_eq!(
-            startup_hwmon_volt_uv(outcome.verified_uv, outcome.volt_ambig_or_changed),
-            Some(830_000)
-        );
     }
 
     #[test]
-    fn later_set_timeout_publishes_last_verified_step_and_retains_submitted_for_recovery() {
+    fn later_set_timeout_publishes_no_voltage_and_retains_submitted_for_recovery() {
         // Step 1 (855 mV) returned OK -> `cur_uv = 855_000`; Step 2 (880 mV) timed out
         // after publication -> `last_submitted_uv = 880_000`.
         let outcome =
             build_pmu_volt_init_result(true, Some(830_000), 855_000, 880_000, true, 0x29, true);
         assert!(!outcome.raised);
         assert!(outcome.volt_ambig_or_changed);
-        assert_eq!(outcome.verified_uv, Some(855_000));
+        assert_eq!(outcome.verified_uv, None);
         assert_eq!(outcome.rollback_uv, 880_000);
-        assert_eq!(
-            startup_hwmon_volt_uv(outcome.verified_uv, outcome.volt_ambig_or_changed),
-            Some(855_000)
-        );
     }
 
     #[test]
@@ -2528,17 +2653,12 @@ mod tests {
         assert!(outcome.volt_ambig_or_changed);
         assert_eq!(outcome.verified_uv, Some(900_000));
         assert_eq!(outcome.rollback_uv, 900_000);
-        assert_eq!(
-            startup_hwmon_volt_uv(outcome.verified_uv, outcome.volt_ambig_or_changed),
-            Some(900_000)
-        );
     }
 
     #[test]
-    fn inherited_pending_rollback_without_live_read_does_not_publish_estimate() {
-        // Without a verified PMU read on this startup pass, an inherited pending
-        // rollback keeps hwmon untouched (`None`) instead of publishing the
-        // retained rollback estimate or clobbering with `BOOT_VOLT_UV`.
+    fn a_startup_without_a_live_reading_verifies_no_voltage() {
+        // hwmon then shows what the rail PWM is set to, neither `BOOT_VOLT_UV` nor the
+        // rollback estimate of an earlier load.
         let failed_load = build_pmu_volt_init_result(
             false,
             None,
@@ -2549,13 +2669,8 @@ mod tests {
             false,
         );
         assert_eq!(failed_load.verified_uv, None);
-        assert_eq!(startup_hwmon_volt_uv(failed_load.verified_uv, true), None);
-        assert_eq!(
-            startup_hwmon_volt_uv(failed_load.verified_uv, false),
-            Some(BOOT_VOLT_UV)
-        );
-        assert_eq!(startup_hwmon_volt_uv(None, true), None);
-        assert_eq!(startup_hwmon_volt_uv(None, false), Some(BOOT_VOLT_UV));
+        assert_eq!(failed_load.rollback_uv, BOOT_VOLT_UV);
+        assert!(!failed_load.raised);
     }
 
     #[test]
@@ -2846,6 +2961,27 @@ mod tests {
         pacing.record(40 * S, false);
         assert!(!pacing.due(41 * S - 1));
         assert!(pacing.due(41 * S));
+    }
+
+    #[test]
+    fn power_reads_watch_the_board_only_once_the_pmu_was_asked() {
+        let mut reads = PowerReadPacing::default();
+        // A PMU that nobody asked for the power halts.
+        reads.record(S, false);
+        assert!(!reads.is_unwatched());
+
+        let mut reads = PowerReadPacing::default();
+        reads.ask();
+        assert!(reads.is_unwatched() && !reads.has_failed() && reads.due(0));
+        reads.record(S, false);
+        assert!(reads.is_unwatched() && reads.has_failed());
+        assert!(!reads.due(2 * S - 1) && reads.due(2 * S));
+        reads.record(2 * S, true);
+        assert!(!reads.is_unwatched() && !reads.has_failed());
+        reads.record_cut(3 * S);
+        assert!(reads.is_cut() && !reads.is_unwatched() && !reads.due(4 * S - 1));
+        reads.record(4 * S, false);
+        assert!(reads.is_unwatched() && !reads.is_cut() && !reads.due(6 * S - 1));
     }
 
     /// Ten minutes of 5 Hz ticks that each want the voltage from a silent PMU: the

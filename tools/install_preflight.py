@@ -839,8 +839,11 @@ def select_kernel_output(release, explicit=None, environ=None):
 
 
 def collect(release, output, sys_root=Path("/sys"),
-            firmware_root=Path("/lib/firmware"), which=shutil.which,
+            firmware_root=Path("/lib/firmware"), which=None,
             etc_root=Path("/etc"), policy_roots=None):
+    use_default_which = which is None
+    if use_default_which:
+        which = shutil.which
     files = {name: (file_state(output / name) if output is not None else "unverified") for name in (
         "Makefile", ".config", "include/config/auto.conf",
         "include/generated/autoconf.h", "include/config/kernel.release", "Module.symvers",
@@ -851,7 +854,7 @@ def collect(release, output, sys_root=Path("/sys"),
     # Match the project's build/inspection fallbacks without executing tools.
     fallback_tools = {
         "rustc": rust_fallback_available(),
-        "modinfo": bool(shutil.which("modinfo", path="/usr/sbin:/sbin")),
+        "modinfo": bool(shutil.which("modinfo", path="/usr/sbin:/sbin")) if (use_default_which or which is shutil.which) else False,
     }
     rust_state = rust_override_state()
     overrides = {"rustc": rust_state == "present"}

@@ -424,7 +424,7 @@ impl<A: RmApi, O: Objects> Work<'_, A, O> {
         };
         self.state(device, ecc)?.mapping = Some(mapping);
         let block = &mut scratch.block[..0x10];
-        block.fill(0);
+        crate::le::idx::zero(block);
         let result = self
             .api
             .control(client, master, MASTER_GET_ECC_INTR_OFFSET_MASK, block)?;
@@ -513,7 +513,7 @@ impl<A: RmApi, O: Objects> Work<'_, A, O> {
         let client = device.session.handle;
         // NV2080_CTRL_CMD_GPU_QUERY_ECC_STATUS: 36 units of 0x28 bytes, `enabled` at +0
         // and `supported` at +2.
-        scratch.block.fill(0);
+        crate::le::idx::zero(&mut scratch.block);
         let result = self
             .api
             .control(client, device.subhandle, 0x2080_012f, &mut scratch.block)?;
@@ -646,7 +646,7 @@ impl<A: RmApi, O: Objects> Work<'_, A, O> {
         // NV2080_CTRL_CMD_FB_GET_INFO_V2: HEAP_SIZE (9), VISTA_RESERVED_HEAP_SIZE (0x15),
         // FB_IS_BROKEN (0x18), HEAP_START (0x1e).
         let block = &mut scratch.block[..0x404];
-        block.fill(0);
+        crate::le::idx::zero(block);
         block[..4].copy_from_slice(&4u32.to_le_bytes());
         for (entry, index) in [9u32, 0x15, 0x18, 0x1e].into_iter().enumerate() {
             block[4 + 8 * entry..8 + 8 * entry].copy_from_slice(&index.to_le_bytes());
@@ -659,7 +659,7 @@ impl<A: RmApi, O: Objects> Work<'_, A, O> {
         // NV2080_CTRL_CMD_FB_GET_FB_REGION_INFO: the count, then 0x38-byte regions with
         // the limit at +8.
         let block = &mut scratch.block[..0x388];
-        block.fill(0);
+        crate::le::idx::zero(block);
         let result = self.api.control(client, subdevice, 0x2080_1320, block)?;
         if result != status::OK {
             return Ok(result);

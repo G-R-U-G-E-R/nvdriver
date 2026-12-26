@@ -130,6 +130,9 @@ pub const ATTRIBUTES_SIZE: usize = 0x24;
 /// `UVM_INIT_FLAGS_MASK` (DISABLE_HMM | MULTI_PROCESS_SHARING_MODE), 580.178.04 `uvm_types.h:69-71`.
 pub const INIT_FLAGS_MASK: u64 = 3;
 pub const INIT_FLAGS_MULTI_PROCESS_SHARING_MODE: u64 = 2;
+/// `UVM_INIT_FLAGS_DISABLE_PAGEABLE_MIGRATIONS` (bit 0, 615.71.09 `uvm_types.h:66`): the VA space's pageable memory is
+/// accessed in place and never migrated (`uvm_va_space_init_pageable_migrations_enabled`, `uvm_va_space.c:205-217`).
+pub const INIT_FLAGS_DISABLE_PAGEABLE_MIGRATIONS: u64 = 1;
 /// `UVM_INIT_FLAGS_DISABLE_PAGEABLE_ACCESS`, from R610 on (610.43.02 and 620.73.04
 /// `uvm_types.h:68`); 580.178.04, 590.44.01 and 595.112.13 have no such flag.
 pub const INIT_FLAGS_DISABLE_PAGEABLE_ACCESS: u64 = 4;
@@ -367,7 +370,8 @@ pub const EXT_ROUTES: [Route; 28] = [
 
 /// The commands stock serves on `/dev/nvidia-uvm-tools` (`uvm_tools.c` `uvm_tools_unlocked_ioctl`:
 /// INIT_EVENT_TRACKER(_V2), SET_NOTIFICATION_THRESHOLD, EVENT_QUEUE_ENABLE/DISABLE_EVENTS,
-/// ENABLE/DISABLE_COUNTERS). nvidia_rs has no separate tools node and answers them on the UVM file.
+/// ENABLE/DISABLE_COUNTERS). nvidia_rs has no separate tools node and answers them on the UVM file
+/// (stock divergence SD-252).
 pub const TOOLS_NODE_COMMANDS: [u32; 7] = [0x38, 0x39, 0x3a, 0x3b, 0x3c, 0x3d, 0x4c];
 
 pub fn route_of(command: u32) -> Option<&'static Route> {
@@ -430,6 +434,24 @@ pub fn route_for_file(r615_uvm_free: bool, command: u32) -> Option<&'static Rout
         }
     }
     route_in(abi, command)
+}
+
+/// The commands with which a program gives up what it holds: mappings, channels, GPUs, range groups. They go on
+/// while the file still owes a PTE removal or a GPU TLB invalidate; everything else, a new command too, is refused
+/// as stock does after a fatal error (stock divergence SD-92). Commands that map, that give an address or page a
+/// new meaning or that tell the program its memory is ready must stay out of this list.
+pub fn is_teardown(command: u32) -> bool {
+    matches!(
+        command,
+        UVM_FREE
+            | UVM_UNMAP_EXTERNAL
+            | UVM_UNREGISTER_CHANNEL
+            | UVM_UNREGISTER_GPU_VASPACE
+            | UVM_UNREGISTER_GPU
+            | UVM_DISABLE_PEER_ACCESS
+            | UVM_DESTROY_RANGE_GROUP
+            | UVM_CLEAN_UP_ZOMBIE_RESOURCES
+    )
 }
 
 /// Linux error numbers the module returns from the system call itself.

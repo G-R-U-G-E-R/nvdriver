@@ -2,8 +2,108 @@
 
 Summaries of independent installs on real hardware. Each heading links the full report. Moved from the README.
 
+## Contributing a report
+
+Add your report as `docs/FIELD-REPORT-<gpu>-<environment>.md`.
+Under [Reports](#reports), add a heading, a short summary and a link to the report.
+Use the [RTX 500 Ada Laptop VFIO report](FIELD-REPORT-rtx-500-ada-laptop-ad107-vfio.md)
+as an example of how to record an installation and its observed results.
+
+- Record the date, GPU model, PCI vendor/device ID, VRAM, bare-metal or VFIO
+  setup, distro, kernel, driver and userspace versions, and nvdriver commit.
+- Describe the steps needed to reproduce the setup and what works. Include
+  workload results and relevant log excerpts.
+- Document rough edges and untested paths. Identify which results were
+  observed on physical hardware and which came from source analysis.
+- List the verification performed and the hygiene scan results. Review logs,
+  commands, and attachments for hostnames, user names, local paths, GPU
+  UUIDs, serials, and network addresses before posting.
+
+### Collecting host details
+
+Run the read-only field-report helper to generate a redacted Markdown or JSON
+summary (never opens `/dev/nvidia*`, never runs `nvidia-smi`, CUDA, or `sudo`).
+It includes GPU PCI IDs, kernel flags, `libcuda` versions, loaded `nvidia_rs`
+parameters, read-only `dkms status -m nvdriver` and `/usr/src/nvdriver-*`
+presence (flagging possible mixed DKMS and `install.sh` installs), and an
+optional filtered `dmesg` excerpt:
+
+```sh
+python3 tools/collect_field_report.py
+python3 tools/collect_field_report.py --include-dmesg --json
+```
+
+### Benchmark results
+
+Use the [driver benchmark guide](DRIVER_BENCHMARK.md) to record a benchmark
+with your field report. A single-driver capture is sufficient when you have
+no stock baseline.
+
+```sh
+python3 tools/driver_bench.py run --llm --out nvdriver.json
+python3 tools/driver_bench.py report nvdriver.json --field-report --out-dir share
+```
+
+For a paired run, capture both drivers on the same GPU:
+
+```sh
+python3 tools/driver_bench.py report stock.json nvdriver.json --field-report --out-dir share
+```
+
+Drop `--llm` to skip the roughly 2 GB download and several minutes of extra runtime.
+Review the files and paste `field-report-benchmark.md` into the report. Add
+the scrubbed `result.json` at the printed path under
+`benchmarks/results/<arch>/` so the Benchmark section link resolves. The file
+name includes a short digest of the scrubbed result, so keep the printed name.
+Regenerate the index with `python3 tools/benchmark_results_table.py`.
+[Contribution and privacy details](../benchmarks/results/README.md)
+
+## Reports
+
 Independent installs on real hardware: environment, measurements, and the rough edges hit
 along the way. Host identifiers redacted.
+
+## GeForce RTX 5070 Ti (GB203, `10de:2c05`, 16 GiB), Nobara — [full report](FIELD-REPORT-gb203-5070ti.md)
+
+GSP-RM booted on December 10. A later clean-state run completed NVML queries
+and a 1 MiB CUDA allocation and free.
+The [December 25 benchmark](FIELD-REPORT-gb203-5070ti.md#benchmark)
+includes the stock NVIDIA 590.48.01 baseline on the same card.
+
+## NVIDIA P106-090 (GP106, `10de:1c09`, 6 GiB), CachyOS kernel 7.3.9, `#1483` stack (`2e7cbd78`) — [full report](FIELD-REPORT-p106-090-strata.md)
+
+Strata engine 0.1.89 (Qwen4-35B-A3B Compact, 128K context, int8 KV, MTP, CPU vision) served on `nvidia_rs`
+through the namespace launcher, single card: `nvidia-smi` in the namespace, CUDA parity (digests and attributes
+equal to stock), 11.34 GiB of pinned host memory, CUDA graphs and 13.6–15.3 tok/s decode. Two and three cards in
+one instance hang in bring-up: the CUDA index-0 card takes a PMGR `GET_STATUS` timeout (`0x65`) in both runs.
+In the two-card run, stopping the workload also produced `GP107 retirement failed` and required a reboot.
+
+## GeForce RTX 2060 Mobile (TU106M, 6 GiB, 256 MiB BAR1), bare-metal hybrid Optimus laptop, Omarchy kernel 7.3.10 (`580.178.04` GSP-RM) — [full report](FIELD-REPORT-rtx2060m-tu106m-optimus.md)
+
+Bare `master` `2442263b` on an Acer Nitro AN515 in Optimus hybrid mode; the Intel UHD 630 iGPU drives the eDP desktop and `nvidia_rs.ko` drives the NVIDIA GPU for compute/render only. Cold GSP-RM `580.178.04` bring-up completes in 0x398 = 920 ms with no #1252 `mbox0 = 0xb` (first bare-metal **mobile** TU106M result); CUDA parity suite passes 37/37 (two identical runs), NVENC/NVDEC functional passes for H.264 and HEVC, 10/10 warm reloads via `tools/dev_reload.sh` (GSP-RM up 0x38e–0x396 = 910–918 ms each), `nvidia-smi`/NVML and hwmon work (5 telemetry fields answer `Invalid Argument` — the documented 620-userspace-vs-580-GSP mismatch), and **S3 suspend/resume works** (full re-init after resume, first mobile-Turing S3 result). The Vulkan probe passes through the 195 compat nodes. A real Proton/DXVK game (Cuphead) shows GPU activity at 40% load, but its window stays black and its frames were not verified: there is no NVIDIA DRM render node (Optimus Stage 1/2 not enabled; Turing display untested on silicon). Stock 620.85.02 userspace coexists with the 580 GSP-RM for all of the above.
+
+## Quadro RTX 4000 Mobile (TU104GLM, 8 GiB), bare-metal hybrid laptop, NixOS 27.05 kernel 7.3.9-xanmod1 (`580.196.07` GSP-RM) — [full report](FIELD-REPORT-quadro-rtx4000-tu104glm-nixos.md)
+
+Bare `master` `f691271c` on a ThinkPad P53 in hybrid mode; the Intel iGPU drives the eDP desktop and
+`nvidia_rs.ko` drives the NVIDIA GPU for compute only. Cold GSP-RM `580.196.07` bring-up completes in
+`0x4ac` ms with no #1252 `mbox0 = 0xb`; `nvidia-smi`/NVML and hwmon report the GPU, and `cuInit(0)`, vector add,
+managed memory, streams, cuBLAS `512x512` SGEMM, pinned copies and `cudaMalloc` up to 6144 MiB pass.
+Only `nvidia_rs.ko` is loaded; display/PRIME, NVENC/NVDEC, suspend/resume, clean `rmmod` and the full CUDA
+parity suite were not tested.
+
+## RTX 500 Ada Generation Laptop GPU (AD107GLM, 4 GiB), VFIO guests on Ubuntu 24.04, Debian 12 and 13, Fedora 45 and Arch (`580.196.07` GSP-RM) — [full report](FIELD-REPORT-ad107-multi-distro.md)
+
+The same GPU in five distro guests on bare `master` `db694c11`: the module builds and passes `check_kernel_module.py` with gcc 12.2 to 16.2 and kernels 6.1 to 7.3, loads, and `nvidia-smi`, the CUDA parity suite and the quick benchmark pass on all five. The LLM numbers are the same on the four where that step ran (pp512 about 6200 t/s, tg128 105 t/s). Rough edges: `tools/test_kernel_unit.sh` does not compile at that `master` (duplicate `nv_rs_pci_gpu_id` in `tests/kernel-unit/ffi.c`), the cloud images lack the GSP boot firmware, `tools/dev_reload.sh` exits 4 on a fresh install without the udev rule, and on Fedora 45 the `.run` needs `--extract-decompress`. The prebuilt `llama-bench` does not run on Debian 12 (glibc) and needs `openssl3-libs` on Fedora 45.
+
+## GeForce RTX 3090 (GA102, `10de:2204`, 24 GiB), Thunderbolt eGPU, Omarchy kernel 7.3.10 (`580.178.04` GSP-RM, 620.85.02 userspace, `master` `230258ee`): full Vulkan CTS against stock — [full report](FIELD-REPORT-rtx-3090-ga102-full-vulkan-cts.md)
+
+Vulkan CTS 1.4.7.2 `vk-default` on nvdriver and stock 620.85.02 on the same card. Each test was assigned to one of 100 slices, with retries allowed. nvdriver passes 1,187,430 cases; stock passes 1,187,448. Counting failures, crashes and timeouts together, no case fails on stock alone and 29 fail on both. Of the 19 that fail on nvdriver alone:
+- 16 are the encode QP feedback gap (#2518);
+- 1 also flakes on stock;
+- 1 is a 60 s timing edge where stock skips at 59.5 s;
+- 1 is the timing-sensitive `device_fault.with_fault_base.async_query`. It passes 7/10 on nvdriver and 10/10 on stock, and stock also fails it when slowed by an ioctl recorder. A traced build showed nvdriver's RC path matches stock in order and content, with the same timeline in passing and failing runs.
+
+The kernel taint value stayed unchanged and every unload was clean. CUDA IPC (30/30) and the external memory, semaphore and fence groups match stock.
 
 ## 2× GeForce RTX 3090 (GA102, NV4, 32 GiB BAR1 on `0b`), Linux 7.3.8-1-cachyos (`580.178.04` GSP-RM, bare `master` `2cef8910`) — [full report](FIELD-REPORT-rtx-3090-ga102-nv4-580.md)
 
@@ -43,6 +143,14 @@ Stock driver only, for comparison with nvdriver. At idle with GPC 1290 MHz, stoc
 four clocks together. Stock also preempts a compute kernel in the middle: 59 of 59 small kernels of a second process ran
 while all 640 blocks of a 3 s kernel were paused, with a median latency of 0.62 ms. The rail is the commanded value, not a
 sensor reading. One card, one session.
+
+## Tesla P100 PCIe 16 GB, stock driver baseline (580.178.04), kernel 6.8.0-149 — [full report](FIELD-REPORT-tesla-p100-stock-baseline.md)
+
+Stock driver only, for comparison with nvdriver. The report lists the digests that eleven CUDA programs of this repository give
+on a P100, CUDA's results and the log lines for nine deliberate errors, and how the ring for replayable page faults behaves:
+4608 entries, both pointers wrap there. Stock also preempts a compute kernel in the middle: 56 of 56 small kernels of a second
+process ran while all 56 SMs stood still, with a median latency of 0.25 ms. Copy speeds, clocks and power are an orientation
+only, because the card sits in a PCIe 3.0 x4 slot. One card, one session.
 
 ## V100-SXM2-32GB, Ubuntu 26.04, kernel 7.0.0-44 — [full report](FIELD-REPORT-v100-sxm2.md)
 

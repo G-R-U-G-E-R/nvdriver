@@ -2,13 +2,17 @@
 //! escapes the original's open kernel interface layer answers itself
 //! (`kernel-open/nvidia/nv.c` of the matching public source, which is the code the original
 //! module is built from).
+use crate::gpu::chip_arch::ArchFamily;
 use crate::gpu::vbios_devinit::{PblEntries, INFOROM_PBL_MAX_ENTRIES};
 use crate::inventory::{CardInventory, InventoryCard};
 use crate::rmapi::client::{
     AttachedGpu, HostCpuInfo, IdFlags, ProbedGpu, SystemView, INVALID_ID, MAX_GPUS,
 };
+use crate::rmapi::clock_log::ClockLog;
 use crate::rmapi::gpu::{GpuFacts, SystemProps};
 use crate::rmapi::server::Caller;
+use crate::rmapi::status;
+use crate::rmapi::util_log::UtilLog;
 use nv_rs_abi::{CardInfo, NvStatus};
 
 pub const EINVAL: i32 = -22;
@@ -73,6 +77,16 @@ pub struct GpuTable {
     /// (`apply_live_inforom_retired_pages`), which `0x2080_1322` serializes. Kept outside
     /// `GpuFacts` (as `short_names` is) and dropped when the GPU is removed.
     pbl_entries: [PblEntries; MAX_GPUS],
+    /// Per-GPU clock changes since the last activation (`0x20809040`).
+    clock_logs: [ClockLog; MAX_GPUS],
+    /// Per-slot `bInitAttempted` / `initStatus` of the probed-GPU table (620.85.02 `gpu_mgr.c:2845-2864`):
+    /// recorded when the first open attaches (initializes) the GPU, cleared when a GPU is added to the slot
+    /// (`gpumgrRegisterGpuId`, `gpu_mgr.c:788`), and, as in stock, kept by the last close and by removal
+    /// (`gpumgrUnregisterGpuId`, `gpu_mgr.c:812-832`, leaves both fields). Indexed like `gpus`, whose slots
+    /// are taken and freed as stock's are (the first free one on add).
+    init_status: [Option<NvStatus>; MAX_GPUS],
+    /// Per-GPU utilisation readings since the last activation (`0x20802096`).
+    util_logs: [UtilLog; MAX_GPUS],
     /// `NVreg_ImexChannelCount` where IMEX channels exist; 0 otherwise.
     pub imex_channels: u32,
     /// Configurable PCIe P2P override (`force_p2p`, default `0x11`; `0x211` opts into Atomics).
@@ -99,6 +113,9 @@ impl GpuTable {
             next_instance_gen: 1,
             kernel_clients: [0; MAX_GPUS],
             pbl_entries: [PblEntries::EMPTY; MAX_GPUS],
+            clock_logs: [const { ClockLog::EMPTY }; MAX_GPUS],
+            init_status: [None; MAX_GPUS],
+            util_logs: [const { UtilLog::EMPTY }; MAX_GPUS],
             imex_channels: 0,
             force_p2p: crate::rmapi::client::FORCE_P2P_DEFAULT,
             props: SystemProps::new(),
@@ -132,6 +149,9 @@ impl GpuTable {
         self.instance_gens[slot] = instance_gen;
         self.kernel_clients[slot] = 0;
         self.pbl_entries[slot].clear();
+        self.clock_logs[slot].clear();
+        self.init_status[slot] = None;
+        self.util_logs[slot].clear();
         Ok(position)
     }
     /// The GPU at `index` in probe order.
@@ -158,6 +178,8 @@ impl GpuTable {
         self.kernel_clients[slot] = 0;
         // The GPU is gone: its PBL entries must not answer for a GPU later reusing the slot.
         self.pbl_entries[slot].clear();
+        self.clock_logs[slot].clear();
+        self.util_logs[slot].clear();
         let position = self
             .order
             .iter()
@@ -258,16 +280,6 @@ impl GpuTable {
             .position(|entry| entry.is_some_and(|gpu| gpu.card.gpu_id == gpu_id))
             .is_some_and(|slot| self.translating_iommu[slot])
     }
-    /// Whether `gpu_id`'s chip is known to have no PCIe P2P mailbox. A GPU without facts, which
-    /// no probed GPU is, does not count as one.
-    fn lacks_p2p_mailbox(&self, gpu_id: u32) -> bool {
-        self.gpus
-            .iter()
-            .flatten()
-            .find(|gpu| gpu.card.gpu_id == gpu_id)
-            .and_then(|gpu| gpu.facts.as_ref()?.maxwell_pascal_chip())
-            .is_some_and(|chip| !chip.id.has_p2p_mailbox())
-    }
     /// Returns `true` when raw physical BAR0/BAR1 PCIe P2P is permitted between `gpu_a` and
     /// `gpu_b` (`force_p2p` enabled, both chips have the mailbox it goes through, and neither
     /// GPU sits behind a translating IOMMU).
@@ -331,9 +343,11 @@ impl GpuTable {
             .flatten()
             .filter(|gpu| gpu.attached.is_some() && gpu.card.minor_number != minor)
             .count();
-        let gpu = self.by_minor(minor).ok_or(ENOENT)?;
+        let slot = self.slot_of_minor(minor).ok_or(ENOENT)?;
+        let gpu = self.gpus[slot].as_mut().ok_or(ENOENT)?;
         let next_opens = gpu.opens.checked_add(1).ok_or(EBUSY)?;
-        if gpu.attached.is_none() {
+        let attach = gpu.attached.is_none();
+        if attach {
             let gp100 = gpu
                 .facts
                 .as_ref()
@@ -369,6 +383,11 @@ impl GpuTable {
             });
         }
         gpu.opens = next_opens;
+        if attach {
+            // The original's first open runs RmInitAdapter, whose state stages record their status
+            // (`gpumgrStatePreInitGpu` / `StateInitGpu` / `StateLoadGpu`, `gpu_mgr.c:2068`, `:2090`, `:2121`).
+            self.init_status[slot] = Some(status::OK);
+        }
         Ok(())
     }
     /// `gpuIsInUse` (gpu_rmapi.c) for the IN_USE bit of the GPU id info of `gpu_id`: whether a user client holds
@@ -502,6 +521,20 @@ impl GpuTable {
         self.slot_of_gpu(gpu_id)
             .map_or(PblEntries::NOT_READ, |slot| self.pbl_entries[slot].status)
     }
+    pub fn clock_log(&self, gpu_id: u32) -> Option<&ClockLog> {
+        Some(&self.clock_logs[self.slot_of_gpu(gpu_id)?])
+    }
+    pub fn clock_log_mut(&mut self, gpu_id: u32) -> Option<&mut ClockLog> {
+        let slot = self.slot_of_gpu(gpu_id)?;
+        Some(&mut self.clock_logs[slot])
+    }
+    pub fn util_log(&self, gpu_id: u32) -> Option<&UtilLog> {
+        Some(&self.util_logs[self.slot_of_gpu(gpu_id)?])
+    }
+    pub fn util_log_mut(&mut self, gpu_id: u32) -> Option<&mut UtilLog> {
+        let slot = self.slot_of_gpu(gpu_id)?;
+        Some(&mut self.util_logs[slot])
+    }
     fn slot_of_gpu(&self, gpu_id: u32) -> Option<usize> {
         self.gpus
             .iter()
@@ -532,13 +565,14 @@ impl GpuTable {
             if facts.ce != super::gpu::CeState::Invalidated {
                 continue;
             }
-            if let Some(mapping) = read_words(gpu_id).and_then(|words| {
+            if let Some((mapping, words)) = read_words(gpu_id).and_then(|words| {
                 super::providers::kernel_ce::CeMapping::from_registers_for_arch(
                     facts.arch(),
                     &words,
                 )
+                .map(|mapping| (mapping, words))
             }) {
-                facts.ce = super::gpu::CeState::Loaded(mapping);
+                facts.publish_ce(mapping, &words);
             } else {
                 any_remaining = true;
             }
@@ -568,6 +602,31 @@ impl GpuTable {
             facts.ce = super::gpu::CeState::Invalidated;
         }
         facts.ce == super::gpu::CeState::Invalidated
+    }
+    /// The runtime of `gpu_id` has ended, or the GPU was removed: its NVLinks are down, and so is
+    /// the other end of each on the GPUs that were linked to it. A link between two other GPUs
+    /// stays. Stock's unload also marks the other end as disconnected (`_nv042086rm`) and sets the
+    /// other GPU's link mask to this one to 0 (`_nv041934rm`). The link state then read as down is
+    /// stock divergence SD-164.
+    ///
+    /// `active_nvlink_mask` only selects the copy engine caps. The stopped GV100 starts again with
+    /// a CE map without NVLink, so its mask goes. The other GPUs keep theirs, because their CE map
+    /// stays as it was programmed, as on stock. A GP100 keeps the mask it read at its first open.
+    pub fn drop_nvlinks_of(&mut self, gpu_id: u32) {
+        for gpu in self.gpus.iter_mut().flatten() {
+            let own = gpu.card.gpu_id == gpu_id;
+            let Some(facts) = gpu.facts.as_mut() else {
+                continue;
+            };
+            for link in facts.nvlink_links.iter_mut() {
+                if own || (link.active && link.remote_gpu_id == gpu_id) {
+                    *link = crate::gpu::nvlink::NvlinkLiveLinkInfo::default();
+                }
+            }
+            if own && facts.arch()[0] == 0x140 {
+                facts.active_nvlink_mask = 0;
+            }
+        }
     }
     /// Returns `true` if any registered GPU (active or parked) currently has
     /// `CeState::Invalidated`.
@@ -712,7 +771,17 @@ impl SystemView for GpuTable {
                 .gpus
                 .iter()
                 .flatten()
-                .filter_map(|gpu| gpu.attached)
+                .filter_map(|gpu| {
+                    // `gpuFlags` bit 4 is the Quadro brand (`_nv031410rm`). It is read here because
+                    // the branding registers arrive after the first open (`gpu_attach_registers`).
+                    let quadro = gpu
+                        .facts
+                        .as_ref()
+                        .is_some_and(|f| f.brand_caps & super::brand_caps::QUADRO != 0);
+                    let mut attached = gpu.attached?;
+                    attached.flags.bit4 = quadro;
+                    Some(attached)
+                })
                 .filter(|gpu| floor.is_none_or(|floor| gpu.gpu_instance > floor))
                 .min_by_key(|gpu| gpu.gpu_instance);
             floor = Some(found?.gpu_instance);
@@ -735,14 +804,44 @@ impl SystemView for GpuTable {
     fn cpu_info(&self) -> Option<HostCpuInfo> {
         self.props.cpu_info_valid.then_some(self.props.cpu_info)
     }
+    /// `gpumgrGetGpuInitStatus` (620.85.02 `gpu_mgr.c:2774-2786`): the first slot, in index order, whose
+    /// `gpuId` matches; a free slot holds `INVALID_ID` and keeps the init record of the GPU it last held.
+    fn init_status(&self, gpu_id: u32) -> Option<Option<NvStatus>> {
+        let slot = self.gpus.iter().position(|entry| match entry {
+            Some(gpu) => gpu.card.gpu_id == gpu_id,
+            None => gpu_id == INVALID_ID,
+        })?;
+        Some(self.init_status[slot])
+    }
     fn memop(&self) -> bool {
         self.props.memop
+    }
+    fn rm_instance_id(&self) -> u64 {
+        self.props.rm_instance_id
     }
     fn force_p2p(&self) -> u32 {
         self.force_p2p
     }
+    /// Whether `gpu_id`'s chip is known to have no PCIe P2P mailbox. A GPU without facts, which
+    /// no probed GPU is, does not count as one.
+    fn lacks_p2p_mailbox(&self, gpu_id: u32) -> bool {
+        self.gpus
+            .iter()
+            .flatten()
+            .find(|gpu| gpu.card.gpu_id == gpu_id)
+            .and_then(|gpu| gpu.facts.as_ref()?.maxwell_pascal_chip())
+            .is_some_and(|chip| !chip.id.has_p2p_mailbox())
+    }
     fn pcie_p2p_allowed(&self, gpu_a: u32, gpu_b: u32) -> bool {
         self.pcie_p2p_allowed_pair(gpu_a, gpu_b)
+    }
+    fn has_egm_peer_ids(&self, gpu_id: u32) -> bool {
+        self.gpus
+            .iter()
+            .flatten()
+            .find(|gpu| gpu.card.gpu_id == gpu_id)
+            .and_then(|gpu| ArchFamily::from_boot0_arch(gpu.facts.as_ref()?.arch()[0]))
+            .is_some_and(ArchFamily::hopper_plus)
     }
     fn nvlink_link_mask(&self, local_gpu: u32, remote_gpu: u32) -> u8 {
         let Some(gpu) = self
@@ -766,6 +865,14 @@ impl SystemView for GpuTable {
     }
     fn fabric(&self) -> [bool; 3] {
         self.props.fabric
+    }
+    fn gid_uuid(&self, gpu_id: u32) -> Option<[u8; 16]> {
+        self.gpus
+            .iter()
+            .flatten()
+            .find(|gpu| gpu.card.gpu_id == gpu_id)
+            .and_then(|gpu| gpu.facts.as_ref())
+            .map(|facts| facts.gid_uuid(gpu_id))
     }
     fn pci_info(&self, gpu_id: u32) -> Option<(u32, u16, u16)> {
         self.gpus
@@ -817,8 +924,8 @@ pub fn wait_open_complete(bytes: &mut [u8]) -> i32 {
     if bytes.len() != 8 {
         return EINVAL;
     }
-    bytes[0..4].copy_from_slice(&0i32.to_le_bytes());
-    bytes[4..8].copy_from_slice(&0u32.to_le_bytes());
+    crate::le::idx::put_u32(bytes, 0, 0);
+    crate::le::idx::put_u32(bytes, 4, 0);
     0
 }
 
@@ -830,17 +937,17 @@ pub fn numa_info(memblock_size: u64, bytes: &mut [u8]) -> i32 {
     if bytes.len() != 0x230 {
         return EINVAL;
     }
-    let num_entries = u32::from_le_bytes(bytes[0x228..0x22c].try_into().unwrap());
+    let num_entries = crate::le::idx::u32(bytes, 0x228);
     if num_entries > 64 {
         return EBUSY;
     }
-    bytes[0x00..0x04].copy_from_slice(&(-1i32).to_le_bytes());
-    bytes[0x04..0x08].copy_from_slice(&0i32.to_le_bytes());
-    bytes[0x08..0x10].copy_from_slice(&memblock_size.to_le_bytes());
-    bytes[0x10..0x18].copy_from_slice(&0u64.to_le_bytes());
-    bytes[0x18..0x20].copy_from_slice(&0u64.to_le_bytes());
+    crate::le::idx::put_u32(bytes, 0x00, (-1i32) as u32);
+    crate::le::idx::put_u32(bytes, 0x04, 0);
+    crate::le::idx::put_u64(bytes, 0x08, memblock_size);
+    crate::le::idx::put_u64(bytes, 0x10, 0);
+    crate::le::idx::put_u64(bytes, 0x18, 0);
     bytes[0x20] = 0;
-    bytes[0x228..0x22c].copy_from_slice(&0u32.to_le_bytes());
+    crate::le::idx::put_u32(bytes, 0x228, 0);
     0
 }
 
@@ -1000,6 +1107,63 @@ mod tests {
         assert_eq!(table.release(0), None);
     }
 
+    /// `gpumgrGetGpuInitStatus` (620.85.02 `gpu_mgr.c:2765-2800`) reads the probed slot's `bInitAttempted` /
+    /// `initStatus`, which `gpumgrSetGpuInitStatus` (`:2845-2864`) sets at init, `gpumgrRegisterGpuId` (`:788`)
+    /// clears, and neither the last close nor `gpumgrUnregisterGpuId` (`:812-832`) touches: a probed GPU never
+    /// opened is INVALID_STATE, an opened one answers OK after its last close too, a removed GPU's id is
+    /// INVALID_ARGUMENT while its freed slot (id `INVALID_ID`) keeps the record, and a GPU added to that slot
+    /// starts without one.
+    #[test]
+    fn init_status_outlives_the_last_close_until_removal() {
+        use crate::rmapi::client::gpu_init_status;
+        let query = |table: &GpuTable, gpu_id: u32| {
+            let mut block = [0xa5u8; 8];
+            block[..4].copy_from_slice(&gpu_id.to_le_bytes());
+            let rc = gpu_init_status(table, &mut block);
+            (rc, u32::from_le_bytes(block[4..].try_into().unwrap()))
+        };
+        let untouched = 0xa5a5_a5a5;
+        let make = |bus, minor| Gpu {
+            card: card(bus, minor),
+            extra: 0,
+            excluded: false,
+            attached: None,
+            facts: None,
+            opens: 0,
+        };
+        let mut table = GpuTable::new();
+        assert_eq!(table.add(make(0xb3, 0)), Ok(0));
+        assert_eq!(table.add(make(0x1a, 1)), Ok(1));
+        // Probed, never initialized.
+        assert_eq!(query(&table, 0xb300), (status::INVALID_STATE, untouched));
+        // Initialized and attached; the other GPU stays without an attempt.
+        assert_eq!((table.open(0), table.open(0)), (Ok(()), Ok(())));
+        assert_eq!(query(&table, 0xb300), (status::OK, 0));
+        assert_eq!(query(&table, 0x1a00), (status::INVALID_STATE, untouched));
+        // The last close detaches the GPU; its init status stays.
+        assert_eq!(table.release(0), None);
+        assert_eq!(table.release(0), Some(0xb300));
+        assert_eq!(table.attached(0), None);
+        assert_eq!(query(&table, 0xb300), (status::OK, 0));
+        // A free slot exists: INVALID_ID finds one never used.
+        assert_eq!(
+            query(&table, INVALID_ID),
+            (status::INVALID_STATE, untouched)
+        );
+        // Removal: the id is gone, the freed slot (the first free one) keeps the record.
+        assert_eq!(table.remove(0xb300), Ok(()));
+        assert_eq!(query(&table, 0xb300), (status::INVALID_ARGUMENT, untouched));
+        assert_eq!(query(&table, INVALID_ID), (status::OK, 0));
+        assert_eq!(query(&table, 0x1a00), (status::INVALID_STATE, untouched));
+        // A GPU added to the freed slot starts without an attempt.
+        assert_eq!(table.add(make(0x65, 2)), Ok(1));
+        assert_eq!(query(&table, 0x6500), (status::INVALID_STATE, untouched));
+        assert_eq!(
+            query(&table, INVALID_ID),
+            (status::INVALID_STATE, untouched)
+        );
+    }
+
     #[test]
     fn last_open_is_the_release_that_detaches() {
         let mut table = GpuTable::new();
@@ -1054,6 +1218,47 @@ mod tests {
         assert_eq!(sli(0x1300_00a1, 0x15f8_10de), (0x40, 0x40));
         assert_eq!(sli(0x1400_00a1, 0x1db5_10de), (0, 0));
         assert_eq!(sli(0x1320_00a1, 0x1b06_10de), (0, 0));
+    }
+
+    /// Stock 580.178.04 `_nv031410rm` sets `gpuFlags` bit 4 (0x10) of 0x205 and 0x202 for a Quadro that is not an
+    /// NVS. A public recording of eight Tesla V100 has 0x10, and 0x11 with IN_USE (bit 0).
+    #[test]
+    fn id_info_flags_bit4_follows_the_quadro_brand() {
+        use crate::rmapi::brand_caps::{NVS, QUADRO, TITAN};
+        use crate::rmapi::client::{id_info, id_info_v2};
+        use crate::rmapi::status;
+        let flags = |brand: u32, in_use: bool| {
+            let mut table = GpuTable::new();
+            let gpu = Gpu {
+                card: card(0xb3, 0),
+                extra: 0,
+                excluded: false,
+                attached: None,
+                facts: Some(GpuFacts::new(0x1400_00a1, 0x1db5_10de, 0x1249_10de, 0xa1)),
+                opens: 0,
+            };
+            assert_eq!(table.add(gpu), Ok(0));
+            assert_eq!(table.open(0), Ok(()));
+            // The order of the kernel: the brand arrives after the open.
+            table.facts_mut(0xb300).unwrap().brand_caps = brand;
+            table.set_in_use(0xb300, in_use);
+            let mut v2 = [0u8; 32];
+            v2[0..4].copy_from_slice(&0xb300u32.to_le_bytes());
+            assert_eq!(id_info_v2(&table, &mut v2), status::OK);
+            let mut v1 = [0u8; 40];
+            v1[0..4].copy_from_slice(&0xb300u32.to_le_bytes());
+            assert_eq!(id_info(&table, &mut v1), status::OK);
+            let word = |b: &[u8]| u32::from_le_bytes(b[4..8].try_into().unwrap());
+            assert_eq!(word(&v1), word(&v2));
+            word(&v2)
+        };
+        for (in_use, other) in [(false, 0), (true, 1)] {
+            assert_eq!(flags(QUADRO, in_use), 0x10 | other);
+            assert_eq!(flags(QUADRO | TITAN, in_use), 0x10 | other);
+            for brand in [0, NVS, TITAN] {
+                assert_eq!(flags(brand, in_use), other, "brand {brand}");
+            }
+        }
     }
 
     #[test]
@@ -1152,6 +1357,86 @@ mod tests {
         assert!(!table.invalidate_gv100_ce_from_earlier_runtime(0x0400));
         assert_eq!(table.facts(0x0400).unwrap().ce, CeState::NotLoaded);
         assert!(!table.invalidate_gv100_ce_from_earlier_runtime(0x9900));
+    }
+
+    /// Four GPUs, A to D: A is linked to B and C, B also to C, and D is a GP100 on its own.
+    #[test]
+    fn only_the_nvlinks_of_the_stopped_gpu_go_down() {
+        use crate::gpu::nvlink::NvlinkLiveLinkInfo;
+        const A: u32 = 0x0400;
+        const B: u32 = 0x0500;
+        const C: u32 = 0x0600;
+        const D: u32 = 0x0700;
+        let to = |remote_gpu_id: u32, remote_link: u8| NvlinkLiveLinkInfo {
+            active: true,
+            remote_gpu_id,
+            remote_link,
+        };
+        let down = NvlinkLiveLinkInfo::default();
+        let mut table = GpuTable::new();
+        for (minor, (boot0, links, mask)) in [
+            (
+                0x1400_00a1u32,
+                [to(B, 0), to(B, 1), to(C, 5), down, down, down],
+                0x07u32,
+            ),
+            (
+                0x1400_00a1,
+                [to(A, 0), to(A, 1), to(C, 3), down, down, down],
+                0x07,
+            ),
+            (
+                0x1400_00a1,
+                [down, down, down, to(B, 2), down, to(A, 2)],
+                0x28,
+            ),
+            (0x1300_00a1, [down; 6], 0x0f),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut facts = GpuFacts::new(boot0, 0x1db5_10de, 0x1249_10de, 0xa1);
+            facts.nvlink_links = links;
+            facts.active_nvlink_mask = mask;
+            let gpu = Gpu {
+                card: card(0x04 + minor as u8, minor as u32),
+                extra: 0,
+                excluded: false,
+                attached: None,
+                facts: Some(facts),
+                opens: 0,
+            };
+            assert_eq!(table.add(gpu), Ok(minor));
+        }
+        let state = |table: &GpuTable, gpu_id: u32| {
+            let facts = table.facts(gpu_id).unwrap();
+            (facts.nvlink_links, facts.active_nvlink_mask)
+        };
+        let before_d = state(&table, D);
+
+        table.drop_nvlinks_of(A);
+        assert_eq!(state(&table, A), ([down; 6], 0));
+        assert_eq!(
+            state(&table, B),
+            ([down, down, to(C, 3), down, down, down], 0x07)
+        );
+        assert_eq!(
+            state(&table, C),
+            ([down, down, down, to(B, 2), down, down], 0x28)
+        );
+        assert_eq!(state(&table, D), before_d);
+
+        // The GP100 keeps its mask, and an unknown GPU changes nothing.
+        table.drop_nvlinks_of(D);
+        table.drop_nvlinks_of(0x9900);
+        assert_eq!(state(&table, D), before_d);
+        assert_eq!(table.nvlink_link_mask(B, C), 0x04);
+        assert_eq!(table.nvlink_link_mask(C, B), 0x08);
+
+        // B was removed: it has no facts any more, and C still loses its end.
+        table.remove(B).unwrap();
+        table.drop_nvlinks_of(B);
+        assert_eq!(state(&table, C), ([down; 6], 0x28));
     }
 
     /// Deferred modeset VRAM frees from a removed GPU instance must never match or free

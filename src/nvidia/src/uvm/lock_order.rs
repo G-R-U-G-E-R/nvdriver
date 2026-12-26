@@ -46,7 +46,8 @@ pub enum Lock {
     Block,
     /// `nv_rs_uvm_pt_mutex`: every reader and writer of `PAGE_TREES` and of a tree's pages.
     Pt,
-    /// `nv_rs_uvm_kchan_mutex`: the UVM kernel channel's ring producer.
+    /// `nv_rs_uvm_kchan_mutex<n>`: the producer of one GPU's UVM kernel channel ring, one mutex per push port as stock
+    /// has one lock per channel pool. A path takes at most one: a push goes to one GPU's channel.
     Producer,
     /// The DMA adapter's per-GPU `ctx->lock` (the live work-submit token read).
     CtxLock,
@@ -103,7 +104,7 @@ pub enum Step {
     /// invalidate did not complete (`flush_tree_tlb_*` with `uvm_r620_kchan` below 2 or after a failed push). It waits
     /// on the RM request slot, which an RPC may hold.
     WorkerFallback,
-    /// A push on the UVM kernel channel, waited for (takes and drops [`Lock::Producer`] itself).
+    /// A push on a GPU's UVM kernel channel, waited for (takes and drops that GPU's [`Lock::Producer`] itself).
     Push,
     /// `cancel_delayed_work_sync` of the fault poller: waits for a pass in progress.
     StopPoller,
@@ -540,6 +541,46 @@ pub const PATHS: &[Path] = &[
             Take(Producer),
             Drop(Producer),
             Drop(RmapiNode),
+        ],
+    },
+    Path {
+        name: "uvm_r620::link (REGISTER_FAULT_BUFFER under the RM API node lock, then the GPU's slot published and \
+               the servicer started under the fault service mutex, #2071 step 2b)",
+        servicer: false,
+        steps: &[
+            Take(RmapiNode),
+            Rpc,
+            // `uvm_kchan::userd_in_video`
+            Take(Producer),
+            Drop(Producer),
+            Take(FaultService),
+            Drop(FaultService),
+            Drop(RmapiNode),
+        ],
+    },
+    Path {
+        name: "uvm_r620::unlink (the servicer stopped and the slot withdrawn under the fault service mutex, then \
+               UNREGISTER_FAULT_BUFFER under the RM API node lock alone, #2071 step 2b)",
+        servicer: false,
+        steps: &[
+            Take(RmapiNode),
+            Take(FaultService),
+            Drop(FaultService),
+            Rpc,
+            Drop(RmapiNode),
+        ],
+    },
+    Path {
+        name: "fault poll worker, R620 pass without the RM API node lock (nv_rs_uvm_service_r620: nv_rs_uvm_lock only \
+               tried, then uvm_r620::poll_without_rm_lock under the fault service mutex, #2071 step 2b)",
+        servicer: false,
+        steps: &[
+            TryTake(Uvm),
+            Take(FaultService),
+            Push,
+            Push,
+            Drop(FaultService),
+            Drop(Uvm),
         ],
     },
     // ---- managed plan S7: hardware fault-buffer interrupt delivery (`uvm_r620_fault_irq=1`) ----

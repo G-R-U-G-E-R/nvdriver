@@ -357,6 +357,124 @@ H3a, H3b-1..3, H3c and H3d are on `review/uvm-hmm-h3`, gate-green. To try it on 
 and MMU notifiers. `UVM_PAGEABLE_MEM_ACCESS` then reports 1 (CUDA attribute 88), and a kernel on `malloc()` memory
 faults, is deferred, resolved by the fault worker and replayed. Pages stay in system memory (H4: migration).
 
+## 13. H4 on master's fault path: migration to video memory (plan, 2026-12-23)
+
+H3 maps a pageable page where the CPU has it (§11.5). H4 adds what stock 615 does when its residency policy puts the
+page on the faulting GPU: a device-private page in that GPU's video memory, `migrate_vma_*`, the copy, and the way
+back on a CPU fault. What stock does is unchanged from the first plan (§12 of `review/uvm-hmm-h4`, 2026-12-14, [S]
+OGKM 615.71.09 `kernel-open/nvidia-uvm/`: `uvm_devmem.c`, `uvm_hmm.c:2121-3200`, `uvm_va_block.c:11283-11485`); that
+section is carried over below where a step needs it.
+
+### 13.1 The first H4 and what it showed
+
+`review/uvm-hmm-h4` (`64cdadf9`, H4a-H4e, gate-green on 2026-12-14) was built on the old H0 (`ga10x_faults.rs`) and
+copied on a channel of its own (`hmm-ce`: `gpu/ce_copy.rs` for the CE methods, a second `ga10x_kchan` binding). On the
+card [HW, 2026-12-14, PR evidence run 2, `wip-stuff2` `83b9dfe2`, nvdiag 26 with `uvm_hmm_migration=1`] that channel
+never came up: its build failed in step d with status 0x63, retried 47550 times; `hmm_check` then answered 700
+everywhere and `hmm_migrate_check` timed out. No oops, taint unchanged. Migration itself was never reached on the card.
+
+### 13.2 What changes on master
+
+- **Fault entry:** H3's deferred worker (`uvm_r620` mode 3, `nv_rs_uvm_hmm_pass`) instead of `ga10x_faults.rs`.
+- **The copy:** master's UVM kernel channel (`uvm_kchan`, built as stock builds a CE channel, one push at a time through
+  `uvm_kchan::push_wait`) and `nv_rs_core::gpu::uvm_push::Push::memcopy`, which already encodes stock's
+  `uvm_hal_*_ce_memcopy` with physical `Address`es in either aperture. The first H4's `ce_copy.rs`, its own CE channel
+  and that channel's binding are dropped. H4 is the first caller of `memcopy` in the kernel side, so its first card run
+  is also the first CE copy on `uvm_kchan` (until now it only carries replays, cancels and invalidates).
+- **Lock order (the first plan's open point):** `push_wait` runs under the RM API node lock, which is taken before
+  `mmap_lock` elsewhere, while the copy runs with `mmap_lock` held and the source pages locked by `migrate_vma_setup`.
+  As H3b-3's map step: `nv_rs_rmapi_node_trylock` there; on contention the migration is abandoned
+  (`migrate_vma_finalize` with nothing committed, the chunks freed) and the page stays queued for the next pass.
+
+### 13.3 Steps (each its own PR on the one before, gate per push; nothing migrates before H4e)
+
+| Step | Content | From the first H4 |
+|---|---|---|
+| **H4a** | Device-private pagemap per GPU, sized to its allocatable video memory (`request_free_mem_region`, `memremap_pages`, owner shared with the notifier filter), kept for reuse at GPU removal, freed at unload; ops inert (`page_free` warns, `migrate_to_ram` SIGBUS). No caller. | `6b612dd7` as is |
+| **H4b** | Video memory for device pages (2 MiB roots under `INTERNAL_CLIENT_HMM_VRAM` through `kernel_vram_alloc`, the allocation the modeset scanout path uses too; pages handed out from them in `hmm_adapter.c`, returned through `page_free`), and the copy: `nv_rs_uvm_hmm_copy` / `_zero`, one `push_wait` with `memcopy(Physical(..), Physical(..), PAGE_SIZE)` or `memset_8`. Ampere, Ada and Turing: `Push::new` takes the channel's CE class, so `uvm_push` encodes Turing's CE methods with no PLC bit (`TURING_DMA_COPY_A`, `ce::plc_mode` 0; `uvm_maxwell_ce_plc_mode` in 580.178.04; `TURING_MEMCOPY` / `TURING_MEMSET` vectors) and Ampere's/Ada's with DISABLE_PLC. No caller. | `87765cd4`; copy new |
+| **H4c** | GPU fault -> migrate in the deferred worker: residency = the faulting GPU unless `uvm_hmm_must_use_sysmem` (stock default without policy ioctls), pre-allocate, `migrate_vma_setup` (`SELECT_SYSTEM | DEVICE_PRIVATE`, owner), DMA-map the source, copy, `migrate_vma_pages`, the video PTE in the tree, `migrate_vma_finalize`; nothing isolated -> H3's system mapping. The notifier skips its own `MMU_NOTIFY_MIGRATE`. | `c0118ea0`, `2782f6e5`, `c68fc1d5` |
+| **H4d** | CPU fault on a device page (`migrate_to_ram`): system page, copy back, the GPU PTE retired through the block the device page names (cleared and TLB-invalidated, or the device page held), finalize; the RM API lock only tried (busy: `VM_FAULT_NOPAGE`, stock's `NV_ERR_BUSY_RETRY`). Also H4c's abort path: a migration that set its destination but does not reach `migrate_vma_pages` gives it back first (`nv_rs_hmm_migrate_drop_dst`), else finalize would install the uncopied device page. | `2c153a4e` |
+| **H4e** | Eviction at the VA space's end (`uvm_hmm_unregister_gpu`): its GPU PTEs retired first, then every device page one of its blocks names back to system memory (`migrate_device_range`, the copy, a zeroed page if it fails, as stock), bounded retries (a page whose address a GPU may still translate is skipped: left in video memory, logged; stock divergence SD-114), emptied roots back to the RM allocator; the ranges put back at module unload. The same eviction at GA10x end, at GPU removal and before a suspend's teardown, under the RM API node lock while the GPU can still copy (`nv_rs_uvm_hmm_gpu_evict`); the GPU's range is then retired, so no copy, mapping or root allocation reaches a GPU bound later at the same gpu_id, and a page left on it is zeroed at its next CPU access. A copy submitted but not confirmed keeps its system page, and a copy into video memory its destination's video memory too, until the GPU's DMA is confirmed stopped (recorded under the RM API node lock, before teardown can confirm the stop). The GPU stays reachable for those copies and TLB invalidates while its teardown evicts (`ga10x::get_hmm`), and the driver's own migrations still advance the notifier sequence, so another GPU's block retries a fault result taken before the page moved. The switch: module parameter `uvm_hmm_migration` (default off until the card comparison holds). | `ce2e0e7c` |
+
+### 13.4 Evidence for the H4 PRs
+
+- [O] Stock 615 on the same card: nvdiag 26 (`hmm_check`, `hmm_migrate_check` on `malloc()` memory, GPU first touch),
+  with where the pages end up (`/proc/<pid>/numa_maps` or the migration counters) and the timing, for the comparison.
+  **Still to run.**
+- [HW] RTX 4090 (AD102), stock 615.71.09 userspace, nvidia_rs with `uvm_kchan=1 uvm_r620_faults=3` (2026-12-23):
+  `wip/hmm_migrate_check.py` with `uvm_hmm_migration=1` (`evidence/hmm-migrate-check-ad102-nvidia_rs-h4-migration-on.txt`:
+  16 MiB of GPU-written pages take 16 MiB of video memory, the CPU read-back takes 4145 faults that migrate them back,
+  eight rounds of CPU and GPU writes keep both, munmap and a process that ends with device pages leave the GPU working,
+  RESULT PASS) and with `uvm_hmm_migration=0` (`evidence/hmm-migrate-check-ad102-nvidia_rs-h3-migration-off.txt`: the
+  same checks pass, no video memory, no CPU faults). The check lines are identical; only the INFO lines differ. No Xid,
+  no oops in either run. `wip/nvrs-hmm.py` (small, 64 MiB, zapped private mapping, shared mapping) passes in both.
+- Before H4b's first card run: one `memcopy` push on `uvm_kchan` alone (a test hook, sys -> vid -> sys and compare),
+  one GPU, health-checked, since it is the channel's first copy.
+- [HW, to run] CMP 50HX (TU102, 64 MiB BAR1, 580.178.04 GSP-RM): `uvm_kchan=1 uvm_r620_faults=3 uvm_hmm_migration=1`,
+  `hmm_migrate_check` with video memory used about 16 MiB for 16 MiB of GPU-written pages and the CPU faults migrating
+  them back, as the AD102 run; the same with `uvm_hmm_migration=0` for no video memory. This is also the first CE
+  `memcopy` push on `uvm_kchan` on Turing (its CE class `TURING_DMA_COPY_A` has no PLC bit).
+
+## 14. H4, second part: `UVM_MIGRATE` on pageable memory (plan, 2026-12-24)
+
+§6 gives H4 three parts: device-private pages, `migrate_vma_*`, and `UVM_MIGRATE` on HMM ranges. §13 (#2537) did the
+first two for a GPU fault. This section covers the third: `cudaMemPrefetchAsync` on `malloc()` memory, which libcuda
+sends as `UVM_MIGRATE` over a range that no UVM VA range covers. Today `VaSpace::migrate` refuses such a range with
+`NV_ERR_INVALID_ADDRESS` (it accepts only `is_managed_range`). Stock 615 accepts it and migrates. That is a parity gap
+even with `uvm_hmm_migration=0`.
+
+### 14.1 What stock does ([S] OGKM 615.71.09 `kernel-open/nvidia-uvm/`)
+
+- **Range type.** `uvm_api_migrate` (`uvm_migrate.c:839-1066`) takes the mm (`uvm_va_space_mm_or_current_retain_lock`)
+  before the VA space lock and asks `uvm_api_range_type_check` (`uvm_policy.c:60-104`). A range that overlaps no VA
+  range is `UVM_API_RANGE_TYPE_CDMM` when `pageable.access_enabled`, an mm, `uvm_is_valid_vma_range` (VMAs cover it
+  without a hole, `uvm_policy.c:40-58`) and `pageable.cdmm_enabled` all hold. `cdmm_enabled` is set at VA-space
+  creation (`uvm_va_space.c:318`) and at the first GPU's registration becomes `!gpu->mem_info.numa.enabled`
+  (`uvm_va_space.c:845`): true for every discrete GPU nvidia_rs drives. Otherwise `INVALID`. ATS (`NUMA`) is not
+  reached on x86 without ATS.
+- **Destination.** For `CDMM` with a GPU destination and `!pageable.migrations_enabled`, the destination becomes the
+  CPU (`uvm_migrate.c:992-995`). `migrations_enabled` is on with pageable access unless `uvm_disable_sam_migration` or
+  `UVM_INIT_FLAGS_DISABLE_PAGEABLE_MIGRATIONS` (`uvm_va_space.c:205-217`). The other checks (`INVALID_DEVICE` without a
+  GPU VA space, `OUT_OF_RANGE`, semaphore checks) come before the type check and are the managed path's.
+- **Walk.** `uvm_migrate` with `first_managed_range == NULL` does one pass (`uvm_migrate.c:649-652`).
+  `uvm_hmm_migrate_ranges` (`uvm_hmm.c:3464-3510`) creates or finds the HMM block of each address
+  (`hmm_va_block_find_create`, a block per 2 MiB, clipped to the VMA) and calls `hmm_migrate_range` ->
+  `uvm_va_block_migrate_locked` (`uvm_migrate.c:199-275`) -> `uvm_hmm_va_block_migrate_locked`
+  (`uvm_hmm.c:3319-3462`):
+  - GPU destination and `uvm_hmm_must_use_sysmem` -> `hmm_make_resident_cpu`.
+  - GPU destination: pre-allocate the GPU pages, `migrate_vma_setup` (`SELECT_SYSTEM | DEVICE_PRIVATE |
+    DEVICE_COHERENT`), copy, `migrate_vma_pages`, finalize; a page that is already this GPU's device page is only
+    mapped (`same_devmem`).
+  - CPU destination: `migrate_vma_setup` with `SELECT_DEVICE_PRIVATE | DEVICE_COHERENT` moves device pages back
+    (copy); pages that are not resident anywhere are faulted in by `hmm_make_resident_cpu` (`hmm_range_fault` with
+    `HMM_PFN_REQ_FAULT`, `| REQ_WRITE` on a `VM_WRITE` VMA, `uvm_hmm.c:2479-2549`).
+  - `migrate_vma_setup` failing (file-backed, `VM_SPECIAL`) -> `hmm_make_resident_cpu`.
+  - Mode `MAKE_RESIDENT_AND_MAP` (a GPU destination always, the CPU unless `SKIP_CPU_MAP`): the destination maps the
+    pages (`block_migrate_add_mappings`, `uvm_migrate.c:150-196`).
+- **Semaphore.** HMM migration is synchronous (`uvm_hmm.c:3316-3318`); the semaphore is released after it, from the
+  tracker (`uvm_migrate.c:1024-1031`).
+
+### 14.2 How it fits nvidia_rs
+
+The UVM ioctl runs in Rust under the RM API node lock and `nv_rs_uvm_lock` (`nv_rs_uvm_ioctl`). The HMM work needs the
+mm's `mmap_lock`, page locks and, for a device page, `migrate_to_ram`, which only tries the RM API lock (H4d). So the
+ioctl classifies and validates as stock, records the request, and the C side runs it after both locks go, as
+`nv_rs_uvm_file_tools_copy` does for the tools copies. The semaphore is released after the work, under the locks again,
+and the status of the work is the ioctl's.
+
+### 14.3 Steps
+
+| Step | Content |
+|---|---|
+| **H4f-1** | `UVM_MIGRATE` on a range no VA range covers, with pageable access and the VA space's mm: stock's checks under the locks (`VaSpace::migrate`), then, after them (`nv_rs_uvm_hmm_migrate_api`), the mm retained, the VMA half of the type check (`uvm_is_valid_vma_range`, `NV_ERR_INVALID_ADDRESS`) and the destination: the CPU unless the GPU is asked and `uvm_hmm_migration` (nvidia_rs's switch for `migrations_enabled`, default off) is on. CPU destination: each VMA populated as `uvm_populate_pageable_vma` does it (`handle_mm_fault` twice, then `get_user_pages_remote`, write access on a `VM_WRITE` VMA, a `VM_IO`/`VM_PFNMAP` one for write without GUP, `uvm_populate_pageable.c:92-157`): a device page comes back through `migrate_to_ram` (H4d), an absent page is faulted in. The semaphore after it. A GPU destination with migration on returns `NV_OK` without moving the pages, which move at their first GPU fault (stock divergence SD-172, with the other differences of the post-lock step). |
+| **H4f-2** | GPU destination: per page the H4c migration (`nv_rs_uvm_hmm_migrate`) without a fault to answer: pre-allocate, `migrate_vma_setup`, copy, the video PTE written (`MAKE_RESIDENT_AND_MAP`), finalize; `uvm_hmm_must_use_sysmem` and a failed setup -> the CPU path of H4f-1 for that page; a busy lock retried in process context after dropping `mmap_lock`. |
+| **H4f-3** | The other range ioctls on `Cdmm` (`SET_PREFERRED_LOCATION`, `SET_ACCESSED_BY`, read duplication, `UVM_MIGRATE_RANGE_GROUP` does not apply): stock's HMM policy (`uvm_hmm_set_preferred_location`, ...), REA first. |
+
+### 14.4 Evidence still to take
+
+- [O] Stock 615 on the RTX 4090: `cudaMemPrefetchAsync` on `malloc()` memory to the GPU and back to the CPU, the
+  `UVM_MIGRATE` parameters and status libcuda sends (`capture_process_scenario`), and where the pages end up.
+
 ### H2 follow-up: open-module environment from the negotiated RM major
 
 H2 treats a UVM file as open-module when a 6xx driver profile is active. A process that negotiated RM

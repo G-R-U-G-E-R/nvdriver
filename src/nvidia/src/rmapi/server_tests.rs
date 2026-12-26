@@ -4,6 +4,7 @@ use super::client::UserWrites;
 use super::client::{ACCESS_DEBUG, ACCESS_DUP_OBJECT};
 use super::control_table::ControlMethod;
 use super::server::*;
+use super::slab::RmAlloc;
 use super::status;
 use crate::resources::{self, ResourceDescriptor};
 use nv_rs_abi::NvStatus;
@@ -46,8 +47,8 @@ const EMPTY: Table = Table {
     imex: 0,
 };
 
-fn client<const C: usize, const R: usize>(
-    server: &mut Server<C, R>,
+fn client<const C: usize, const R: usize, A: RmAlloc>(
+    server: &mut Server<C, R, A>,
     objects: &mut impl Objects,
 ) -> u32 {
     let mut request = Alloc {
@@ -64,8 +65,8 @@ fn client<const C: usize, const R: usize>(
     request.new
 }
 
-fn child<const C: usize, const R: usize>(
-    server: &mut Server<C, R>,
+fn child<const C: usize, const R: usize, A: RmAlloc>(
+    server: &mut Server<C, R, A>,
     objects: &mut impl Objects,
     root: u32,
     parent: u32,
@@ -86,7 +87,7 @@ fn child<const C: usize, const R: usize>(
 
 /// The tree of the workload's context: device, subdevice, a VA space, a channel group with
 /// a context share and two channels carrying engine objects, and memory.
-fn workload_tree(server: &mut Server<4, 64>, objects: &mut AnyClass) -> (u32, Vec<Node>) {
+fn workload_tree(server: &mut Server<4, 64>, objects: &mut impl Objects) -> (u32, Vec<Node>) {
     let root = client(server, objects);
     let nodes: Vec<Node> = [
         (root, 0x100, 0x80),
@@ -112,13 +113,7 @@ fn workload_tree(server: &mut Server<4, 64>, objects: &mut AnyClass) -> (u32, Ve
             status::OK,
             "{handle:#x}"
         );
-        let descriptor = resources::lookup(class).unwrap();
-        Node {
-            parent,
-            handle,
-            key: (descriptor.internal_class, handle),
-            high: descriptor.free_priority != 0,
-        }
+        Node::new(parent, handle, class)
     })
     .collect();
     (root, nodes)
@@ -131,30 +126,62 @@ struct Node {
     key: (u32, u32),
     high: bool,
 }
+impl Node {
+    fn new(parent: u32, handle: u32, class: u32) -> Self {
+        let descriptor = resources::lookup(class).unwrap();
+        Self {
+            parent,
+            handle,
+            key: (descriptor.internal_class, handle),
+            high: descriptor.free_priority != 0,
+        }
+    }
+}
 
 /// The public algorithm written out directly: clientUpdatePendingFreeList (prepend the
-/// target, then recurse into its children in child-map order with bMove) and
+/// target, then recurse into its children in child-map order and its dependants, those
+/// for which `depends(dependant, object)`, in dependant-map order, with bMove) and
 /// rmclientPostProcessPendingFreeList (each high-priority entry, in list order up to the
 /// freed target, is updated again).
-fn reference_order(nodes: &[Node], target: u32, target_is_client: bool) -> Vec<u32> {
-    fn update(nodes: &[Node], list: &mut Vec<u32>, handle: u32) {
+fn reference_order(
+    nodes: &[Node],
+    depends: &dyn Fn(u32, u32) -> bool,
+    target: u32,
+    target_is_client: bool,
+) -> Vec<u32> {
+    fn update(
+        nodes: &[Node],
+        depends: &dyn Fn(u32, u32) -> bool,
+        list: &mut Vec<u32>,
+        handle: u32,
+    ) {
         list.retain(|entry| *entry != handle);
         list.insert(0, handle);
-        let mut children: Vec<&Node> = nodes.iter().filter(|node| node.parent == handle).collect();
-        children.sort_by_key(|node| node.key);
-        for node in children {
-            update(nodes, list, node.handle);
+        let mut related: Vec<(bool, &Node)> = nodes
+            .iter()
+            .filter(|node| node.parent == handle)
+            .map(|node| (false, node))
+            .collect();
+        related.extend(
+            nodes
+                .iter()
+                .filter(|node| depends(node.handle, handle))
+                .map(|node| (true, node)),
+        );
+        related.sort_by_key(|(dependant, node)| (*dependant, node.key));
+        for (_, node) in related {
+            update(nodes, depends, list, node.handle);
         }
     }
     let mut list = Vec::new();
-    update(nodes, &mut list, target);
+    update(nodes, depends, &mut list, target);
     let snapshot = list.clone();
     for handle in snapshot {
         if handle == target {
             break;
         }
         if nodes.iter().any(|node| node.handle == handle && node.high) {
-            update(nodes, &mut list, handle);
+            update(nodes, depends, &mut list, handle);
         }
     }
     if target_is_client {
@@ -179,7 +206,7 @@ fn destruction_order_follows_the_pending_free_list() {
         let freed = server.free(&CALLER, root, handle, &mut objects);
         assert_eq!(freed.status, status::OK);
         assert_eq!(freed.client, whole_client);
-        let mut expected = reference_order(&nodes, handle, whole_client);
+        let mut expected = reference_order(&nodes, &|_, _| false, handle, whole_client);
         if whole_client {
             expected.push(root);
         }
@@ -190,6 +217,211 @@ fn destruction_order_follows_the_pending_free_list() {
             assert!(server.object(root, handle).is_none());
             assert_eq!(server.resource_count(), nodes.len() - expected.len());
         }
+    }
+}
+
+/// Constructs every class and takes the dependencies from `depends(dependant, object)` (handles), of the objects of
+/// class `owner` only when that is not 0. Records the destruction order and counts the questions asked.
+struct Edges<F> {
+    depends: F,
+    owner: u32,
+    asked: core::cell::Cell<usize>,
+    destroyed: Vec<u32>,
+}
+impl<F: Fn(u32, u32) -> bool> Edges<F> {
+    fn new(owner: u32, depends: F) -> Self {
+        Self {
+            depends,
+            owner,
+            asked: core::cell::Cell::new(0),
+            destroyed: Vec::new(),
+        }
+    }
+}
+impl<F: Fn(u32, u32) -> bool> Objects for Edges<F> {
+    fn construct(
+        &mut self,
+        _: &ObjectRef,
+        _: &'static ResourceDescriptor,
+        _: &mut [u8],
+        _: &Scope,
+    ) -> NvStatus {
+        status::OK
+    }
+    fn destruct(&mut self, object: &ObjectRef) {
+        self.destroyed.push(object.handle);
+    }
+    fn control(&mut self, _: &ObjectRef, _: &ControlMethod, _: &mut [u8]) -> NvStatus {
+        status::NOT_SUPPORTED
+    }
+    fn depends_on(&self, candidate: &ObjectRef, object: &ObjectRef) -> bool {
+        self.asked.set(self.asked.get() + 1);
+        (self.depends)(candidate.handle, object.handle)
+    }
+    fn may_have_dependants(&self, object: &ObjectRef) -> bool {
+        self.owner == 0 || object.class == self.owner
+    }
+}
+
+/// The workload's tree with dependencies thrown in at random (an object only depends on one allocated before it, so
+/// there is no cycle): whatever is freed, the list has the public algorithm's order, entries that are moved several
+/// times and dependants outside the freed subtree included.
+#[test]
+fn destruction_order_follows_the_pending_free_list_with_dependants() {
+    for seed in 0..64u32 {
+        let depends = |candidate: u32, object: u32| {
+            let mix = (candidate.wrapping_mul(0x9e37_79b1) ^ object.wrapping_mul(0x85eb_ca77))
+                .wrapping_add(seed)
+                .wrapping_mul(0xc2b2_ae35);
+            (0x100..candidate).contains(&object) && (mix >> 16) % 6 == 0
+        };
+        let mut targets = std::vec![0u32];
+        while let Some(target) = targets.pop() {
+            let mut server = std::boxed::Box::new(Server::<4, 64>::new());
+            let mut objects = Edges::new(0, depends);
+            let (root, nodes) = workload_tree(&mut server, &mut objects);
+            let (handle, whole_client) = if target == 0 {
+                targets.extend(nodes.iter().map(|node| node.handle));
+                (root, true)
+            } else {
+                (target, false)
+            };
+            let freed = server.free(&CALLER, root, handle, &mut objects);
+            assert_eq!(freed.status, status::OK);
+            let mut expected = reference_order(&nodes, &depends, handle, whole_client);
+            if whole_client {
+                expected.push(root);
+            }
+            assert_eq!(
+                objects.destroyed, expected,
+                "seed {seed} target {target:#x}"
+            );
+        }
+    }
+}
+
+/// A client with one VA space and `count` memory objects that depend on it, allocated from the highest handle down.
+fn memory_client<A: RmAlloc>(
+    server: &mut Server<4, 0, A>,
+    objects: &mut impl Objects,
+    count: u32,
+) -> (u32, Vec<Node>) {
+    let root = client(server, objects);
+    let nodes: Vec<Node> = [(root, 0x100, 0x80), (0x100, 0x110, 0x90f1)]
+        .into_iter()
+        .chain((0..count).rev().map(|n| (0x100, 0x1_0000 + n * 0x11, 0x40)))
+        .map(|(parent, handle, class)| {
+            assert_eq!(
+                child(server, objects, root, parent, handle, class),
+                status::OK,
+                "{handle:#x}"
+            );
+            Node::new(parent, handle, class)
+        })
+        .collect();
+    (root, nodes)
+}
+
+/// Freeing a VA space that a thousand objects depend on asks each object a few times whether it does, not once for
+/// every dependant found: the walk collects the dependants of an object in passes over the table that each find many.
+#[test]
+fn the_dependants_of_one_object_are_collected_in_a_few_passes() {
+    const COUNT: u32 = 1000;
+    let mut server = std::boxed::Box::new(Server::<4, 0>::new());
+    let mut objects = Edges::new(0x90f1, |candidate, object| {
+        object == 0x110 && candidate >= 0x1_0000
+    });
+    let (root, _) = memory_client(&mut server, &mut objects, COUNT);
+    let live = server.resource_count();
+    let freed = server.free(&CALLER, root, 0x110, &mut objects);
+    assert_eq!(freed.status, status::OK);
+    assert_eq!(objects.destroyed.len(), COUNT as usize + 1);
+    let asked = objects.asked.get();
+    assert!(asked <= 4 * live, "{asked} questions for {live} objects");
+}
+
+/// A client with far more children and dependants of one object than one pass of the walk takes along is freed in the
+/// public algorithm's order, and nothing is allocated for it.
+#[test]
+fn a_large_client_is_freed_in_order_without_allocating() {
+    let depends = |candidate: u32, object: u32| object == 0x110 && candidate >= 0x1_0000;
+    for target in [0u32, 0x100, 0x110] {
+        VEC_LIMIT.with(|limit| limit.set(usize::MAX));
+        let mut server = std::boxed::Box::new(Server::<4, 0, LimitedAlloc>::new());
+        let mut objects = Edges::new(0x90f1, depends);
+        let (root, nodes) = memory_client(&mut server, &mut objects, 600);
+        let (handle, whole_client) = if target == 0 {
+            (root, true)
+        } else {
+            (target, false)
+        };
+        VEC_LIMIT.with(|limit| limit.set(0));
+        let freed = server.free(&CALLER, root, handle, &mut objects);
+        VEC_LIMIT.with(|limit| limit.set(usize::MAX));
+        assert_eq!((freed.status, freed.client), (status::OK, whole_client));
+        let mut expected = reference_order(&nodes, &depends, handle, whole_client);
+        if whole_client {
+            expected.push(root);
+        }
+        assert!(objects.destroyed == expected, "target {target:#x}");
+    }
+}
+
+/// A chain of dependants that is longer than the walk is deep: the walk lists the freed object and what
+/// depends on it, `MAX_WALK_DEPTH` objects in all, and nothing below them.
+#[test]
+fn the_walk_lists_nothing_below_its_last_level() {
+    let handle = |n: u32| 0x1_0000 + n * 0x11;
+    let mut server = std::boxed::Box::new(Server::<4, 0>::new());
+    let mut objects = Edges::new(0, |candidate, object| {
+        object >= handle(0) && candidate == object + 0x11
+    });
+    let (root, _) = memory_client(&mut server, &mut objects, 20);
+    let freed = server.free(&CALLER, root, handle(0), &mut objects);
+    assert_eq!(freed.status, status::OK);
+    let expected: Vec<u32> = (0..u32::from(MAX_WALK_DEPTH)).rev().map(handle).collect();
+    assert_eq!(objects.destroyed, expected);
+}
+
+/// What the free of a client costs by its size: `memory` has one VA space with memory objects that depend on it,
+/// `channels` a third of its objects each as channels, their engine objects and memory. Timing, so not run by default:
+/// `cargo test --release -p nv-rs-core client_free_cost_by_size -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn client_free_cost_by_size() {
+    for size in [1000u32, 2000, 4000, 8000, 16000] {
+        let depends = |candidate: u32, object: u32| object == 0x110 && candidate >= 0x1_0000;
+        let time = |channels: bool| {
+            let mut server = std::boxed::Box::new(Server::<4, 0>::new());
+            let mut objects = Edges::new(0x90f1, depends);
+            let (memory, channels) = if channels {
+                (size / 3, size / 3)
+            } else {
+                (size, 0)
+            };
+            let (root, _) = memory_client(&mut server, &mut objects, memory);
+            for n in 0..channels {
+                for (parent, handle, class) in [
+                    (0x100, 0x100_0000 + n, 0xc36f),
+                    (0x100_0000 + n, 0x200_0000 + n, 0xc3b5),
+                ] {
+                    assert_eq!(
+                        child(&mut server, &mut objects, root, parent, handle, class),
+                        status::OK
+                    );
+                }
+            }
+            let start = std::time::Instant::now();
+            let freed = server.free(&CALLER, root, root, &mut objects);
+            let spent = start.elapsed().as_secs_f64() * 1e3;
+            assert_eq!((freed.status, server.resource_count()), (status::OK, 0));
+            spent
+        };
+        std::println!(
+            "{size:>6} objects: memory {:9.2} ms, channels {:9.2} ms",
+            time(false),
+            time(true)
+        );
     }
 }
 
@@ -1158,7 +1390,11 @@ fn internal_client_handles_are_reserved() {
         let st = server.alloc(&CALLER, &mut request, false, &mut [], objects);
         (st, request.new)
     };
-    for reserved in [INTERNAL_CLIENT_GOLDEN, INTERNAL_CLIENT_MODESET_VRAM] {
+    for reserved in [
+        INTERNAL_CLIENT_GOLDEN,
+        INTERNAL_CLIENT_MODESET_VRAM,
+        INTERNAL_CLIENT_HMM_VRAM,
+    ] {
         assert_eq!(
             alloc(&mut server, &mut objects, reserved).0,
             status::INSERT_DUPLICATE_NAME,
@@ -1244,22 +1480,37 @@ fn subdevice_control<O: Objects>(
     cmd: u32,
     size: usize,
 ) -> NvStatus {
+    subdevice_control_bytes(server, objects, who, root, (cmd, size, true), 0).0
+}
+
+/// One control of `who` on subdevice 0x101 with `size` bytes filled with `fill`, at a non-NULL pointer when `pointer`:
+/// the status and the bytes left behind.
+fn subdevice_control_bytes<O: Objects>(
+    server: &mut Server<4, 64>,
+    objects: &mut O,
+    who: &Caller,
+    root: u32,
+    (cmd, size, pointer): (u32, usize, bool),
+    fill: u8,
+) -> (NvStatus, Vec<u8>) {
     let control = Control {
         client: root,
         object: 0x101,
         cmd,
         flags: 0,
         params_size: size as u32,
-        pointer_nonnull: true,
+        pointer_nonnull: pointer,
     };
-    server.control(
+    let mut params = std::vec![fill; size];
+    let st = server.control(
         who,
         &control,
-        &mut std::vec![0u8; size],
+        &mut params,
         &EMPTY,
         objects,
         &mut UserWrites::default(),
-    )
+    );
+    (st, params)
 }
 
 // The native control path applies the RMCTRL flags (`rmControlValidateClientPrivilegeAccess`):
@@ -1289,6 +1540,152 @@ fn native_control_returns_not_supported_for_an_internal_method() {
         subdevice_control(&mut server, &mut objects, &CALLER, root, 0x2080_0a02, 16),
         status::NOT_SUPPORTED
     );
+}
+
+// NV2080_CTRL_CMD_INTERNAL_DISPLAY_GET_STATIC_INFO (0x20800a01, 36 B in 580.178.04),
+// NV2080_CTRL_CMD_INTERNAL_DISPLAY_GET_IP_VERSION (0x20800a4b, 4 B) and
+// NV2080_CTRL_CMD_INTERNAL_DISPLAY_ACPI_SUBSYSTEM_ACTIVATED (0x20800af0, no parameters) are ROUTE_TO_PHYSICAL |
+// INTERNAL (0xc0, `g_subdevice_nvoc.c`). Stock answers a caller outside RM in `_rmapiRmControl` (size: 0x1f) and then
+// in `serverControl_ValidateCookie` (`_nv056312rm` +0x65: INTERNAL without `bInternal`: 0x56), on every chip, before
+// the physical handler runs and before anything is copied in or out.
+#[test]
+fn display_internal_controls_are_refused_to_callers_outside_rm_as_stock() {
+    let mut server = Server::<4, 64>::new();
+    let mut objects = Reached(0);
+    let root = subdevice_tree(&mut server, &mut objects, &CALLER);
+    let admin = Caller {
+        admin: true,
+        ..CALLER
+    };
+    for (cmd, size) in [(0x2080_0a01, 36), (0x2080_0a4b, 4), (0x2080_0af0, 0)] {
+        assert_eq!(control_info(cmd).unwrap().flags, 0xc0, "{cmd:#x}");
+        assert_eq!(
+            control_info(cmd).unwrap().param_size,
+            size as u32,
+            "{cmd:#x}"
+        );
+        for who in [&CALLER, &admin] {
+            let (st, bytes) = subdevice_control_bytes(
+                &mut server,
+                &mut objects,
+                who,
+                root,
+                (cmd, size, size != 0),
+                0xa5,
+            );
+            assert_eq!(st, status::NOT_SUPPORTED, "{cmd:#x}");
+            assert!(
+                bytes.iter().all(|&b| b == 0xa5),
+                "{cmd:#x}: nothing written"
+            );
+            // A size that is not the exported one, or a pointer without a size: INVALID_ARGUMENT first.
+            let (st, bytes) = subdevice_control_bytes(
+                &mut server,
+                &mut objects,
+                who,
+                root,
+                (cmd, size + 4, true),
+                0xa5,
+            );
+            assert_eq!(st, status::INVALID_ARGUMENT, "{cmd:#x} + 4");
+            assert!(
+                bytes.iter().all(|&b| b == 0xa5),
+                "{cmd:#x} + 4: nothing written"
+            );
+        }
+        if size == 0 {
+            let (st, _) = subdevice_control_bytes(
+                &mut server,
+                &mut objects,
+                &CALLER,
+                root,
+                (cmd, 0, true),
+                0xa5,
+            );
+            assert_eq!(
+                st,
+                status::INVALID_ARGUMENT,
+                "{cmd:#x}: pointer without a size"
+            );
+        }
+    }
+    assert_eq!(objects.0, 0, "no refused control reaches the object layer");
+}
+
+// nvdriver's in-kernel callers pass the INTERNAL check (`ControlMethod::caller_check`); stock refuses them too
+// (`Nv04ControlKernel` uses RMAPI_EXTERNAL, `bInternal` false): stock divergence SD-245.
+#[test]
+fn display_internal_controls_reach_the_object_layer_for_kernel_callers() {
+    let mut server = Server::<4, 64>::new();
+    let mut objects = Reached(0);
+    let kernel = Caller {
+        owner: KERNEL_MODESET_OWNER,
+        ..CALLER
+    };
+    let root = subdevice_tree(&mut server, &mut objects, &kernel);
+    for (cmd, size) in [(0x2080_0a01, 36), (0x2080_0a4b, 4), (0x2080_0af0, 0)] {
+        let (st, _) = subdevice_control_bytes(
+            &mut server,
+            &mut objects,
+            &kernel,
+            root,
+            (cmd, size, size != 0),
+            0xa5,
+        );
+        assert_eq!(st, status::OK, "{cmd:#x}");
+    }
+    assert_eq!(objects.0, 3);
+}
+
+// NV2080_CTRL_CMD_INTERNAL_PERF_PFM_REQ_HNDLR_DEPENDENCY_CHECK (0x20800a45, no parameters) is ROUTE_TO_PHYSICAL |
+// INTERNAL (0xc0) too: NOT_SUPPORTED to every caller outside RM, INVALID_ARGUMENT for parameters, as stock. An
+// in-kernel caller passes (stock divergence SD-246).
+#[test]
+fn pfm_dependency_check_is_refused_to_callers_outside_rm_as_stock() {
+    let mut server = Server::<4, 64>::new();
+    let mut objects = Reached(0);
+    let root = subdevice_tree(&mut server, &mut objects, &CALLER);
+    let cmd = 0x2080_0a45;
+    assert_eq!(control_info(cmd).unwrap().flags, 0xc0);
+    assert_eq!(control_info(cmd).unwrap().param_size, 0);
+    let admin = Caller {
+        admin: true,
+        ..CALLER
+    };
+    for who in [&CALLER, &admin] {
+        let (st, _) =
+            subdevice_control_bytes(&mut server, &mut objects, who, root, (cmd, 0, false), 0xa5);
+        assert_eq!(st, status::NOT_SUPPORTED);
+        for (size, pointer) in [(0, true), (4, true)] {
+            let (st, bytes) = subdevice_control_bytes(
+                &mut server,
+                &mut objects,
+                who,
+                root,
+                (cmd, size, pointer),
+                0xa5,
+            );
+            assert_eq!(st, status::INVALID_ARGUMENT, "{size}");
+            assert!(bytes.iter().all(|&b| b == 0xa5), "{size}: nothing written");
+        }
+    }
+    assert_eq!(objects.0, 0, "no refused control reaches the object layer");
+    let kernel = Caller {
+        owner: KERNEL_MODESET_OWNER,
+        ..CALLER
+    };
+    let mut server = Server::<4, 64>::new();
+    let root = subdevice_tree(&mut server, &mut objects, &kernel);
+    let (st, _) = subdevice_control_bytes(
+        &mut server,
+        &mut objects,
+        &kernel,
+        root,
+        (cmd, 0, false),
+        0xa5,
+    );
+    assert_eq!(st, status::OK);
+    assert_eq!(objects.0, 1);
 }
 
 #[test]
@@ -2213,12 +2610,13 @@ impl Objects for WithChildren {
 
 /// Every internal child a constructor is granted is in the table once the allocation succeeds: room for it (a table
 /// slot and its pending-free-list entry) is held before the constructor runs, and without that room the constructor is
-/// refused the child, so the allocation fails and leaves nothing. Checked for every growth limit of the list.
+/// refused the child, so the allocation fails and leaves nothing. Checked for every growth limit of the list, past the
+/// entries it holds for the walk besides one for each table slot.
 #[test]
 fn granted_internal_children_are_always_inserted() {
     type LimitedServer = Server<4, 64, LimitedAlloc>;
     let (mut succeeded, mut refused) = (0, 0);
-    for room in 0..32 {
+    for room in 0..64 {
         let mut server = std::boxed::Box::new(LimitedServer::new());
         let mut objects = WithChildren {
             children: 3,
@@ -2762,6 +3160,25 @@ fn constructor_internal_children_enforce_max_resource_depth() {
     assert!(pos(depth6) < pos(client));
 }
 
+#[test]
+fn only_memory_from_after_the_context_creation_is_the_programs() {
+    let mut server: Server<4, 16> = Server::new();
+    let mut objects = AnyClass {
+        destroyed: Vec::new(),
+    };
+    let (ready, other) = (
+        client(&mut server, &mut objects),
+        client(&mut server, &mut objects),
+    );
+    assert!(!server.is_program_memory(ready, 0x5c00_008f), "still busy");
+    server.context_ready(ready, 0x5c00_008d);
+    assert!(!server.is_program_memory(ready, 0x5c00_000b));
+    assert!(!server.is_program_memory(ready, 0x5c00_008d));
+    assert!(server.is_program_memory(ready, 0x5c00_008f));
+    assert!(!server.is_program_memory(other, 0x5c00_008f));
+    assert!(!server.is_program_memory(0x1234, 0x5c00_008f), "no client");
+}
+
 /// The CLIENT targets of `NV_ESC_RM_SHARE` stop at 16 per resource: a 17th compose grant to a new client is
 /// refused and leaves the earlier grants in place, a grant to a client already named needs no entry whatever that
 /// policy's mask, and a plain share starts the list over.
@@ -3178,4 +3595,367 @@ fn a_gpu_policy_reads_the_class_of_the_object_from_the_stored_descriptor_under_a
     abi::set_thread_override(None);
     assert!(same);
     assert!(!other);
+}
+
+#[test]
+fn share_resource_validates_policy_args_before_object_lookup() {
+    let (mut server, _objects, owner, root, b, _c, stranger) = share_fixture();
+    let missing = 0xdead_beef;
+    // Ownership check still runs first.
+    assert_eq!(
+        server.share_resource(&stranger, root, missing, 0, 99, 0x8, ACCESS_DUP_OBJECT),
+        status::INVALID_CLIENT
+    );
+    // Invalid action, share_type, and zero non-revoke CLIENT target report INVALID_ARGUMENT
+    // even when the object handle is absent.
+    assert_eq!(
+        server.share_resource(&owner, root, missing, 0, 1, 0x8, ACCESS_DUP_OBJECT),
+        status::INVALID_ARGUMENT
+    );
+    assert_eq!(
+        server.share_resource(
+            &owner,
+            root,
+            missing,
+            0,
+            crate::rmapi::client::SHARE_TYPE_MAX,
+            0,
+            ACCESS_DUP_OBJECT
+        ),
+        status::INVALID_ARGUMENT
+    );
+    assert_eq!(
+        server.share_resource(&owner, root, missing, 0, 99, 0, ACCESS_DUP_OBJECT),
+        status::INVALID_ARGUMENT
+    );
+    assert_eq!(
+        server.share_resource(&owner, root, missing, 0, 3, 0, ACCESS_DUP_OBJECT),
+        status::INVALID_ARGUMENT
+    );
+    // Valid args on an absent handle still report OBJECT_NOT_FOUND (including a nonzero
+    // nonexistent CLIENT target and a CLIENT revoke with target 0).
+    assert_eq!(
+        server.share_resource(&owner, root, missing, 0xc1d0_9999, 3, 0, ACCESS_DUP_OBJECT),
+        status::OBJECT_NOT_FOUND
+    );
+    assert_eq!(
+        server.share_resource(&owner, root, missing, 0, 3, 1, ACCESS_DUP_OBJECT),
+        status::OBJECT_NOT_FOUND
+    );
+    // On an existing handle, a nonzero nonexistent CLIENT target still reports
+    // INVALID_OBJECT_HANDLE, while a live target succeeds.
+    assert_eq!(
+        server.share_resource(&owner, root, 0x101, 0xc1d0_9999, 3, 0, ACCESS_DUP_OBJECT),
+        status::INVALID_OBJECT_HANDLE
+    );
+    assert_eq!(
+        server.share_resource(&owner, root, 0x101, b, 3, 0, ACCESS_DUP_OBJECT),
+        status::OK
+    );
+}
+
+/// Refused to every caller outside RM: INTERNAL, or none of PRIVILEGED, NON_PRIVILEGED and INTERNAL (kernel-only).
+fn refused_outside_rm(flags: u32) -> bool {
+    flags & 0x80 != 0 || flags & 0x8c == 0
+}
+
+/// `r620_refused_resized_control` is complete and exact against the closed tables: every control refused to callers
+/// outside RM in the 580.178.04 table and in an R620 profile's table, whose size differs between them, is listed with
+/// that profile's size, and every listed control is such a control in every R620 profile.
+#[test]
+fn r620_refused_resized_controls_match_the_profiles() {
+    use crate::profile::PROFILES;
+    use crate::rmapi::abi::{self, Abi};
+    let r580 = abi::tables(Abi::R580).methods;
+    let r620: Vec<_> = PROFILES.iter().filter(|p| p.major() >= 620).collect();
+    assert!(r620.len() >= 2, "the R620 profiles are compiled in");
+    // 4,104 bytes in 580.178.04 and 620.73.04, 4,112 in 620.85.02: a major names no one size (left out)
+    const EXCLUDED: u32 = 0x2080_0ac6;
+    let mut listed = 0;
+    for old in r580 {
+        let entry = r620_refused_resized_control(old.id);
+        if entry.is_some() {
+            listed += 1;
+            assert!(refused_outside_rm(old.flags), "{:#x} 580 flags", old.id);
+        }
+        for prof in &r620 {
+            let new = prof.tables.methods.iter().find(|m| m.id == old.id);
+            let changed = new.is_some_and(|new| {
+                refused_outside_rm(old.flags)
+                    && refused_outside_rm(new.flags)
+                    && new.param_size != old.param_size
+            });
+            if let Some(size) = entry {
+                let new = new.unwrap_or_else(|| panic!("{:#x} not in {}", old.id, prof.version));
+                assert!(
+                    refused_outside_rm(new.flags),
+                    "{:#x} {}",
+                    old.id,
+                    prof.version
+                );
+                assert_eq!(new.param_size, size, "{:#x} {}", old.id, prof.version);
+                assert_ne!(old.param_size, size, "{:#x}", old.id);
+            } else if changed && old.id != EXCLUDED {
+                panic!(
+                    "{:#x} changed size in {} and is not listed",
+                    old.id, prof.version
+                );
+            }
+        }
+    }
+    assert_eq!(listed, 31);
+    assert_eq!(r620_refused_resized_control(EXCLUDED), None);
+}
+
+/// `NV2080_CTRL_CMD_INTERNAL_DISPLAY_GET_STATIC_INFO` (0x2080_0a01, INTERNAL) is 36 bytes in 580.178.04 and 32 in
+/// 620 (`bFbRemapperEnabled` removed). Under the 580.178.04 interface the server takes both sizes from a user caller,
+/// which is refused either way (the control node holds the size to the caller's release); a kernel caller, whose
+/// block reaches the 580 handler, has the 580 size alone. Under the 620.85.02 profile only 32 is the size.
+#[test]
+fn internal_display_static_info_size_follows_the_interface() {
+    use crate::profile::{self, v620_85_02};
+    use crate::rmapi::abi::{self, Abi};
+    const CMD: u32 = 0x2080_0a01;
+    let kernel = Caller {
+        owner: KERNEL_MODESET_OWNER,
+        ..CALLER
+    };
+    let mut server = Server::<4, 64>::new();
+    let mut objects = Reached(0);
+    let user_root = subdevice_tree(&mut server, &mut objects, &CALLER);
+    let mut kernel_server = Server::<4, 64>::new();
+    let kernel_root = subdevice_tree(&mut kernel_server, &mut objects, &kernel);
+    objects.0 = 0;
+
+    abi::set_thread_override(Some(Abi::R580));
+    let r580 = [32, 36, 40].map(|size| {
+        (
+            subdevice_control(&mut server, &mut objects, &CALLER, user_root, CMD, size),
+            subdevice_control(
+                &mut kernel_server,
+                &mut objects,
+                &kernel,
+                kernel_root,
+                CMD,
+                size,
+            ),
+        )
+    });
+    let r580_reached = objects.0;
+    profile::set_thread_override(Some(Some(&v620_85_02::PROFILE)));
+    abi::set_thread_override(Some(Abi::Gmc));
+    let gmc = [32, 36]
+        .map(|size| subdevice_control(&mut server, &mut objects, &CALLER, user_root, CMD, size));
+    abi::set_thread_override(None);
+    profile::set_thread_override(None);
+
+    assert_eq!(
+        r580,
+        [
+            (status::NOT_SUPPORTED, status::INVALID_ARGUMENT),
+            (status::NOT_SUPPORTED, status::OK),
+            (status::INVALID_ARGUMENT, status::INVALID_ARGUMENT),
+        ]
+    );
+    // only the 36-byte kernel call reached the object layer
+    assert_eq!(r580_reached, 1);
+    assert_eq!(gmc, [status::NOT_SUPPORTED, status::INVALID_ARGUMENT]);
+    assert_eq!(objects.0, 1);
+}
+
+fn client_control(
+    server: &mut Server<4, 64>,
+    who: &Caller,
+    root: u32,
+    cmd: u32,
+    params: &mut [u8],
+) -> NvStatus {
+    let control = Control {
+        client: root,
+        object: root,
+        cmd,
+        flags: 0,
+        params_size: params.len() as u32,
+        pointer_nonnull: true,
+    };
+    server.control(
+        who,
+        &control,
+        params,
+        &EMPTY,
+        &mut NoObjects,
+        &mut UserWrites::default(),
+    )
+}
+
+fn handle_info(
+    server: &mut Server<4, 64>,
+    root: u32,
+    object: u32,
+    index: u32,
+) -> (NvStatus, Vec<u8>) {
+    let mut params = std::vec![0xa5u8; 16];
+    params[0..4].copy_from_slice(&object.to_le_bytes());
+    params[4..8].copy_from_slice(&index.to_le_bytes());
+    let st = client_control(server, &CALLER, root, 0xd02, &mut params);
+    (st, params)
+}
+
+/// `cliresCtrlCmdClientGetHandleInfo_IMPL` (620.85.02 `client_resource.c:5620-5649`): the object is looked up in
+/// the calling client; PARENT writes the parent handle (0 for the client) into the low word of `data`, CLASSID the
+/// external class as a u64.
+#[test]
+fn client_get_handle_info_reports_parent_and_class() {
+    let mut server: Server<4, 64> = Server::new();
+    let root = subdevice_tree(&mut server, &mut Reached(0), &CALLER);
+    let word =
+        |params: &[u8], at: usize| u32::from_le_bytes(params[at..at + 4].try_into().unwrap());
+    let (st, params) = handle_info(&mut server, root, 0xa5a5_a5a5, 1);
+    assert_eq!(st, status::OBJECT_NOT_FOUND);
+    assert!(params[8..].iter().all(|byte| *byte == 0xa5));
+    for (object, parent) in [(0x101, 0x100), (0x100, root), (root, 0)] {
+        let (st, params) = handle_info(&mut server, root, object, 1);
+        assert_eq!(st, status::OK, "{object:#x}");
+        assert_eq!(word(&params, 8), parent, "{object:#x}");
+        assert_eq!(
+            word(&params, 12),
+            0xa5a5_a5a5,
+            "{object:#x}: hResult is the low word"
+        );
+    }
+    for (object, class) in [(0x101, 0x2080u64), (0x100, 0x80), (root, 0x41)] {
+        let (st, params) = handle_info(&mut server, root, object, 2);
+        assert_eq!(st, status::OK, "{object:#x}");
+        assert_eq!(u64::from_le_bytes(params[8..16].try_into().unwrap()), class);
+    }
+    for index in [0, 3, 0xa5a5_a5a5] {
+        let (st, params) = handle_info(&mut server, root, 0x101, index);
+        assert_eq!(st, status::INVALID_ARGUMENT, "index {index:#x}");
+        assert!(params[8..].iter().all(|byte| *byte == 0xa5));
+    }
+}
+
+/// `cliresCtrlCmdClientGetChildHandle_IMPL` (620.85.02 `client_resource.c:5757-5780`): the first direct child of
+/// the NVOC class, else OBJECT_NOT_FOUND with `hObject` left alone.
+#[test]
+fn client_get_child_handle_finds_a_direct_child_by_nvoc_class() {
+    let mut server: Server<4, 64> = Server::new();
+    let root = subdevice_tree(&mut server, &mut Reached(0), &CALLER);
+    let internal = |class: u32| resources::lookup(class).unwrap().internal_class;
+    let size = resources::parameter_size(0x2080, true).unwrap() as usize;
+    let (st, _) = alloc_as(
+        &mut server,
+        &mut Reached(0),
+        &CALLER,
+        (root, 0x100, 0x99, 0x2080),
+        &mut std::vec![0u8; size],
+    );
+    assert_eq!(st, status::OK);
+    for (parent, class_id, expected, found) in [
+        (0xa5a5_a5a5, internal(0x80), status::OBJECT_NOT_FOUND, None),
+        (root, internal(0x80), status::OK, Some(0x100u32)),
+        // the lowest handle of the class
+        (0x100, internal(0x2080), status::OK, Some(0x99)),
+        // only direct children
+        (root, internal(0x2080), status::OBJECT_NOT_FOUND, None),
+        // the NVOC class, not the external one
+        (root, 0x80, status::OBJECT_NOT_FOUND, None),
+    ] {
+        let mut params = std::vec![0xa5u8; 12];
+        params[0..4].copy_from_slice(&parent.to_le_bytes());
+        params[4..8].copy_from_slice(&class_id.to_le_bytes());
+        let st = client_control(&mut server, &CALLER, root, 0xd05, &mut params);
+        assert_eq!(st, expected, "{parent:#x} {class_id:#x}");
+        let handle = u32::from_le_bytes(params[8..12].try_into().unwrap());
+        assert_eq!(
+            handle,
+            found.unwrap_or(0xa5a5_a5a5),
+            "{parent:#x} {class_id:#x}"
+        );
+    }
+}
+
+/// A resource the server inserts itself (`alloc_internal_resource`: SEMAPHORE_SURFACE REF_MEMORY's dup of the
+/// semaphore memory, `semsurfCtrlCmdRefMemory_IMPL`, 620.85.02 `sem_surf.c:1005-1030`, a `DupObject` that keeps
+/// the source's NVOC class) carries the NVOC class of its external class, so GET_CHILD_HANDLE (0xd05) finds it by
+/// that id under either interface, and an external class it has no descriptor for is refused.
+#[test]
+fn internal_resource_is_found_by_its_nvoc_class() {
+    use crate::rmapi::abi;
+    for abi in [abi::Abi::R580, abi::Abi::Gmc] {
+        abi::set_thread_override(Some(abi));
+        let mut server: Server<4, 64> = Server::new();
+        let root = subdevice_tree(&mut server, &mut Reached(0), &CALLER);
+        for (index, class) in [0x3eu32, 0x3f, 0x40, 0x50a0, 0x71].into_iter().enumerate() {
+            let nvoc = resources::lookup(class).unwrap().internal_class;
+            let mut handle = 0x5000 + index as u32;
+            assert!(server
+                .alloc_internal_resource(root, 0x100, &mut handle, class)
+                .is_ok());
+            assert_eq!(
+                server.resource_meta(root, handle),
+                Some((class, nvoc, false)),
+                "{abi:?} {class:#x}"
+            );
+            let mut params = std::vec![0xa5u8; 12];
+            params[0..4].copy_from_slice(&0x100u32.to_le_bytes());
+            params[4..8].copy_from_slice(&nvoc.to_le_bytes());
+            let st = client_control(&mut server, &CALLER, root, 0xd05, &mut params);
+            assert_eq!(st, status::OK, "{abi:?} {class:#x}");
+            assert_eq!(
+                u32::from_le_bytes(params[8..12].try_into().unwrap()),
+                handle,
+                "{abi:?} {class:#x}"
+            );
+        }
+        let mut handle = 0x5100;
+        assert_eq!(
+            server
+                .alloc_internal_resource(root, 0x100, &mut handle, 0xdead)
+                .err(),
+            Some(status::INVALID_CLASS)
+        );
+        assert_eq!(server.resource_meta(root, 0x5100), None);
+        abi::set_thread_override(None);
+    }
+}
+
+/// `cliresCtrlCmdSystemGetPrivilegedStatus_IMPL` (620.85.02 `client_resource.c:5116-5146`): PRIV_USER (1) from
+/// administrator up, KERNEL_HANDLE (2) for the kernel, PRIV_HANDLE (4) for an administrator's client that is not
+/// `NV01_ROOT_NON_PRIV`.
+#[test]
+fn privileged_status_follows_the_caller_and_the_client_class() {
+    let admin = Caller {
+        admin: true,
+        ..CALLER
+    };
+    let kernel = Caller {
+        owner: KERNEL_MODESET_OWNER,
+        ..CALLER
+    };
+    for (who, class, expected) in [
+        (CALLER, 0x41u32, 0u8),
+        (CALLER, 0x1, 0),
+        (admin, 0x41, 5),
+        (admin, 0x0, 5),
+        (admin, 0x1, 1),
+        (kernel, 0x41, 7),
+        (kernel, 0x1, 3),
+    ] {
+        let mut server: Server<4, 64> = Server::new();
+        let (st, root) = alloc_as(&mut server, &mut NoObjects, &who, (0, 0, 0, class), &mut []);
+        assert_eq!(st, status::OK);
+        let mut flags = [0xa5u8; 1];
+        assert_eq!(
+            client_control(&mut server, &who, root, 0x135, &mut flags),
+            status::OK
+        );
+        assert_eq!(
+            flags,
+            [expected],
+            "class {class:#x} admin {} kernel {}",
+            who.admin,
+            who.is_kernel()
+        );
+    }
 }

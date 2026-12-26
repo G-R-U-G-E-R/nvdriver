@@ -1406,7 +1406,7 @@ pub const PMU_WAIT_CHECK_LINE: u32 = 0x101;
 
 /// `_nv028552rm(gpu, PMU Falcon)`: test the configured GV100 halt register.
 /// As in stock, only bit 4 counts: an all-ones word ends the PREOS wait. The release of the Devinit
-/// DMA uses `devinit_bringup::pmu_cpuctl_is_halted`, which refuses error words.
+/// DMA uses `flcn::cpuctl_is_halted`, which refuses error words.
 pub fn pmu_falcon_halted<I: RegisterIo>(io: &mut I) -> Result<bool, NvStatus> {
     Ok(io.read32(PMU_HALT_STATUS_REGISTER)? & PMU_HALT_STATUS_BIT != 0)
 }

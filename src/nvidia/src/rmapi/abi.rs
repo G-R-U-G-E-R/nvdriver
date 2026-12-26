@@ -163,7 +163,14 @@ pub const EMBEDDED_WORDS_MAX: u32 = 0x10_0000 / 4;
 /// Whether that copy refuses the list with `INVALID_ARGUMENT` before the control runs: a count
 /// without a list, a list without a count, or a list that is too long.
 pub const fn embedded_words_refused(count: u32, list: u64) -> bool {
-    (count == 0) != (list == 0) || count > EMBEDDED_WORDS_MAX
+    embedded_entries_refused(count, list, 4)
+}
+
+/// [`embedded_words_refused`] for a list of `entry_bytes`-byte entries. `rmapiParamsAcquire` refuses a size
+/// without a pointer, a pointer without a size, a size that wrapped (`count * entry_bytes` in 32 bits divided by
+/// `count` is not `entry_bytes`) and a size above 1 MiB; a count above `0x10_0000 / entry_bytes` covers the last two.
+pub const fn embedded_entries_refused(count: u32, list: u64, entry_bytes: u32) -> bool {
+    (count == 0) != (list == 0) || count > 0x10_0000 / entry_bytes
 }
 
 /// Parameter-block size of `NV0073_CTRL_CMD_DP_GET_CAPS` (`0x0073_1369`) under `abi`:
@@ -294,7 +301,8 @@ pub fn native_body_applies(abi: Abi, cmd: u32, size: u32) -> bool {
         // a GSS-legacy command is GSP-RM's alone in the 615 RM; never a 580 body.
         // `0x2080_01a3` (`GET_GPU_FABRIC_PROBE_INFO`, flags 0x118, CPU-RM local) grew from 56 to
         // 320 bytes in 615/620/621, keeping `NvU8 state` at offset 0 where `0` is `UNSUPPORTED`
-        // (`subdevice_ctrl_gpu_kernel.c:3291-3295`), so nvdriver's zero-and-OK body matches both.
+        // (`subdevice_ctrl_gpu_kernel.c:3291-3295`), so nvdriver's body (`gpu::fabric_probe_info`: `state` only)
+        // matches both.
         Abi::Gmc => {
             !gss_legacy(abi, cmd)
                 && if cmd == crate::rmapi::gpu::CMD_GPU_GET_FABRIC_PROBE_STATE {

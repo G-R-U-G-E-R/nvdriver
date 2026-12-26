@@ -56,6 +56,11 @@ pub struct Route {
 }
 
 impl Route {
+    pub const EMPTY: Self = Self {
+        engine: Engine(0),
+        pmc: 0,
+    };
+
     /// The stall vector chosen for a device engine by its own interrupt HAL.
     /// The original invalid vector `u32::MAX` yields a zero mask.
     pub fn device(engine: Engine, stall_vector: u32, uses_leaf_tree: bool) -> Self {
@@ -137,6 +142,7 @@ const FIXED: [Route; 15] = [
 /// actual rows from this GPU's engine discovery for the handler's lifetime.
 pub struct StallRoutes<'a> {
     device: &'a [Route],
+    pascal: bool,
 }
 
 fn stall_vector(records: &[EngineRecord], descriptor: u32, bound: u32) -> Result<u32, NvStatus> {
@@ -158,7 +164,18 @@ fn stall_vector(records: &[EngineRecord], descriptor: u32, bound: u32) -> Result
 
 impl<'a> StallRoutes<'a> {
     pub fn new(device: &'a [Route]) -> Self {
-        Self { device }
+        Self {
+            device,
+            pascal: false,
+        }
+    }
+
+    /// GP104 binds `_nv037646rm`, which omits GV100's engines `0x31` and `0x32`.
+    pub fn gp104(device: &'a [Route]) -> Self {
+        Self {
+            device,
+            pascal: true,
+        }
     }
 
     /// Construct the dynamic suffix from the initialized GV100 FIFO cache.
@@ -191,7 +208,10 @@ impl<'a> StallRoutes<'a> {
     }
 
     pub(super) fn rows(&self) -> impl Iterator<Item = &Route> {
-        FIXED.iter().chain(self.device)
+        FIXED
+            .iter()
+            .filter(|r| !self.pascal || !matches!(r.engine.0, 0x31 | 0x32))
+            .chain(self.device)
     }
 
     /// _nv037524rm keeps every engine sharing an asserted PMC bit.
@@ -308,5 +328,43 @@ mod tests {
             count += 1;
         }
         assert_eq!(count, 320, "incomplete original provider matrix");
+    }
+
+    #[test]
+    fn gp104_omits_gv100_only_fixed_engines_and_keeps_shared_and_device_rows() {
+        assert_eq!(Route::EMPTY.engine, Engine(0));
+        assert_eq!(Route::EMPTY.pmc, 0);
+
+        let dev_engine = Engine(178);
+        let rows = [Route::device(dev_engine, 3, false), Route::EMPTY];
+        let gv100 = StallRoutes::new(&rows);
+        let gp104 = StallRoutes::gp104(&rows);
+
+        let gv100_only = 0x0040_0000 | 0x0800_0000;
+        let shared = 0x0020_0000 | 0x0008_0000;
+        let dev_bit = 1u32 << 3;
+        let pending = gv100_only | shared | dev_bit;
+
+        let gv100_decoded = gv100.decode(pending);
+        assert!(gv100_decoded.contains(Engine(0x31)));
+        assert!(gv100_decoded.contains(Engine(0x32)));
+        assert!(gv100_decoded.contains(Engine(0x08)));
+        assert!(gv100_decoded.contains(Engine(0x2d)));
+        assert!(gv100_decoded.contains(dev_engine));
+        assert_eq!(gv100.encode(&gv100_decoded), pending);
+
+        let gp104_decoded = gp104.decode(pending);
+        assert!(!gp104_decoded.contains(Engine(0x31)));
+        assert!(!gp104_decoded.contains(Engine(0x32)));
+        assert!(gp104_decoded.contains(Engine(0x08)));
+        assert!(gp104_decoded.contains(Engine(0x2d)));
+        assert!(gp104_decoded.contains(dev_engine));
+        assert_eq!(gp104.encode(&gp104_decoded), shared | dev_bit);
+
+        let mut only_gv100 = Engines::default();
+        only_gv100.insert(Engine(0x31));
+        only_gv100.insert(Engine(0x32));
+        assert_eq!(gv100.encode(&only_gv100), gv100_only);
+        assert_eq!(gp104.encode(&only_gv100), 0);
     }
 }

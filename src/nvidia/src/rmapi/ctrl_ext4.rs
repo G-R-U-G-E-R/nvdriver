@@ -69,9 +69,9 @@ pub const CMD_CLK_9025: u32 = 0x2080_9025;
 pub const CMD_CLK_9026: u32 = 0x2080_9026;
 /// `_nv057535rm` (5520 B): GV100 REA-verified (`st0=0x56`, `stA=0x56`).
 pub const CMD_CLK_9027: u32 = 0x2080_9027;
-/// `_nv057515rm` (904 B): GV100 REA-verified (`st0=0x40`, `stA=0x40`).
+/// `_nv057515rm` (904 B): client clock-domain info.
 pub const CMD_CLK_9029: u32 = 0x2080_9029;
-/// `_nv057514rm` (1544 B): GV100 REA-verified (`st0=0x40`, `stA=0x40`).
+/// `_nv057514rm` (1544 B): client clock-domain control.
 pub const CMD_CLK_9030: u32 = 0x2080_9030;
 /// `_nv057559rm` (6024 B): GV100 REA-verified (`st0=0x56`, `stA=0x56`).
 pub const CMD_CLK_9037: u32 = 0x2080_9037;

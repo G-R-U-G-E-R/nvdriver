@@ -398,3 +398,132 @@ fn invalid_dma_index_never_submits_or_touches_registers() {
     );
     assert!(bus.events.is_empty());
 }
+
+#[test]
+fn pre_launch_map_image_failure_and_unrestored_irq_recover_through_finish() {
+    let loader = boot::Loader::new(&[0; 256], 0, 64).unwrap();
+    let mut bus = Bus::new(CASES[3]);
+    let mut state = State::new();
+    let res = run(
+        &mut bus,
+        &mut state,
+        &mut control::ResetFields::default(),
+        inputs(),
+        &mapping(),
+        &descriptor(),
+        &loader,
+    );
+    assert_eq!(res, Err(Error::Executed(NvStatus(0x1f))));
+    assert!(!state.resources.running);
+    assert!(state.resources.instance && state.resources.space && state.resources.pinned);
+    assert!(!state.resources.mapped);
+    assert!(state.completion.is_none());
+    assert!(!state.irq_restored);
+    assert_eq!(bus.registers[&(boot::BASE + 4)], 0);
+
+    // Recovering on a fresh bus retires pre-launch resources and restores the IRQ mask
+    // without polling SEC2 halt or unmapping an unmapped image.
+    let before = bus.events.len();
+    assert_eq!(state.finish(&mut bus), Ok(NvStatus::OK));
+    let retry_events = &bus.events[before..];
+    let unpin_pos = retry_events.iter().position(|e| e.0 == "unpin").unwrap();
+    let destroy_pos = retry_events.iter().position(|e| e.0 == "destroy").unwrap();
+    let release_pos = retry_events.iter().position(|e| e.0 == "release").unwrap();
+    let irq_pos = retry_events
+        .iter()
+        .position(|e| *e == ("w".into(), boot::BASE + 4, 0x200))
+        .unwrap();
+    assert!(unpin_pos < destroy_pos);
+    assert!(destroy_pos < release_pos);
+    assert!(release_pos < irq_pos);
+    assert!(!retry_events.iter().any(|e| e.0 == "unmap"));
+    assert!(!retry_events.iter().any(|e| e.0 == "r" && e.1 == 0x87100));
+    assert!(
+        !state.resources.instance
+            && !state.resources.space
+            && !state.resources.pinned
+            && !state.resources.mapped
+    );
+    assert!(state.irq_restored);
+    assert_eq!(bus.registers[&(boot::BASE + 4)], 0x200);
+}
+
+#[test]
+fn create_space_failure_finish_restores_irq_and_completes_recovery() {
+    let loader = boot::Loader::new(&[0; 256], 0, 64).unwrap();
+    let mut bus = Bus::new(CASES[2]);
+    let mut state = State::new();
+    let res = run(
+        &mut bus,
+        &mut state,
+        &mut control::ResetFields::default(),
+        inputs(),
+        &mapping(),
+        &descriptor(),
+        &loader,
+    );
+    assert_eq!(res, Err(Error::Executed(NvStatus(0x51))));
+    assert!(!state.resources.running);
+    assert!(
+        !state.resources.instance
+            && !state.resources.space
+            && !state.resources.pinned
+            && !state.resources.mapped
+    );
+    assert!(state.completion.is_none());
+    assert!(!state.irq_restored);
+    assert_eq!(bus.registers[&(boot::BASE + 4)], 0);
+
+    // If restoring the saved IRQ mask fails on the first recovery attempt, `finish` returns
+    // the service error and keeps the state pending; once the IRQ write succeeds, `finish`
+    // transitions into a completed terminal state so retained recovery can cleanly release.
+    bus.fail = Some(bus.events.len() + 1);
+    assert_eq!(state.finish(&mut bus), Err(Error::Service(NvStatus(0x40))));
+    assert!(!state.irq_restored);
+    assert!(state.completion.is_none());
+
+    bus.fail = None;
+    assert_eq!(state.finish(&mut bus), Ok(NvStatus::OK));
+    assert!(state.irq_restored);
+    assert_eq!(state.completion, Some(NvStatus::OK));
+    assert_eq!(bus.registers[&(boot::BASE + 4)], 0x200);
+    // Subsequent recovery call is idempotent and does not loop on `Error::State`.
+    assert_eq!(state.finish(&mut bus), Ok(NvStatus::OK));
+}
+
+#[test]
+fn retire_resources_success_then_restore_irq_failure_retries_to_ok() {
+    let loader = boot::Loader::new(&[0; 256], 0, 64).unwrap();
+    let mut bus = Bus::new(CASES[3]);
+    let mut state = State::new();
+    let res = run(
+        &mut bus,
+        &mut state,
+        &mut control::ResetFields::default(),
+        inputs(),
+        &mapping(),
+        &descriptor(),
+        &loader,
+    );
+    assert_eq!(res, Err(Error::Executed(NvStatus(0x1f))));
+    assert!(state.resources.instance && state.resources.space && state.resources.pinned);
+    assert!(!state.irq_restored);
+
+    // Events 1..=5 are `unpin`, `destroy`, `release`, `descriptor`, `free`; event 6 is `restore_irq`.
+    bus.fail = Some(bus.events.len() + 6);
+    assert_eq!(state.finish(&mut bus), Err(Error::Service(NvStatus(0x40))));
+    assert!(
+        !state.resources.instance
+            && !state.resources.space
+            && !state.resources.pinned
+            && !state.resources.mapped
+    );
+    assert_eq!(state.completion, Some(NvStatus::OK));
+    assert!(!state.irq_restored);
+
+    // Retrying after `restore_irq` recovers restores the IRQ mask and returns `Ok(NvStatus::OK)`.
+    bus.fail = None;
+    assert_eq!(state.finish(&mut bus), Ok(NvStatus::OK));
+    assert!(state.irq_restored);
+    assert_eq!(bus.registers[&(boot::BASE + 4)], 0x200);
+}

@@ -117,12 +117,16 @@ pub const fn hyperv_passthru_capable(
 }
 
 fn hypervisor_kind_from_signature(signature: &[u8; 12]) -> Option<HypervisorType> {
-    match signature {
-        b"XenVMMXenVMM" => Some(HypervisorType::Xen),
-        b"VMwareVMware" => Some(HypervisorType::VMware),
-        b"Microsoft Hv" => Some(HypervisorType::HyperV),
-        b"KVMKVMKVM\0\0\0" => Some(HypervisorType::Kvm),
-        _ => None,
+    if crate::le::idx::eq(signature, b"XenVMMXenVMM") {
+        Some(HypervisorType::Xen)
+    } else if crate::le::idx::eq(signature, b"VMwareVMware") {
+        Some(HypervisorType::VMware)
+    } else if crate::le::idx::eq(signature, b"Microsoft Hv") {
+        Some(HypervisorType::HyperV)
+    } else if crate::le::idx::eq(signature, b"KVMKVMKVM\0\0\0") {
+        Some(HypervisorType::Kvm)
+    } else {
+        None
     }
 }
 

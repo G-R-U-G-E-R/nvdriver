@@ -431,6 +431,76 @@ class KernelModuleGate(unittest.TestCase):
             self.assertTrue(check(object_path)["checks"]["module_present"])
             CASES_RUN.append("module-required")
 
+    def test_got_relocation_check_matches_reloc_type_and_got_section_only(self):
+        OUT.mkdir(parents=True, exist_ok=True)
+        modinfo = '.section .modinfo,"a"\n.asciz "name=nvidia_rs"\n'
+        cases = (
+            (
+                "got_substring_in_symbol_and_section",
+                '.section .text.nv_rs_FORGOT_helper,"ax"\n'
+                '.globl nv_rs_FORGOT_helper\n'
+                'nv_rs_FORGOT_helper:\n'
+                ' call nv_rs_FORGOT_target@PLT\n'
+                ' ret\n',
+                True,
+            ),
+            (
+                "gotpcrel_relocation",
+                '.text\n'
+                '.globl helper\n'
+                'helper:\n'
+                ' movq ext_sym@GOTPCREL(%rip), %rax\n'
+                ' ret\n',
+                False,
+            ),
+            (
+                "rela_got_section",
+                '.section .got,"aw"\n'
+                '.quad ext_sym\n',
+                False,
+            ),
+        )
+        entry_obj = case_object("entry")
+        for name, asm_body, expected_pass in cases:
+            with self.subTest(case=name):
+                mod_path = OUT / f"got-case-{name}.ko"
+                subprocess.run(
+                    ["as", "-o", str(mod_path)],
+                    input=modinfo + asm_body,
+                    text=True,
+                    check=True,
+                )
+                report = check(entry_obj, mod_path)
+                self.assertEqual(report["checks"]["no_unsupported_GOT_relocations"], expected_pass)
+                CASES_RUN.append(f"got-check-{name}")
+
+    @unittest.skipIf(len(os.sched_getaffinity(0)) < 2, "one CPU: the disassembly is not split")
+    def test_split_disassembly_finds_a_fault_in_any_part(self):
+        OUT.mkdir(parents=True, exist_ok=True)
+        calls = OUT / "objdump-calls"
+        with tempfile.TemporaryDirectory() as tools:
+            wrapper = Path(tools) / "objdump"
+            wrapper.write_text(f'#!/bin/sh\necho call >>"{calls}"\nexec "{shutil.which("objdump")}" "$@"\n')
+            wrapper.chmod(0o755)
+            env = dict(os.environ, PATH=f"{tools}:{os.environ['PATH']}")
+            for bad in (None, 0, 100, 199):
+                with self.subTest(fault_in_section=bad):
+                    source = "".join(f'.section .text.f{i},"ax"\n.type f{i}, @function\nf{i}:\n endbr64\n'
+                                     + (" movaps %xmm0, %xmm1\n" if i == bad else " nop\n") + " ret\n" for i in range(200))
+                    path = OUT / "split-disassembly.o"
+                    subprocess.run(["as", "-o", str(path)], input=source, text=True, check=True)
+                    reports, counts = [], []
+                    for cpus in (sorted(os.sched_getaffinity(0)), sorted(os.sched_getaffinity(0))[:1]):
+                        calls.unlink(missing_ok=True)
+                        run = subprocess.run([sys.executable, str(CHECKER), "--object-only", str(path)], env=env,
+                                             capture_output=True, text=True, preexec_fn=lambda: os.sched_setaffinity(0, cpus))
+                        reports.append(json.loads(run.stdout[run.stdout.index("{"):run.stdout.rindex("}") + 1]))
+                        counts.append(len(calls.read_text().split()))
+                    self.assertEqual(reports[0], reports[1])
+                    self.assertGreater(counts[0], 1, "the disassembly was not split")
+                    self.assertEqual(counts[1], 1)
+                    self.assertEqual(reports[0]["checks"]["no_SIMD_x87_registers"], bad is None)
+
     def test_rethunk_checks_compiler_builtin_names(self):
         # The name must not exempt code emitted by an unhardened compiler_builtins.
         OUT.mkdir(parents=True, exist_ok=True)

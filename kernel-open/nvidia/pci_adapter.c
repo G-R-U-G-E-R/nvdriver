@@ -2102,13 +2102,12 @@ static int nv_rs_pci_access(struct nv_rs_pci *p, u64 offset, u32 *value, bool wr
  * needed after a store. The mapping is dropped by unmap or with the lease. */
 int nv_rs_pci_bar2_map(struct nv_rs_pci *p, u64 bytes)
 {
-    int error = 0;
-    int bar3;
     if (!p || !bytes || (bytes & 0xfff)) return -EINVAL;
 #ifdef NV_RS_PCI_TEST_EDU
     return -ENODEV;
 #else
-    bar3 = nv_rs_pci_bar_index(p->pdev, 2);
+    int error = 0;
+    int bar3 = nv_rs_pci_bar_index(p->pdev, 2);
     mutex_lock(&p->access);
     if (nv_rs_pci_is_removed(p)) error = -ENODEV;
     else if (p->bar2) error = -EBUSY;
@@ -2173,11 +2172,11 @@ int nv_rs_pci_bar1_bytes(struct nv_rs_pci *p, u64 *bytes)
 }
 int nv_rs_pci_bar1_map(struct nv_rs_pci *p, u64 offset, u64 bytes)
 {
-    int error = 0;
     if (!p || !bytes || ((offset | bytes) & 0xfff)) return -EINVAL;
 #ifdef NV_RS_PCI_TEST_EDU
     return -ENODEV;
 #else
+    int error = 0;
     mutex_lock(&p->access);
     if (nv_rs_pci_is_removed(p)) error = -ENODEV;
     else if (p->bar1) error = -EBUSY;
@@ -2369,6 +2368,11 @@ void nv_rs_pci_bar1_wc_unmap(struct nv_rs_pci *p)
     mutex_unlock(&p->access);
 #endif
 }
+/*
+ * One 64-bit word of the BAR1 WC window. On a 64-bit kernel one 8-byte read: each read is an uncached round trip to
+ * the GPU (about 3 us over Thunderbolt), and the word does not tear, as the page-table stores through this window do
+ * not (`nv_rs_pci_write_pte64`). The 32-bit and host fixture builds read the two halves, low first.
+ */
 int nv_rs_pci_bar1_wc_read64(struct nv_rs_pci *p, u64 rel_off, u64 *value)
 {
     if (!p || !value || (rel_off & 7)) return -EINVAL;
@@ -2376,9 +2380,13 @@ int nv_rs_pci_bar1_wc_read64(struct nv_rs_pci *p, u64 rel_off, u64 *value)
     if (p->bar1_wc_length < 8 || rel_off > p->bar1_wc_length - 8) return -ERANGE;
     {
         char __iomem *src = (char __iomem *)p->bar1_wc + rel_off;
+#if !defined(NV_RS_PCI_HOST_FIXTURE) && defined(CONFIG_64BIT)
+        *value = readq(src);
+#else
         u32 lo = readl(src);
         u32 hi = readl(src + 4);
         *value = (u64)lo | ((u64)hi << 32);
+#endif
     }
     return 0;
 }

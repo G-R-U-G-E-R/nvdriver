@@ -1,9 +1,9 @@
 //! Reusable `no_std` growable kernel slab (`KernelVec<T>`) backed by a kernel
 //! [`Heap`]: `nv_rs_uvm_kvzalloc` / `nv_rs_uvm_kvfree` unless named otherwise.
 //!
-//! Growth and insertion copy bytes using byte-wise volatile reads/writes on
-//! `MaybeUninit<u8>` so LLVM never emits `memcpy`/`memset`/`memmove` GOT
-//! relocations or SIMD vector instructions in `nvidia_rs.ko`.
+//! Elements are copied by [`copy_elements`], whose volatile stores keep LLVM from
+//! emitting `memcpy`/`memmove` calls in `nvidia_rs.ko`. [`KernelVec::push_zeroed_with`]
+//! zeroes with volatile stores, to avoid one of `memset`.
 use core::ffi::c_void;
 use core::marker::PhantomData;
 use core::mem::{self, MaybeUninit};
@@ -51,6 +51,39 @@ unsafe impl Heap for UvmHeap {
     #[inline]
     unsafe fn free(pointer: *mut c_void) {
         unsafe { nv_rs_uvm_kvfree(pointer) }
+    }
+}
+
+/// Copies `count` elements with their padding, in words of the alignment of `T` (at most 8 bytes).
+///
+/// The stores are volatile, because LLVM turns a loop of plain ones into a call of `memcpy`, which
+/// the kernel object must not contain. The words are `MaybeUninit`, because padding is not
+/// initialized. A copy of such a word preserves each of its bytes, initialized or not, and the
+/// provenance of a pointer, since the integers have no padding (`MaybeUninit`, "Validity").
+///
+/// # Safety
+/// `src` must be valid for reads and `dst` for writes of `count` elements. Both must be aligned
+/// for `T`, and they must not overlap.
+#[inline(always)]
+unsafe fn copy_elements<T>(dst: *mut T, src: *const T, count: usize) {
+    #[inline(always)]
+    unsafe fn copy_words<T, W>(dst: *mut T, src: *const T, count: usize) {
+        let dst = dst.cast::<MaybeUninit<W>>();
+        let src = src.cast::<MaybeUninit<W>>();
+        for i in 0..count * (mem::size_of::<T>() / mem::size_of::<W>()) {
+            // SAFETY: word `i` is inside the elements, and `W` needs no more alignment than `T`.
+            unsafe { ptr::write_volatile(dst.add(i), ptr::read(src.add(i))) };
+        }
+    }
+    // The size of a type is a multiple of its alignment, so whole words cover it.
+    // SAFETY: the caller's guarantees.
+    unsafe {
+        match mem::align_of::<T>() {
+            1 => copy_words::<T, u8>(dst, src, count),
+            2 => copy_words::<T, u16>(dst, src, count),
+            4 => copy_words::<T, u32>(dst, src, count),
+            _ => copy_words::<T, u64>(dst, src, count),
+        }
     }
 }
 
@@ -127,7 +160,7 @@ impl<T, H: Heap> KernelVec<T, H> {
     }
 
     /// Grows the backing buffer until `self.cap >= required`, doubling capacity each step
-    /// (starting from `H::INITIAL_CAP`) and copying existing elements byte-wise.
+    /// (starting from `H::INITIAL_CAP`) and copying existing elements.
     /// Returns `false` if allocation fails, `size_of::<T>() == 0`, or size arithmetic overflows.
     #[inline(never)]
     fn grow_to(&mut self, required: usize) -> bool {
@@ -162,18 +195,9 @@ impl<T, H: Heap> KernelVec<T, H> {
             return false;
         }
         if !self.ptr.is_null() && self.len > 0 {
-            let old_bytes = self.len * elem_size;
-            let src = self.ptr.cast::<MaybeUninit<u8>>();
-            let dst = new_raw.cast::<MaybeUninit<u8>>();
-            // Byte-wise volatile copy prevents LLVM from emitting `memcpy` GOT relocations
-            // or SIMD instructions while preserving any struct padding bytes.
-            for i in 0..old_bytes {
-                // SAFETY: `src` has `old_bytes` valid bytes and `dst` has `new_bytes >= old_bytes`
-                // writable bytes; allocations are disjoint.
-                unsafe {
-                    ptr::write_volatile(dst.add(i), ptr::read_volatile(src.add(i)));
-                }
-            }
+            // SAFETY: the old block holds `self.len` elements, and the new one has room for more
+            // and is aligned for `T`; allocations are disjoint.
+            unsafe { copy_elements(new_raw.cast::<T>(), self.ptr, self.len) };
         }
         if !self.ptr.is_null() {
             // SAFETY: `self.ptr` was allocated by `H::alloc`.
@@ -206,25 +230,39 @@ impl<T, H: Heap> KernelVec<T, H> {
     }
 
     /// Appends `value` to the end of the slab, growing if needed, and returns its index.
-    #[inline(never)]
+    ///
+    /// While there is room, an element that fits in two registers is stored without a call. The copy
+    /// of a larger one stays out of the callers.
+    #[inline(always)]
     pub fn push(&mut self, value: T) -> Option<usize> {
+        if mem::size_of::<T>() <= 2 * mem::size_of::<usize>() && self.len < self.cap {
+            // SAFETY: just checked.
+            Some(unsafe { self.append(value) })
+        } else {
+            self.push_slow(value)
+        }
+    }
+
+    #[inline(never)]
+    fn push_slow(&mut self, value: T) -> Option<usize> {
         if !self.reserve_one() {
             return None;
         }
+        // SAFETY: `reserve_one` made room.
+        Some(unsafe { self.append(value) })
+    }
+
+    /// # Safety
+    /// `self.len < self.cap`.
+    #[inline(always)]
+    unsafe fn append(&mut self, value: T) -> usize {
         let idx = self.len;
-        let elem_size = mem::size_of::<T>();
-        let src = ptr::addr_of!(value).cast::<MaybeUninit<u8>>();
-        // SAFETY: `idx < self.cap` and `self.ptr` is valid for `self.cap` elements.
-        let dst = unsafe { self.ptr.add(idx) }.cast::<MaybeUninit<u8>>();
-        for i in 0..elem_size {
-            // SAFETY: copying `elem_size` bytes from live local `value` into disjoint slot.
-            unsafe {
-                ptr::write_volatile(dst.add(i), ptr::read_volatile(src.add(i)));
-            }
-        }
+        // SAFETY: `idx < self.cap`, so the slot is inside the allocation, and `value` is a live
+        // local outside of it.
+        unsafe { copy_elements(self.ptr.add(idx), &value, 1) };
         mem::forget(value);
-        self.len += 1;
-        Some(idx)
+        self.len = idx + 1;
+        idx
     }
 
     /// Reserves one slot and runs `init` to initialize it in place before incrementing `len`,
@@ -381,25 +419,18 @@ impl<T, H: Heap> KernelVec<T, H> {
         }
     }
 
-    /// Pops and returns the last element using byte-wise volatile reads (no `memcpy` libcall).
+    /// Pops and returns the last element.
     #[inline(never)]
     pub fn pop_owned(&mut self) -> Option<T> {
         if self.len == 0 {
             return None;
         }
         let idx = self.len - 1;
-        let elem_size = mem::size_of::<T>();
         let mut out = MaybeUninit::<T>::uninit();
-        let src = unsafe { self.ptr.add(idx) }.cast::<MaybeUninit<u8>>();
-        let dst = out.as_mut_ptr().cast::<MaybeUninit<u8>>();
-        for i in 0..elem_size {
-            // SAFETY: `idx < self.len <= self.cap`; copying `elem_size` bytes into disjoint local.
-            unsafe {
-                ptr::write_volatile(dst.add(i), ptr::read_volatile(src.add(i)));
-            }
-        }
+        // SAFETY: `idx < self.len <= self.cap`, and `out` is a local outside of the allocation.
+        unsafe { copy_elements(out.as_mut_ptr(), self.ptr.add(idx), 1) };
         self.len = idx;
-        // SAFETY: all `elem_size` bytes of the initialized element at `idx` were copied.
+        // SAFETY: the initialized element at `idx` was copied whole.
         Some(unsafe { out.assume_init() })
     }
 }
@@ -430,13 +461,7 @@ impl<T: Copy, H: Heap> KernelVec<T, H> {
                 if write != read {
                     // SAFETY: `write < read < self.len <= self.cap`, so source and destination
                     // slots are disjoint within `self.ptr[..self.cap]`.
-                    let src = unsafe { self.ptr.add(read) }.cast::<MaybeUninit<u8>>();
-                    let dst = unsafe { self.ptr.add(write) }.cast::<MaybeUninit<u8>>();
-                    for i in 0..elem_size {
-                        unsafe {
-                            ptr::write_volatile(dst.add(i), ptr::read_volatile(src.add(i)));
-                        }
-                    }
+                    unsafe { copy_elements(self.ptr.add(write), self.ptr.add(read), 1) };
                 }
                 write += 1;
             }
@@ -667,6 +692,137 @@ mod tests {
         assert_eq!(entries.0.push(Tracked(&drops)), Some(0));
         drop(entries);
         assert_eq!(drops.get(), 2);
+    }
+
+    /// [`UvmHeap`] with 16 guard bytes behind each block, checked when it is freed.
+    struct GuardedHeap;
+    const GUARD: [u8; 16] = [0xa5; 16];
+    // SAFETY: a `UvmHeap` block, of which the first 16 bytes and the last 16 are not given out.
+    unsafe impl Heap for GuardedHeap {
+        const INITIAL_CAP: usize = 4;
+        fn alloc(bytes: usize) -> *mut c_void {
+            let block = UvmHeap::alloc(bytes + 32).cast::<u8>();
+            assert!(!block.is_null());
+            // SAFETY: the block has room for the size (16 bytes), the `bytes` to give out and the
+            // guard, and `UvmHeap` aligns it for a `usize`.
+            unsafe {
+                block.cast::<usize>().write(bytes);
+                block
+                    .add(16 + bytes)
+                    .cast::<[u8; 16]>()
+                    .write_unaligned(GUARD);
+                block.add(16).cast()
+            }
+        }
+        unsafe fn free(pointer: *mut c_void) {
+            // SAFETY: the caller passes a pointer that `alloc` returned, once. So the block begins 16
+            // bytes before it, with the size, and the guard follows the `bytes`.
+            unsafe {
+                let block = pointer.cast::<u8>().sub(16);
+                let bytes = block.cast::<usize>().read();
+                assert_eq!(
+                    block.add(16 + bytes).cast::<[u8; 16]>().read_unaligned(),
+                    GUARD
+                );
+                UvmHeap::free(block.cast());
+            }
+        }
+    }
+
+    /// Every way an element is copied gives what `Vec` gives, and writes nothing behind the block.
+    #[track_caller]
+    fn matches_vec<T: Copy + PartialEq + core::fmt::Debug>(
+        size_align: (usize, usize),
+        element: fn(u8) -> T,
+    ) {
+        assert_eq!((mem::size_of::<T>(), mem::align_of::<T>()), size_align);
+        let mut entries = AutoKernelVec::<T, GuardedHeap>::empty();
+        let mut model = std::vec::Vec::new();
+        for i in 1..=65 {
+            assert_eq!(entries.0.push(element(i)), Some(model.len()));
+            model.push(element(i));
+            assert_eq!(entries.0.as_slice(), model);
+        }
+        assert_eq!(entries.0.pop_owned(), model.pop());
+        let keep = || {
+            let mut visited = 0;
+            move |_: &T| {
+                visited += 1;
+                visited % 3 != 1
+            }
+        };
+        entries.0.retain(keep());
+        model.retain(keep());
+        assert_eq!(entries.0.as_slice(), model);
+        while let Some(last) = model.pop() {
+            assert_eq!(entries.0.pop_owned(), Some(last));
+        }
+        assert_eq!(entries.0.pop_owned(), None);
+    }
+
+    #[test]
+    fn elements_of_every_layout_are_copied_whole() {
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        #[repr(C)]
+        struct Padded<A, B>(A, B, A);
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        #[repr(C, align(16))]
+        struct Aligned(u64, u8);
+
+        matches_vec((1, 1), |i| i);
+        matches_vec((3, 1), |i| [i, !i, 7]);
+        matches_vec((200, 1), |i| [i; 200]);
+        matches_vec((2, 2), |i| u16::from(i) << 7);
+        matches_vec((6, 2), |i| Padded(i, u16::from(i) << 7, !i));
+        matches_vec((4, 4), |i| u32::from(i) << 23);
+        matches_vec((12, 4), |i| Padded(i, u32::from(i) << 23, !i));
+        matches_vec((300, 4), |i| [u32::from(i) << 23; 75]);
+        matches_vec((8, 8), |i| u64::from(i) << 55);
+        matches_vec((16, 8), |i| (u64::from(i) << 55, !u64::from(i)));
+        matches_vec((16, 8), |i| (i % 2 == 0).then_some(u64::from(i) << 55));
+        matches_vec((24, 8), |i| Padded(i, u64::from(i) << 55, !i));
+        matches_vec((40, 8), |i| [u64::from(i) << 55, 1, 2, 3, !u64::from(i)]);
+        matches_vec((400, 8), |i| [u64::from(i) << 55; 50]);
+        matches_vec((16, 16), |i| Aligned(u64::from(i) << 55, i));
+        matches_vec((48, 16), |i| Padded(i, Aligned(u64::from(i) << 55, i), !i));
+    }
+
+    /// A refused element is dropped and the list stays as it was, for an element that `push` stores
+    /// without a call and for a larger one.
+    #[test]
+    fn a_refused_push_drops_the_element_and_keeps_the_list() {
+        fn check<const WORDS: usize>() {
+            let alive = std::rc::Rc::new(());
+            let mut entries = AutoKernelVec::new();
+            {
+                let _oom = test_oom::FailAfterGuard::fail_after(1);
+                for i in 0..INITIAL_CAP {
+                    assert_eq!(entries.0.push((alive.clone(), [i; WORDS])), Some(i));
+                }
+                assert_eq!(entries.0.push((alive.clone(), [99; WORDS])), None);
+            }
+            assert_eq!(
+                (entries.0.len(), entries.0.cap()),
+                (INITIAL_CAP, INITIAL_CAP)
+            );
+            assert_eq!(std::rc::Rc::strong_count(&alive), INITIAL_CAP + 1);
+            assert_eq!(
+                entries.0.push((alive.clone(), [INITIAL_CAP; WORDS])),
+                Some(INITIAL_CAP)
+            );
+            assert!(
+                entries
+                    .0
+                    .iter()
+                    .enumerate()
+                    .all(|(i, (_, words))| *words == [i; WORDS])
+            );
+            drop(entries);
+            assert_eq!(std::rc::Rc::strong_count(&alive), 1);
+        }
+        check::<1>();
+        check::<4>();
+        assert_eq!(KernelVec::<()>::new().push(()), None);
     }
 
     #[test]

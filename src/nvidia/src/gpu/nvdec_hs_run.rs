@@ -116,6 +116,11 @@ pub const CPUCTL_STARTCPU: u32 = 2;
 pub const CPUCTL_HALTED: u32 = 0x10;
 pub const CPUCTL_ALIAS_EN: u32 = 0x40;
 
+/// A readable CPUCTL word that confirms the Falcon is halted.
+pub fn cpuctl_is_halted(word: u32) -> bool {
+    !super::bar0_poll::is_pri_fault_word(word) && word & CPUCTL_HALTED != 0
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Error {
     /// A provider could not execute.

@@ -100,19 +100,35 @@ pub const SM_ECC_UNIT_L1_TAG: u32 = 1 << 2;
 pub const SM_ECC_UNIT_CBU: u32 = 1 << 3;
 pub const SM_ECC_UNIT_ICACHE: u32 = 1 << 4;
 pub const SM_ECC_UNIT_TPC_SUMMARY: u32 = 1 << 5;
+pub const SM_ECC_UNIT_SHM: u32 = 1 << 6;
 /// Broadcast GPC ECC status registers (GCC L1.5 `_nv032487rm`, GPCMMU L1TLB `_nv032504rm`
 /// use RESET = bit 30; GPCCS `_nv032497rm` uses RESET = bit 31).
 const BCAST_GPC_ECC_BIT30_REGS: [u32; 2] = [0x0041_9044, 0x0041_8310];
 const BCAST_GPCCS_ECC_STATUS: u32 = 0x0041_a678;
 /// GP10x per-TPC SM error registers (`base + off`; one SM per TPC). Volta moved them to
 /// `+0x730`/`+0x734` and put SM ECC status registers in this range: on GP10x `+0x64c` is
-/// the warp ESR report mask (`0x17f`), not an ICACHE ECC status.
+/// the global ESR report mask (`0x17f` with NVIDIA's driver), not an ICACHE ECC status.
+///
+/// GP100 has the pair at the same offsets, as in Nouveau (`gf100_gr_trap_mp`), and one pair per
+/// TPC: when every SM of a Tesla P100 fails, NVIDIA's driver 580.178.04 logs each of the 28 TPCs
+/// with this pair. It also counts one SM per TPC on that card (`super::pascal_sm_order`).
 const GP10X_SM_HWW_WARP_ESR: u32 = 0x648;
 const GP10X_SM_HWW_GLOBAL_ESR: u32 = 0x650;
 /// Fatal GP10x global ESR bits: Volta's, and bit 5 (`BPT_PAUSE`). A shader `trap` raises only
 /// that bit, with a zero warp ESR; with no debugger to resume the SM the kernel never ends, and
 /// stock fails the channel (CUDA 719).
 const GP10X_SM_HWW_GLOBAL_ESR_FATAL_MASK: u32 = SM_HWW_GLOBAL_ESR_FATAL_MASK | (1 << 5);
+/// Global ESR bit for a double-bit ECC error in a memory of the SM (`ecc_ded_error` in nvgpu's
+/// headers for GP10B and GP106).
+const GP100_SM_HWW_GLOBAL_ESR_ECC_DED: u32 = 1 << 30;
+/// ECC status words of a GP100's TPC (`base + off`), each with its double-bit errors and its unit: the
+/// register file (LRF) and the shared memory (SHM). NVIDIA's Pascal Tuning Guide names ECC for both on
+/// GP100. The words are those of nvgpu (MIT), whose headers for GP10B and GP106 agree; it has none for
+/// GP100. Volta has a clock gating register at `+0x4a0`.
+const GP100_SM_ECC_STATUS: [(u32, u32, u32); 2] = [
+    (0x6b8, 0xf00, SM_ECC_UNIT_LRF),
+    (0x4a0, 0x300, SM_ECC_UNIT_SHM),
+];
 const BCAST_TPC_BASE: u32 = 0x0041_9800;
 const PMC_BOOT_0: u32 = 0;
 const PPWR_FALCON_IRQSTAT: u32 = 0x0010_a008;
@@ -207,8 +223,8 @@ pub struct PgraphExceptionSummary {
     pub exception: u32,
     /// Compact GPC/TPC detail when `PGRAPH_EX_GPC` was set:
     /// `(gpc << 28) | (tpc << 24) | ((g_esr & 0xff) << 16) | (lrf_st & 0xffff)` on Volta;
-    /// `(gpc << 28) | (tpc << 24)` on GP10x (no SM ECC status is read there), of the first TPC
-    /// with fatal evidence, else of the first TPC with an exception.
+    /// `(gpc << 28) | (tpc << 24)` on Pascal, of the first TPC with fatal evidence, else of the
+    /// first TPC with an exception.
     pub gpc_detail: u32,
     /// SM `HWW_WARP_ESR` captured on a faulting TPC (non-zero error code in bits 15:0): the
     /// SM0/SM1 code `& 0xffff` on Volta, the whole register (`+0x648`) on GP10x, where it is the
@@ -277,7 +293,8 @@ pub fn merge_gpc_detail(
 impl PgraphExceptionSummary {
     /// Returns the fatal NVIDIA Xid code for this PGRAPH exception:
     /// - `Xid 48` (`DOUBLE_BIT_ECC`) when any TPC SM SRAM unit reported an uncorrectable ECC
-    ///   error (LRF, L1_DATA, L1_TAG, CBU, ICACHE, or TPC SM ECC uncorrected summary bit 5);
+    ///   error (LRF, L1_DATA, L1_TAG, CBU, ICACHE, or TPC SM ECC uncorrected summary bit 5; on
+    ///   GP100 LRF, SHM, or global ESR bit 30);
     /// - `Xid 13` (`GR_EXCEPTION`) for non-GPC unit HWW faults, SM warp exceptions, or fatal
     ///   SM0/SM1 `HWW_GLOBAL_ESR` bits (`MULTIPLE_WARP_ERRORS | ERROR_IN_TRAP`);
     /// - `None` for benign/correctable exceptions (e.g. corrected SM/GPC/FECS ECC SBEs).
@@ -406,6 +423,100 @@ const fn is_pri_error(value: u32) -> bool {
     value >> 16 == 0xbadf
 }
 
+/// An ECC status word of a GP100, or an error when nothing usable came back.
+fn read_gp100_sm_ecc(io: &mut impl RegisterIo, reg: u32) -> Result<u32, NvStatus> {
+    let word = io.read32(reg)?;
+    if crate::gpu::bar0_poll::is_pri_fault_word(word) {
+        return Err(NvStatus(0x0000_0065));
+    }
+    Ok(word)
+}
+
+/// The TPCs of a GP100 whose ECC status words the cleanup has to visit, one bit for each TPC
+/// (`gpc * 7 + tpc`).
+#[derive(Default)]
+struct Gp100SmEcc {
+    /// A word of this TPC has an error or cannot be read.
+    tpcs: u64,
+    /// The TPCs with an error in each word of [`GP100_SM_ECC_STATUS`].
+    seen: [u64; 2],
+}
+
+impl Gp100SmEcc {
+    /// Returns the units with a double-bit error in this TPC. Writes nothing.
+    fn capture(&mut self, io: &mut impl RegisterIo, gpc: u32, tpc: u32) -> u32 {
+        let base = 0x0050_4000 + gpc * 0x8000 + tpc * 0x800;
+        let bit = 1u64 << (gpc * 7 + tpc);
+        let mut uncorrected = 0;
+        for ((off, double_bit, unit), seen) in GP100_SM_ECC_STATUS.into_iter().zip(&mut self.seen) {
+            let status = read_gp100_sm_ecc(io, base + off);
+            if status == Ok(0) {
+                continue;
+            }
+            self.tpcs |= bit;
+            if let Ok(status) = status {
+                *seen |= bit;
+                if status & double_bit != 0 {
+                    uncorrected |= unit;
+                }
+            }
+        }
+        uncorrected
+    }
+
+    /// Writes each word back, which is how nvgpu clears it on GP10B
+    /// (`gr_gp10b_handle_sm_exception`). The error counters of the TPC stay as they are.
+    ///
+    /// Fails when a word that [`Self::capture`] saw with an error cannot be cleared. A word that
+    /// could not be read there either is no failure: after four failures the interrupt thread turns
+    /// all stall interrupts off. If such a word keeps the exception up, the storm breaker turns only
+    /// those of PGRAPH off.
+    fn clear(
+        mut self,
+        io: &mut impl RegisterIo,
+        out: &mut PgraphExceptionSummary,
+    ) -> Result<(), NvStatus> {
+        while self.tpcs != 0 {
+            let i = self.tpcs.trailing_zeros();
+            let bit = 1u64 << i;
+            self.tpcs &= !bit;
+            let (gpc, tpc) = (i / 7, i % 7);
+            let base = 0x0050_4000 + gpc * 0x8000 + tpc * 0x800;
+            for ((off, double_bit, unit), seen) in GP100_SM_ECC_STATUS.into_iter().zip(self.seen) {
+                let status = match read_gp100_sm_ecc(io, base + off) {
+                    Ok(0) => continue,
+                    Ok(status) => status,
+                    Err(err) if seen & bit != 0 => return Err(err),
+                    Err(_) => continue,
+                };
+                // Before the write takes the error out of the register: a later access can fail.
+                if status & double_bit != 0 {
+                    out.sm_ecc_uncorrected |= unit;
+                    merge_gpc_detail_fields(
+                        &mut out.gpc_detail,
+                        &mut out.gpc_detail_valid,
+                        &mut out.gpc_detail_fatal,
+                        (gpc << 28) | (tpc << 24),
+                        true,
+                    );
+                }
+                // NVIDIA's driver writes bit 30 to both words at every graphics start of a GP100.
+                io.write32(base + off, status | PGRAPH_HWW_RESET_BIT30)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// `owner`: the instance block of the context, and the stamp from before it was read.
+fn keep_sm_error(io: &mut impl RegisterIo, owner: Option<(u64, u64)>, tpc: u32, sm: Option<u32>) {
+    if let Some((instance, stamp)) = owner
+        && let Some((sm, words)) = super::sm_errors::read(io, tpc, sm)
+    {
+        io.sm_error(instance, &super::sm_errors::SmError::new(stamp, sm, words));
+    }
+}
+
 fn clear_pgraph_exceptions_impl(
     io: &mut impl RegisterIo,
     force_all: bool,
@@ -432,12 +543,31 @@ fn clear_pgraph_exceptions_impl(
         };
     }
     out.exception = if ex == u32::MAX { 0 } else { ex };
+    // Before the context is read: see `SmErrors::stamp`.
+    let stamp = io.sm_error_stamp();
     if ex != 0 && ex != u32::MAX {
         out.current_ctx = read_required_snapshot_reg(io, FECS_CURRENT_CTX, strict_capture)?;
     }
     let eff = if force_all { u32::MAX } else { ex };
-    let gp10x = (eff & PGRAPH_EX_GPC) != 0
-        && crate::gpu::chip_arch::BootId::decode(io.read32(PMC_BOOT_0).unwrap_or(0), 0).is_gp10x();
+    let boot0 = if (eff & PGRAPH_EX_GPC) != 0 {
+        io.read32(PMC_BOOT_0).unwrap_or(0)
+    } else {
+        0
+    };
+    let boot = crate::gpu::chip_arch::BootId::decode(boot0, 0);
+    // The SM error registers of a GP10x, which a GP100 has too.
+    let gp10x = boot.boot0_arch == 0x130;
+    let gp100 = gp10x && boot.boot0_impl == 0;
+    let mut gp100_ecc = Gp100SmEcc::default();
+    // The context whose SM errors are kept for its debugger. On Maxwell the loop below reads the
+    // offsets of a GV100, which are wrong there. On GP100 no control for a debugger reads them yet.
+    let sm_owner = if boot.is_gp10x() || boot.boot0_arch == 0x140 {
+        out.faulting_inst_ptr()
+            .filter(|_| !crate::gpu::bar0_poll::is_pri_fault_word(out.current_ctx))
+            .map(|instance| (instance, stamp))
+    } else {
+        None
+    };
 
     if ex != u32::MAX && (ex & PGRAPH_EX_GPC) != 0 {
         let gpc_mask = read_required_snapshot_reg(io, PGRAPH_EXCEPTION1, strict_capture)?;
@@ -465,8 +595,19 @@ fn clear_pgraph_exceptions_impl(
                         let warp = if is_pri_error(warp) { 0 } else { warp };
                         let global = if is_pri_error(global) { 0 } else { global };
                         let detail = ((gpc & 0xf) << 28) | ((tpc & 0xf) << 24);
-                        let fatal_here = (warp & 0xffff) != 0
+                        let mut fatal_here = (warp & 0xffff) != 0
                             || (global & GP10X_SM_HWW_GLOBAL_ESR_FATAL_MASK) != 0;
+                        if fatal_here {
+                            keep_sm_error(io, sm_owner, base, None);
+                        }
+                        if gp100 {
+                            let mut uncorr = gp100_ecc.capture(io, gpc, tpc);
+                            if (global & GP100_SM_HWW_GLOBAL_ESR_ECC_DED) != 0 {
+                                uncorr |= SM_ECC_UNIT_TPC_SUMMARY;
+                            }
+                            fatal_here |= uncorr != 0;
+                            out.sm_ecc_uncorrected |= uncorr;
+                        }
                         merge_gpc_detail_fields(
                             &mut out.gpc_detail,
                             &mut out.gpc_detail_valid,
@@ -552,6 +693,11 @@ fn clear_pgraph_exceptions_impl(
                         let sm1_global = read_optional_snapshot_reg(io, base + 0x7b4);
                         out.sm_global_esr |= sm0_global | sm1_global | g_esr;
                         let g_fatal = (sm0_global | sm1_global) & SM_HWW_GLOBAL_ESR_FATAL_MASK;
+                        for (sm, warp, global) in [(0, w0, sm0_global), (1, w1, sm1_global)] {
+                            if warp != 0 || global & SM_HWW_GLOBAL_ESR_FATAL_MASK != 0 {
+                                keep_sm_error(io, sm_owner, base, Some(sm));
+                            }
+                        }
                         if g_fatal != 0 {
                             merge_gpc_detail_fields(
                                 &mut out.gpc_detail,
@@ -608,6 +754,11 @@ fn clear_pgraph_exceptions_impl(
                     .map_err(PgraphClearPhaseError::CleanupFailed)?;
             }
         }
+        // A GP100's ECC errors, before its global ESR: a status word left as it is could raise the
+        // exception again until the storm breaker turns the PGRAPH interrupts off.
+        gp100_ecc
+            .clear(io, out)
+            .map_err(PgraphClearPhaseError::CleanupFailed)?;
         // Broadcast GPC ECC status registers (GCC L1.5, GPCMMU L1TLB, GPCCS).
         for reg in BCAST_GPC_ECC_BIT30_REGS {
             io.write32(reg, PGRAPH_HWW_RESET_BIT30)
@@ -703,6 +854,15 @@ pub const PFIFO_INTR_0_RUNLIST_EVENT: u32 = 0x4000_0000;
 pub const PPBDMA_INTR_0_BASE: u32 = 0x0004_0108;
 /// `NV_PPBDMA_INTR_0_DEVICE` (bit 23): SW-class method dispatch (non-fatal; handled as SW method).
 pub const PPBDMA_INTR_0_DEVICE: u32 = 0x0080_0000;
+/// `NV_PPBDMA_INTR_0_CLEAR_FAULTED_ERROR` (bit 20, GV100). On Pascal the bit is `XBARCONNECT`.
+const PPBDMA_INTR_0_CLEAR_FAULTED_ERROR: u32 = 0x0010_0000;
+/// `NV_PPBDMA_INTR_0_METHOD` (bit 21) and `NV_PPBDMA_INTR_0_SEMAPHORE` (bit 25): the host cannot
+/// execute the method in slot 0.
+const PPBDMA_INTR_0_METHOD_OR_SEMAPHORE: u32 = 0x0220_0000;
+/// `NV_PPBDMA_METHOD0(0)` (`0x0400c0`, stride `0x2000`). `NV_PPBDMA_DATA0` follows it.
+const PPBDMA_METHOD0_BASE: u32 = 0x0004_00c0;
+/// A valid host NOP: the word that stock writes over a method that failed (`_nv027740rm`).
+const PPBDMA_METHOD_NOP: u32 = 0x8040_0008;
 /// `NV_PPBDMA_CHANNEL(0)` (`0x040120`, stride `0x2000`, GV100 `dev_pbdma.ref`): bits `11:0` = active `CHID`.
 pub const PPBDMA_CHANNEL_BASE: u32 = 0x0004_0120;
 /// `NV_PPBDMA_INTR_1(0)` (`0x040148`, stride `0x2000`).
@@ -986,6 +1146,33 @@ fn read_pbdma_faulting_ctx(io: &mut impl RegisterIo, p: u32) -> Result<u32, NvSt
     }
 }
 
+/// Replaces the method in slot 0 of PBDMA `p` with a NOP when `intr0` says that this method failed.
+///
+/// GV100 `dev_pbdma.ref`, `METHOD`: changing the method to a NOP and clearing the interrupt lets the
+/// PBDMA continue. Stock does this before it clears the interrupt: `_nv028254rm` for `METHOD` and
+/// `SEMAPHORE` on GM107 to GV100, only if it finds the channel (`has_channel`), and `_nv028215rm` for
+/// `CLEAR_FAULTED_ERROR` on GV100 only.
+fn drop_failed_pbdma_method(
+    io: &mut impl RegisterIo,
+    p: u32,
+    intr0: u32,
+    has_channel: bool,
+) -> Result<(), NvStatus> {
+    if crate::gpu::bar0_poll::is_pri_fault_word(intr0) {
+        return Ok(());
+    }
+    let failed = (has_channel && (intr0 & PPBDMA_INTR_0_METHOD_OR_SEMAPHORE) != 0)
+        || ((intr0 & PPBDMA_INTR_0_CLEAR_FAULTED_ERROR) != 0
+            && crate::gpu::chip_arch::BootId::decode(io.read32(PMC_BOOT_0)?, 0).boot0_arch
+                == 0x140);
+    if failed {
+        let method = PPBDMA_METHOD0_BASE + p * PPBDMA_STRIDE;
+        io.write32(method, PPBDMA_METHOD_NOP)?;
+        io.write32(method + 4, 0)?;
+    }
+    Ok(())
+}
+
 /// Stateful storm-guarded GV100 stall interrupt servicer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StormGuardedServicer {
@@ -1230,11 +1417,12 @@ impl StormGuardedServicer {
                             if valid_i0 != 0 || valid_i1 != 0 {
                                 outcome.pbdma_id_mask |= 1u32 << p;
                             }
-                            let mut w_err: Option<NvStatus> = None;
+                            let mut w_err =
+                                drop_failed_pbdma_method(io, p, valid_i0, pbdma_ctx != 0).err();
                             if valid_i0 != 0 {
                                 outcome.pbdma_intr0 |= valid_i0;
                                 if let Err(e) = io.write32(reg0, valid_i0) {
-                                    w_err = Some(e);
+                                    w_err.get_or_insert(e);
                                 }
                             }
                             if valid_i1 != 0 {
@@ -1881,6 +2069,347 @@ mod tests {
         gpu.set(0x0050_4d08, 2);
         let summary = clear_pgraph_exceptions(&mut gpu, false).unwrap();
         assert_eq!(summary.gpc_detail, 0);
+    }
+
+    /// SM errors of a Tesla P100 with the words that NVIDIA's driver 580.178.04 logs for them: Xid
+    /// 13, not an uncorrectable ECC error read out of the global ESR report mask, which the clear
+    /// leaves alone. When every SM fails, the 28 TPCs report again after the clear, with a warp ESR
+    /// of 0: the same Xid for the same channel.
+    #[test]
+    fn gp100_reads_and_clears_the_sm_registers_of_gp10x() {
+        const ALL: &[u32] = &[5, 4, 4, 5, 5, 5];
+        for (tpcs_of_gpc, warp, global) in [
+            // One thread: a misaligned store, a shared and a local address out of range.
+            (&[1][..], 0xf, 0),
+            (&[1], 0xe, 1 << 5),
+            (&[1], 0x0100_000e, 0),
+            // A misaligned store on every SM, and the second report.
+            (ALL, 0x012a_000f, 0x24),
+            (ALL, 0, 0x24),
+        ] {
+            let mut gpu = FakeGpu::new();
+            gpu.set(PMC_BOOT_0, 0x1300_00a1);
+            gpu.set(PGRAPH_EXCEPTION, PGRAPH_EX_GPC);
+            gpu.set(PGRAPH_EXCEPTION1, (1 << tpcs_of_gpc.len()) - 1);
+            gpu.set(FECS_CURRENT_CTX, 0x8000_1234);
+            for (gpc, &tpcs) in (0..).zip(tpcs_of_gpc) {
+                for tpc in 0..tpcs {
+                    let base = 0x0050_4000 + gpc * 0x8000 + tpc * 0x800;
+                    gpu.set(base + 0x508, 2);
+                    gpu.set(base + 0x644, 0x00d3_eff2);
+                    gpu.set(base + 0x648, warp);
+                    gpu.set(base + 0x64c, 0x17f);
+                    gpu.set(base + 0x650, global);
+                }
+            }
+            gpu.set(0x0041_9e44, 0x00d3_eff2);
+            gpu.set(0x0041_9e48, warp);
+            gpu.set(0x0041_9e4c, 0x17f);
+            let summary = clear_pgraph_exceptions(&mut gpu, false).unwrap();
+            assert_eq!(
+                summary.fatal_xid_code(),
+                Some(crate::gpu::rc_recovery::xid::GR_EXCEPTION)
+            );
+            assert_eq!(summary.faulting_inst_ptr(), Some(0x0123_4000));
+            assert_eq!(
+                (summary.warp_esr, summary.sm_global_esr, summary.gpc_detail),
+                (warp, global, 0)
+            );
+            // Both registers are cleared, both report masks stay.
+            assert_eq!((gpu.get(0x0041_9e48), gpu.get(0x0041_9e50)), (0, u32::MAX));
+            assert_eq!(
+                (gpu.get(0x0041_9e44), gpu.get(0x0041_9e4c)),
+                (0x00d3_eff2, 0x17f)
+            );
+            // Nothing is written where Volta has its SM ECC and SM error registers.
+            for off in [
+                0x358, 0x36c, 0x624, 0x638, 0x614, 0x730, 0x734, 0x7b0, 0x7b4,
+            ] {
+                assert!(!gpu.regs.contains_key(&(0x0041_9800 + off)), "{off:#x}");
+            }
+        }
+
+        // The last TPC alone, and an SM that does not answer after an MMU fault.
+        for (warp, global, xid) in [(0, 0x24, Some(13)), (0xbadf_1300, 0xbadf_1300, None)] {
+            let mut gpu = FakeGpu::new();
+            gpu.set(PMC_BOOT_0, 0x1300_00a1);
+            gpu.set(PGRAPH_EXCEPTION, PGRAPH_EX_GPC);
+            gpu.set(PGRAPH_EXCEPTION1, 1 << 5);
+            gpu.set(0x0052_e508, 2);
+            gpu.set(0x0052_e648, warp);
+            gpu.set(0x0052_e64c, 0x17f);
+            gpu.set(0x0052_e650, global);
+            let summary = clear_pgraph_exceptions(&mut gpu, false).unwrap();
+            assert_eq!(
+                (summary.fatal_xid_code(), summary.gpc_detail),
+                (xid, 0x5400_0000)
+            );
+        }
+    }
+
+    /// A GP100 whose PGRAPH exception stays up until every ECC status word is cleared by writing its
+    /// bits back together with bit 30.
+    struct Gp100Ecc {
+        base: FakeGpu,
+        /// What the next reads of a status word answer. After them the word itself answers.
+        answers: BTreeMap<u32, std::collections::VecDeque<Result<u32, NvStatus>>>,
+        /// A status word that never reads, with its answer.
+        dead: Option<(u32, Result<u32, NvStatus>)>,
+        fail_write: Option<u32>,
+        writes: std::vec::Vec<u32>,
+    }
+
+    /// What a status word answers when it cannot be read.
+    const UNREADABLE: [Result<u32, NvStatus>; 3] =
+        [Err(NvStatus(0x28)), Ok(u32::MAX), Ok(0xbadf_1300)];
+
+    impl Gp100Ecc {
+        /// With an exception in each of `tpcs`: `(gpc, tpc, lrf, shm)`.
+        fn new(tpcs: &[(u32, u32, u32, u32)]) -> Self {
+            let mut base = FakeGpu::new();
+            base.set(PMC_BOOT_0, 0x1300_00a1);
+            base.set(FECS_CURRENT_CTX, 0x8000_1234);
+            let mut gpcs = 0;
+            for &(gpc, tpc, lrf, shm) in tpcs {
+                gpcs |= 1 << gpc;
+                base.set(Self::tpc(gpc, tpc) + 0x508, 2);
+                base.set(Self::tpc(gpc, tpc) + 0x6b8, lrf);
+                base.set(Self::tpc(gpc, tpc) + 0x4a0, shm);
+            }
+            base.set(PGRAPH_EXCEPTION1, gpcs);
+            Self {
+                base,
+                answers: BTreeMap::new(),
+                dead: None,
+                fail_write: None,
+                writes: std::vec::Vec::new(),
+            }
+        }
+        fn tpc(gpc: u32, tpc: u32) -> u32 {
+            0x0050_4000 + gpc * 0x8000 + tpc * 0x800
+        }
+        fn status(reg: u32) -> bool {
+            (0x0050_4000..0x0053_4000).contains(&reg) && [0x6b8, 0x4a0].contains(&(reg & 0x7ff))
+        }
+        fn pending(&self) -> bool {
+            let mut regs = self.base.regs.iter();
+            regs.any(|(&reg, &value)| Self::status(reg) && value != 0)
+        }
+        fn global_esr_cleared(&self) -> Option<usize> {
+            self.writes.iter().position(|&reg| reg == 0x0041_9e50)
+        }
+    }
+
+    impl RegisterIo for Gp100Ecc {
+        fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+            if let Some((reg, answer)) = self.dead
+                && reg == offset
+            {
+                return answer;
+            }
+            if let Some(answers) = self.answers.get_mut(&offset)
+                && let Some(answer) = answers.pop_front()
+            {
+                return answer;
+            }
+            match offset {
+                PMC_INTR_0 if self.pending() => Ok(PMC_BIT_PGRAPH),
+                PGRAPH_INTR if self.pending() => Ok(PGRAPH_INTR_EXCEPTION),
+                PGRAPH_EXCEPTION if self.pending() => Ok(PGRAPH_EX_GPC),
+                _ => self.base.read32(offset),
+            }
+        }
+        fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+            if self.fail_write == Some(offset) {
+                return Err(NvStatus(0x28));
+            }
+            self.writes.push(offset);
+            if Self::status(offset) {
+                let clear = self.base.get(offset) | 0x4000_0000;
+                assert_eq!(value, clear, "not the pending bits and bit 30");
+                self.base.set(offset, 0);
+                return Ok(());
+            }
+            self.base.write32(offset, value)
+        }
+    }
+
+    /// ECC errors in the register file and the shared memory of a GP100: a double-bit error is Xid 48
+    /// for the running context, a single-bit error is no Xid. Every status word is cleared in the
+    /// first round, so the storm breaker leaves the PGRAPH interrupts on. No card has shown such an
+    /// error yet: the words are made up from nvgpu's headers for GP10B and GP106.
+    #[test]
+    fn gp100_shader_ecc_errors_are_reported_and_cleared() {
+        const LRF: u32 = SM_ECC_UNIT_LRF;
+        const SHM: u32 = SM_ECC_UNIT_SHM;
+        const ESR: u32 = SM_ECC_UNIT_TPC_SUMMARY;
+        for (gpc, tpc, lrf, shm, global, units) in [
+            (0u32, 0u32, 0x100, 0, 1 << 30, LRF | ESR),
+            (5, 4, 0x880, 0, 0, LRF),
+            (3, 1, 0, 0x200, 1 << 30, SHM | ESR),
+            // Together with errors that alone are Xid 13.
+            (2, 3, 0xff0, 0x333, 0x24, LRF | SHM),
+            // Single-bit errors only.
+            (1, 2, 0x0f0, 0, 1 << 29, 0),
+            (4, 0, 0, 0x033, 0, 0),
+        ] {
+            let gpu = || {
+                let mut gpu = Gp100Ecc::new(&[(gpc, tpc, lrf, shm)]);
+                gpu.base.set(Gp100Ecc::tpc(gpc, tpc) + 0x650, global);
+                gpu
+            };
+            let summary = clear_pgraph_exceptions(&mut gpu(), false).unwrap();
+            assert_eq!(summary.sm_ecc_uncorrected, units);
+            assert_eq!(
+                (summary.gpc_detail, summary.gpc_detail_fatal),
+                (gpc << 28 | tpc << 24, units != 0)
+            );
+
+            let mut gpu = gpu();
+            let out = StormGuardedServicer::new(PMC_BIT_PGRAPH)
+                .thread_service(&mut gpu)
+                .unwrap();
+            let expected = if units == 0 {
+                (0, 0)
+            } else {
+                (48, 0x0123_4000)
+            };
+            assert_eq!((out.fatal_xid, out.fatal_inst_ptr), expected);
+            assert!(!gpu.pending());
+            assert_eq!((out.stuck_mask, out.rearmed_mask), (0, PMC_BIT_PGRAPH));
+            // The status words come before the global ESR.
+            let last = gpu.writes.iter().rposition(|&reg| Gp100Ecc::status(reg));
+            assert!(last.is_some() && last < gpu.global_esr_cleared());
+        }
+    }
+
+    /// An ECC status word that had an error, and then cannot be read when it is to be cleared: the
+    /// service fails and the global ESR stays, so the exception is not acknowledged. The next try
+    /// clears both.
+    #[test]
+    fn a_shader_ecc_word_that_was_seen_is_cleared_or_the_service_fails() {
+        for (off, unit) in [(0x6b8, SM_ECC_UNIT_LRF), (0x4a0, SM_ECC_UNIT_SHM)] {
+            for unreadable in UNREADABLE {
+                let gpu = || {
+                    let mut gpu = Gp100Ecc::new(&[(2, 3, 0, 0)]);
+                    let reg = Gp100Ecc::tpc(2, 3) + off;
+                    gpu.base.set(reg, 0x100);
+                    gpu.answers.insert(reg, [Ok(0x100), unreadable].into());
+                    gpu
+                };
+                let (mut first, mut summary) = (gpu(), PgraphExceptionSummary::default());
+                assert!(matches!(
+                    clear_pgraph_exceptions_capturing(&mut first, false, &mut summary),
+                    Err(PgraphClearPhaseError::CleanupFailed(_))
+                ));
+                assert_eq!(summary.sm_ecc_uncorrected, unit);
+                assert_eq!((first.pending(), first.global_esr_cleared()), (true, None));
+
+                let mut gpu = gpu();
+                let mut svc = StormGuardedServicer::new(PMC_BIT_PGRAPH);
+                let mut out = ServiceOutcome::default();
+                assert!(svc.thread_service_into(&mut gpu, &mut out).is_err());
+                assert!(!gpu.writes.contains(&PGRAPH_INTR));
+                assert_eq!(out.fatal_xid, 48);
+                svc.thread_service_into(&mut gpu, &mut out).unwrap();
+                assert!(!gpu.pending() && gpu.global_esr_cleared().is_some());
+                assert_eq!((out.stuck_mask, out.rearmed_mask), (0, PMC_BIT_PGRAPH));
+            }
+        }
+    }
+
+    /// A status word that cannot be read at first is read again when the others are cleared.
+    #[test]
+    fn a_shader_ecc_word_that_reads_late_is_reported_and_cleared() {
+        for unreadable in UNREADABLE {
+            let mut gpu = Gp100Ecc::new(&[(4, 1, 0x100, 0)]);
+            let lrf = Gp100Ecc::tpc(4, 1) + 0x6b8;
+            gpu.answers.insert(lrf, [unreadable].into());
+            let summary = clear_pgraph_exceptions(&mut gpu, false).unwrap();
+            assert_eq!(summary.sm_ecc_uncorrected, SM_ECC_UNIT_LRF);
+            assert_eq!(
+                (summary.gpc_detail, summary.gpc_detail_fatal),
+                (0x4100_0000, true)
+            );
+            assert!(!gpu.pending());
+        }
+    }
+
+    /// A status word that never reads is no failure, or the interrupt thread would turn all stall
+    /// interrupts off. When the exception stays up, the storm breaker turns only those of PGRAPH off.
+    /// The other word is reported and cleared.
+    #[test]
+    fn a_shader_ecc_word_that_never_reads_costs_only_the_pgraph_interrupts() {
+        for (off, other) in [(0x6b8, SM_ECC_UNIT_SHM), (0x4a0, SM_ECC_UNIT_LRF)] {
+            for unreadable in UNREADABLE {
+                let mut gpu = Gp100Ecc::new(&[(0, 5, 0x100, 0x100)]);
+                let reg = Gp100Ecc::tpc(0, 5) + off;
+                gpu.dead = Some((reg, unreadable));
+                let mut summary = PgraphExceptionSummary::default();
+                let cleared = clear_pgraph_exceptions_capturing(&mut gpu, false, &mut summary);
+                assert_eq!((cleared, summary.sm_ecc_uncorrected), (Ok(()), other));
+
+                let mut svc = StormGuardedServicer::new(PMC_BIT_PFIFO | PMC_BIT_PGRAPH);
+                let out = svc.thread_service(&mut gpu).unwrap();
+                assert_eq!(
+                    (out.stuck_mask, out.rearmed_mask),
+                    (PMC_BIT_PGRAPH, PMC_BIT_PFIFO)
+                );
+                assert!(!gpu.writes.contains(&reg));
+            }
+        }
+    }
+
+    /// The register file of TPC 1 has a single-bit error when it is captured and a double-bit error
+    /// when it is cleared. The report has it, also when the write to the next word fails, and names
+    /// TPC 1 instead of the harmless exception of TPC 0. A fatal error of TPC 0 stays the detail.
+    #[test]
+    fn a_double_bit_error_first_seen_in_the_cleanup_is_kept() {
+        let (tpc0, tpc1) = (Gp100Ecc::tpc(3, 0), Gp100Ecc::tpc(3, 1));
+        for (warp, detail) in [(0, 0x3100_0000), (0x10, 0x3000_0000)] {
+            for fail_write in [None, Some(tpc1 + 0x4a0)] {
+                let mut gpu = Gp100Ecc::new(&[(3, 0, 0, 0), (3, 1, 0x110, 0x20)]);
+                gpu.base.set(tpc0 + 0x648, warp);
+                gpu.answers.insert(tpc1 + 0x6b8, [Ok(0x10)].into());
+                gpu.fail_write = fail_write;
+                let mut out = ServiceOutcome::default();
+                let res = StormGuardedServicer::new(PMC_BIT_PGRAPH)
+                    .thread_service_into(&mut gpu, &mut out);
+                assert_eq!(res.is_err(), fail_write.is_some());
+                assert_eq!(gpu.base.get(tpc1 + 0x6b8), 0);
+                assert_eq!((out.fatal_xid, out.fatal_inst_ptr), (48, 0x0123_4000));
+                assert_eq!(
+                    (
+                        out.pgraph_exception_detail,
+                        out.pgraph_exception_detail_fatal
+                    ),
+                    (detail, true)
+                );
+            }
+        }
+    }
+
+    /// Other Pascal GPUs have no ECC there: nothing is read as an error, nothing is written. The same
+    /// for a GP100 whose TPC does not answer. Bit 30 of the global ESR of a GP100 is enough.
+    #[test]
+    fn shader_ecc_errors_need_a_gp100_that_answers() {
+        for (boot0, word, global, units) in [
+            (0x1370_00a1, 0xfff, 1 << 30, 0),
+            (0x1300_00a1, 0xbadf_1300, 0, 0),
+            (0x1300_00a1, 0, 1 << 30, SM_ECC_UNIT_TPC_SUMMARY),
+        ] {
+            let mut gpu = FakeGpu::new();
+            gpu.set(PMC_BOOT_0, boot0);
+            gpu.set(PGRAPH_EXCEPTION, PGRAPH_EX_GPC);
+            gpu.set(PGRAPH_EXCEPTION1, 1);
+            gpu.set(0x0050_4508, 2);
+            gpu.set(0x0050_4650, global);
+            gpu.set(0x0050_46b8, word);
+            gpu.set(0x0050_44a0, word);
+            let summary = clear_pgraph_exceptions(&mut gpu, false).unwrap();
+            assert_eq!(summary.sm_ecc_uncorrected, units);
+            assert_eq!((gpu.get(0x0050_46b8), gpu.get(0x0050_44a0)), (word, word));
+        }
     }
 
     #[test]
@@ -3075,6 +3604,114 @@ mod tests {
             sink.seen,
             std::vec![(XID_PBDMA_ERROR, Some(0x0000_3456_7000), 0x8, 0, 1)]
         );
+    }
+
+    #[test]
+    fn pbdma_method_error_drops_the_failed_method_before_the_interrupt() {
+        const PBDMA: u32 = 0x4000; // PBDMA 2
+        const METHOD: u32 = 0x400c0 + PBDMA;
+        const DATA: u32 = 0x400c4 + PBDMA;
+        const INTR_0: u32 = 0x40108 + PBDMA;
+        /// `INTR_0` stays pending until slot 0 holds the NOP, if `method_error`.
+        struct MethodGpu {
+            boot0: u32,
+            intr0: u32,
+            method_error: bool,
+            inst: u32,
+            method: u32,
+            en0: u32,
+            writes: std::vec::Vec<(u32, u32)>,
+        }
+        impl RegisterIo for MethodGpu {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                let pending = self.intr0 != 0;
+                Ok(match offset {
+                    PMC_BOOT_0 => self.boot0,
+                    PMC_INTR_0 if pending => PMC_BIT_PFIFO,
+                    PMC_INTR_EN_0 => self.en0,
+                    PFIFO_INTR_0 if pending => PFIFO_INTR_0_PBDMA_INTR,
+                    PFIFO_INTR_PBDMA_ID if pending => 1 << 2,
+                    METHOD => self.method,
+                    0x2798 => self.inst, // NV_PFIFO_PBDMA_STATUS_INST(2)
+                    INTR_0 => self.intr0,
+                    _ => 0,
+                })
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                match offset {
+                    PMC_INTR_EN_SET_0 => self.en0 |= value,
+                    PMC_INTR_EN_CLEAR_0 => self.en0 &= !value,
+                    METHOD => self.method = value,
+                    INTR_0 if !self.method_error || self.method == 0x8040_0008 => {
+                        self.intr0 &= !value;
+                    }
+                    _ => {}
+                }
+                if (0x40000..0x60000).contains(&offset) {
+                    self.writes.push((offset, value));
+                }
+                Ok(())
+            }
+        }
+        struct Sink(bool, u32);
+        impl FatalFaultSink for Sink {
+            fn can_accept(&mut self) -> bool {
+                self.0
+            }
+            fn record(&mut self, _summary: PgraphExceptionSummary, xid_code: u32) {
+                assert_eq!(xid_code, XID_PBDMA_ERROR);
+                self.1 += 1;
+            }
+        }
+        let run = |boot0, intr0, method_error, inst, room| {
+            let mut gpu = MethodGpu {
+                boot0,
+                intr0,
+                method_error,
+                inst,
+                method: 0xa001_0010,
+                en0: PMC_BIT_PFIFO,
+                writes: std::vec::Vec::new(),
+            };
+            let mut sink = Sink(room, 0);
+            let mut out = ServiceOutcome::default();
+            StormGuardedServicer::new(PMC_BIT_PFIFO)
+                .thread_service_into_with_sink(&mut gpu, &mut out, &mut sink)
+                .unwrap();
+            (gpu.writes, sink.1, out.stuck_mask)
+        };
+        const GV100: u32 = 0x1400_00a1;
+        const GP104: u32 = 0x1340_00a1;
+        const INST: u32 = 0x8000_0abc;
+        // Stock's writes for each interrupt bit: `_nv027740rm`, then `_nv028346rm`.
+        for (boot0, bit) in [
+            (GV100, 0x0010_0000),
+            (GV100, 0x0020_0000),
+            (GV100, 0x0200_0000),
+            (GP104, 0x0020_0000),
+            (GP104, 0x0200_0000),
+        ] {
+            let (writes, xids, stuck) = run(boot0, bit, true, INST, true);
+            let stock = [(METHOD, 0x8040_0008), (DATA, 0), (INTR_0, bit)];
+            assert_eq!(writes, stock, "{boot0:#x} {bit:#x}");
+            assert_eq!((xids, stuck), (1, 0), "{boot0:#x} {bit:#x}");
+        }
+        // Stock leaves slot 0 alone for the other bits, and bit 20 is another error on Pascal.
+        for (boot0, bit) in [(GV100, 0x8), (GV100, 0x0080_0000), (GP104, 0x0010_0000)] {
+            let (writes, _, _) = run(boot0, bit, false, INST, true);
+            assert_eq!(writes, [(INTR_0, bit)], "{boot0:#x} {bit:#x}");
+        }
+        // No channel: stock drops the method for bit 20 only.
+        for bit in [0x0020_0000, 0x0200_0000] {
+            assert_eq!(run(GV100, bit, false, 0, true).0, [(INTR_0, bit)]);
+        }
+        let dropped = [(METHOD, 0x8040_0008), (DATA, 0), (INTR_0, 0x0010_0000)];
+        assert_eq!(run(GV100, 0x0010_0000, true, 0, true).0, dropped);
+        // A failed register read has bits 20 and 25 set, but it says nothing about the method.
+        let (writes, _, _) = run(GV100, 0xbad0_0100, false, INST, true);
+        assert_eq!(writes, [(INTR_0, 0xbad0_0100)]);
+        // No room to record the fault: everything stays as it is for the next pass.
+        assert!(run(GV100, 0x0020_0000, true, INST, false).0.is_empty());
     }
 
     #[test]

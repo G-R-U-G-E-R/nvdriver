@@ -21,6 +21,7 @@ pub mod channel_stop;
 pub mod device;
 pub mod external_ptes;
 pub mod fault_packet;
+pub mod gp100_fault_ring;
 pub mod gpu_ops;
 pub mod gpu_slots;
 pub mod hmm;
@@ -28,6 +29,8 @@ pub mod hmm_faults;
 pub mod interface_abi;
 pub mod interface_dispatch;
 pub mod ioctl;
+pub mod kepler_ce;
+pub mod kepler_host;
 pub mod lock_order;
 pub mod managed;
 pub mod mmu_v1;
@@ -50,6 +53,8 @@ mod table;
 pub mod tools;
 pub mod va_space;
 
+#[cfg(test)]
+mod gp100_fault_ring_tests;
 #[cfg(test)]
 mod gpu_ops2_tests;
 #[cfg(test)]

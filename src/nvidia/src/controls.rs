@@ -45,7 +45,7 @@ pub fn fill_policy_query(bytes: &mut [u8], values: &[TriState; 41]) -> NvStatus 
                 0
             }
         };
-        bytes[offset + 4..offset + 8].copy_from_slice(&value.to_le_bytes());
+        crate::le::idx::put_u32(bytes, offset + 4, value);
     }
     status
 }
@@ -84,15 +84,24 @@ pub fn convert_license_result(internal: &[u8], external: &mut [u8]) -> NvStatus 
     }
     external[984] = 0;
     external[0] = internal[0];
-    external[132..136].copy_from_slice(&internal[132..136]);
+    crate::le::idx::copy(&mut external[132..136], &internal[132..136]);
     for index in 0..count {
         let source = 136 + index * 272;
         let dest = 136 + index * 280;
-        external[dest..dest + 6].copy_from_slice(&internal[source..source + 6]);
-        external[dest + 6..dest + 133].copy_from_slice(&internal[source + 6..source + 133]);
-        external[dest + 134..dest + 261].copy_from_slice(&internal[source + 134..source + 261]);
-        external[dest + 264..dest + 272]
-            .copy_from_slice(&(u32_at(internal, source + 264) as u64).to_le_bytes());
+        crate::le::idx::copy(&mut external[dest..dest + 6], &internal[source..source + 6]);
+        crate::le::idx::copy(
+            &mut external[dest + 6..dest + 133],
+            &internal[source + 6..source + 133],
+        );
+        crate::le::idx::copy(
+            &mut external[dest + 134..dest + 261],
+            &internal[source + 134..source + 261],
+        );
+        crate::le::idx::put_u64(
+            external,
+            dest + 264,
+            u64::from(u32_at(internal, source + 264)),
+        );
         external[dest + 272] = internal[source + 268];
     }
     NvStatus::OK

@@ -591,7 +591,17 @@ pub mod gv100_channel;
 
 #[path = "mmu/engine_discovery.rs"]
 pub mod engine_discovery;
+pub mod kepler_big_page;
+pub mod kepler_bus_aperture;
+pub mod kepler_dma_mapping;
 pub mod kepler_engine_table;
+pub mod kepler_fault_unit;
+pub mod kepler_fb_mask;
+pub mod kepler_ltc;
+pub mod kepler_ltc_methods;
+pub mod kepler_page_table;
+pub mod kepler_pte;
+pub mod kepler_tlb;
 
 #[path = "mmu/engine_cache.rs"]
 pub mod engine_cache;

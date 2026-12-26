@@ -25,7 +25,9 @@ use super::gsp_rpc::{
     NVDM_TYPE_RM_RPC,
 };
 use crate::gpu::gr_golden::is_pri_error;
-use crate::gpu::gsp_boot::{riscv_reg, GspFirmwareChipFamily, GspFwWprMeta};
+use crate::gpu::gsp_boot::{
+    calculate_fw_heap_size, riscv_reg, FwHeapSizeParams, GspFirmwareChipFamily, GspFwWprMeta,
+};
 use crate::gpu::gsp_hs_falcon::{flcn_off, FalconRegs};
 use crate::gpu::msix::{GFW_BOOT, GFW_BOOT_PLM};
 
@@ -275,7 +277,7 @@ pub fn span_mut(b: &mut [u8], off: usize, len: usize) -> Result<&mut [u8]> {
         .ok_or(Error::Truncated)
 }
 
-// Byte loops instead of `copy_from_slice` / `fill` with run-time lengths: those lower to `memcpy` / `memset` calls,
+// Not `copy_from_slice` / `fill` with run-time lengths: those lower to `memcpy` / `memset` calls,
 // which the kernel-module gate refuses. Re-exported so the GSP/FSP/NVKV callers keep their paths.
 pub use crate::le::idx::{copy, zero};
 
@@ -520,6 +522,10 @@ impl InternalVramPlan {
 ///
 /// Returns `None` if the heap is malformed, overflows, cannot leave at least `internal_bytes`
 /// of physical client VRAM, or `vram_limit_mb` clamps below `client_base`.
+///
+/// On the measured RTX 3090 the pool exceeds the stock CPU-RM's reserved heap (`memmgrCalcReservedFbSpaceHal_GM107`
+/// budgets 39 MiB for contexts). This accounts for part of the observed `HEAP_FREE` and Vulkan budget gap
+/// (stock divergence SD-177).
 pub const fn plan_internal_vram_split(spec: InternalVramSpec) -> Option<InternalVramPlan> {
     const MIB: u64 = 1 << 20;
     const PAGE_2M: u64 = 2 * MIB;
@@ -1043,25 +1049,28 @@ pub const VF_MMU_INVALIDATE: u32 = 0xb8_30b0;
 
 #[derive(Clone, Copy)]
 pub enum VfTlbInvalidate {
-    /// Every PDB; `true` adds the Turing membar WAR (see [`Self::MEMBAR_WAR`]).
+    /// Every PDB; `true` adds [`Self::MEMBAR_WAR`].
     AllPdbs(bool),
-    /// One VRAM PDB; `true` adds the Turing membar WAR.
+    /// One VRAM PDB; `true` adds [`Self::MEMBAR_WAR`].
     VideoPdb(u64, bool),
-    /// One sysmem PDB (zero-FB families).
-    SysmemPdb(u64),
+    /// One sysmem PDB (zero-FB families); `true` adds [`Self::MEMBAR_WAR`].
+    SysmemPdb(u64, bool),
     TuringBar1(u64),
     AmpereBar1(u64),
 }
 
 impl VfTlbInvalidate {
     /// `SYS_MEMBAR_TRUE` (bit 6) and `ACK_GLOBALLY` (bits 8:7 = 1). Stock adds them to every non-BAR2 PTE
-    /// downgrade on Turing (`kgmmuInvalidateTlb_GM107` -> `kgmmuSetTlbInvalidateMembarWarParameters_TU102`),
-    /// so engine writes already translated through a dropped entry land before the pages are freed.
-    /// We set them on every client invalidate, upgrades too: stock divergence SD-24.
+    /// downgrade (`kgmmuInvalidateTlb_GM107` -> `kgmmuSetTlbInvalidateMembarWarParameters_TU102`), so engine
+    /// writes already translated through a dropped entry land before the pages are freed. 620.73.04 does it on
+    /// every GPU driven here (`g_kern_gmmu_nvoc.c:513-521`), 580.178.04 on Turing only (`:577-585`).
+    /// We set them after most upgrades too: stock divergence SD-24.
     pub const MEMBAR_WAR: u32 = (1 << 6) | (1 << 7);
 
     /// BAR1 invalidates select the VRAM PDB and HUBTLB. Turing additionally sets
-    /// SYSMEMBAR and global ACK for downgrades; Ampere's barrier callback is a no-op.
+    /// SYSMEMBAR and global ACK for downgrades. On Ampere and later the barrier callback is a no-op in
+    /// 580.178.04; 620.73.04 sets both bits for BAR1 downgrades there too (`kern_gmmu_gm107.c:231-236`),
+    /// which is not done here (stock divergence SD-24).
     /// The normal BAR1 VAS selects NON_LINK_TLBS via gvaspaceInvalidateTlb_IMPL.
     /// (580.178.04: _nv040843rm, _nv040942rm, _nv040948rm/_nv040944rm, _nv040664rm).
     pub fn issue<E>(
@@ -1080,7 +1089,11 @@ impl VfTlbInvalidate {
         let (pdb, aperture_bit, command) = match self {
             Self::AllPdbs(war) => (None, 0, TRIGGER_ALL_VA | ALL_PDBS | Self::war(war)),
             Self::VideoPdb(pdb, war) => (Some(pdb), 0, TRIGGER_ALL_VA | Self::war(war)),
-            Self::SysmemPdb(pdb) => (Some(pdb), PDB_APERTURE_SYS_MEM, TRIGGER_ALL_VA),
+            Self::SysmemPdb(pdb, war) => (
+                Some(pdb),
+                PDB_APERTURE_SYS_MEM,
+                TRIGGER_ALL_VA | Self::war(war),
+            ),
             Self::TuringBar1(pdb) => (Some(pdb), 0, crate::mmu::bar1_setup::INVALIDATE_ENTRIES),
             Self::AmpereBar1(pdb) => (Some(pdb), 0, TRIGGER_ALL_VA | HUBTLB_ONLY | NON_LINK_TLBS),
         };
@@ -1109,22 +1122,30 @@ impl VfTlbInvalidate {
 pub fn gb20x_evict_sysmem(
     mut read: impl FnMut(u32) -> Option<u32>,
     mut expired: impl FnMut() -> bool,
-) {
+) -> bool {
+    let mut completed = true;
     let mut read = |reg| read(reg).filter(|&value| value != u32::MAX);
     for request in [XAL_UFLUSH_FB_FLUSH, 0x10_f810, 0xb8_0f10] {
-        let Some(start) = read(request) else { return };
+        let Some(start) = read(request) else {
+            return false;
+        };
         let mut last = false;
         loop {
             let Some(done) = read(request + 4) else {
-                return;
+                return false;
             };
-            if xal_uflush_completed(start, done) || last {
+            if xal_uflush_completed(start, done) {
+                break;
+            }
+            if last {
+                completed = false;
                 break;
             }
             last = expired();
             core::hint::spin_loop();
         }
     }
+    completed
 }
 
 /// The L2 operations of `kmemsysCacheOp_GM200` for a GPU-cacheable system-memory free (`FB_CACHE_EVICT`),
@@ -1345,12 +1366,6 @@ impl Bar1Invalidate {
             Some(ArchFamily::Ampere) if chip.implementation != 0 => Self::Ampere,
             _ => Self::AllPdbs,
         }
-    }
-
-    /// Whether client invalidates on this chip need [`VfTlbInvalidate::MEMBAR_WAR`] (Turing only; the
-    /// Ampere callback is a no-op).
-    pub const fn membar_war(self) -> bool {
-        matches!(self, Self::Turing)
     }
 
     /// Invalidates BAR1 translations without rebinding the instance block.
@@ -2402,21 +2417,20 @@ impl FbLayout {
     }
 
     /// The WPR2 contents below FRTS for a bootloader of `boot_size` and a GSP-RM image of `elf_size` bytes
-    /// (`kgspPopulateWprMeta_TU102` with `_kgspCalculateFwHeapSize` / `kgspGetFwHeapSize_IMPL`): the heap is the
-    /// OS carveout (LibOS3 22 MiB, Turing's LibOS2 0) + 8 MiB + 96 KiB per GB of FB + 96 MiB of client allocations,
-    /// at least 88 MiB (LibOS2 64 MiB), and inside the 256 MiB at the top of FB the VBIOS scrubbed.
-    pub fn place_wpr2(&mut self, boot_size: u64, elf_size: u64, libos2: bool) -> Result<()> {
-        let gb = self.fb_size.div_ceil(1 << 30);
-        let (carveout, min) = if libos2 {
-            (0, 64u64 << 20)
-        } else {
-            (22u64 << 20, 88u64 << 20)
-        };
-        let heap = (carveout
-            + (8u64 << 20)
-            + align_up((96u64 << 10) * gb, 1 << 20)
-            + align_up((48u64 << 10) * 2048, 1 << 20))
-        .max(min);
+    /// (`kgspPopulateWprMeta_TU102` with `_kgspCalculateFwHeapSize` / `kgspGetFwHeapSize_IMPL`).
+    ///
+    /// Heap size comes from [`calculate_fw_heap_size`] with `heap` ([`FwHeapSizeParams::for_chip`] /
+    /// [`FwHeapSizeParams::for_fw_family`]). A `prescrubbed_window`
+    /// ([`GspFirmwareChipFamily::prescrubbed_heap_window`]) caps the heap so WPR2 stays inside the VBIOS-scrubbed
+    /// top of FB (`kgspGetFwHeapSize_IMPL` `maxScrubbedHeapSizeMB`); `None` leaves it uncapped.
+    pub fn place_wpr2(
+        &mut self,
+        boot_size: u64,
+        elf_size: u64,
+        heap: &FwHeapSizeParams,
+        prescrubbed_window: Option<u64>,
+    ) -> Result<()> {
+        let mut size = calculate_fw_heap_size(self.fb_size, heap);
         self.boot_size = boot_size;
         self.boot_addr = align_down(
             self.frts_addr
@@ -2431,12 +2445,14 @@ impl FbLayout {
                 .ok_or(Error::BadLayout)?,
             0x1_0000,
         );
-        let scrubbed = (256u64 << 20)
-            .checked_sub((2 << 20) + align_up(self.fb_size - self.elf_addr, 1 << 20))
-            .ok_or(Error::BadLayout)?;
-        let heap = heap.min(align_down(scrubbed, 1 << 20));
+        if let Some(window) = prescrubbed_window {
+            let scrubbed = window
+                .checked_sub((2 << 20) + align_up(self.fb_size - self.elf_addr, 1 << 20))
+                .ok_or(Error::BadLayout)?;
+            size = size.min(align_down(scrubbed, 1 << 20));
+        }
         self.heap_addr = align_down(
-            self.elf_addr.checked_sub(heap).ok_or(Error::BadLayout)?,
+            self.elf_addr.checked_sub(size).ok_or(Error::BadLayout)?,
             0x10_0000,
         );
         self.heap_size = align_down(self.elf_addr - self.heap_addr, 0x10_0000);
@@ -2808,8 +2824,9 @@ pub fn rpc_large_dropped(records: usize, k: usize, pushed: bool) -> core::ops::R
     }
 }
 
-/// Most records a large RPC may use: a two-element kernel scratch splits into 3 records of max_rpc_payload.
-pub const RPC_LARGE_MAX_RECORDS: usize = 3;
+/// Most records a large RPC may use: half of the stale ring. A two-element kernel scratch splits into 3 records of
+/// max_rpc_payload; the page list of the memory for a system sleep takes 4.
+pub const RPC_LARGE_MAX_RECORDS: usize = 4;
 /// Slots of the transport's stale ring: (function, sequence) of replies that are dropped when they come.
 pub const RPC_STALE_SLOTS: usize = 8;
 
@@ -2860,13 +2877,20 @@ pub fn route_control_copyback(
     route_control_reply(reply)
 }
 
-/// Returns `true` when GSP-RM populates output fields inside the control parameter struct
-/// even on a non-zero RM status (currently `NV0073_CTRL_CMD_DP_AUXCH_CTRL` `0x0073_1341`,
-/// which returns `retryTimeMs` and `replyType` on `NV_ERR_BUSY_RETRY` / `NV_ERR_TIMEOUT_RETRY`
-/// per `ctrl0073dp.h:140-149`).
+/// Returns `true` when a reply's parameters are copied back although the control failed. Stock does so for the
+/// controls exported with `RMCTRL_FLAGS_COPYOUT_ON_ERROR` (0x800), whatever the status (580.178.04 `rpc.c:11064`;
+/// `control.c:315`). Of those, 580.178.04 and 620.85.02 `g_disp_objs_nvoc.c` list:
+/// - `NV0073_CTRL_CMD_SYSTEM_GET_CONNECT_STATE` (`0x0073_0108`, flags 0x848): `retryTimeMs`;
+/// - `NV0073_CTRL_CMD_DP_AUXCH_CTRL` (`0x0073_1341`, 0x844): `retryTimeMs`, `replyType`, `size`;
+/// - `NV0073_CTRL_CMD_DP_CTRL` (`0x0073_1343`, 0x844) and `NV0073_CTRL_CMD_DP2X_LINK_TRAINING_CTRL`
+///   (`0x0073_1383`, 0x844): `data`, `err`, `retryTimeMs`.
+///
+/// `NOT_SUPPORTED` is left out (stock divergence SD-171): [`route_control_reply`] then lets a native handler answer,
+/// which reads `params` as the request.
 pub const fn control_copies_params_on_error(cmd: u32, st: u32) -> bool {
-    use crate::rmapi::status::{BUSY_RETRY, TIMEOUT_RETRY};
-    cmd == 0x0073_1341 && (st == BUSY_RETRY.0 || st == TIMEOUT_RETRY.0)
+    matches!(cmd, 0x0073_0108 | 0x0073_1341 | 0x0073_1343 | 0x0073_1383)
+        && st != 0
+        && st != crate::rmapi::status::NOT_SUPPORTED.0
 }
 
 /// The transport a large RPC runs on.
@@ -2979,6 +3003,16 @@ pub fn rpc_large_for<T: LargeRpcIo>(
         match io.wait_record(f, seq, &mut buf[slot]) {
             Ok((res, n)) => {
                 result = res;
+                if function == super::gsp_rpc::func::ALLOC_MEMORY {
+                    // `_issuePteDescRpc` sends with `bBidirectional` false: only the first record is answered
+                    for j in rpc_large_dropped(records, k, true) {
+                        io.mark_stale_record(
+                            rpc_record_function(function, j),
+                            first.wrapping_add(j as u32),
+                        );
+                    }
+                    return Ok((result, n.min(buf.len())));
+                }
                 match rpc_large_reply_for(records, tx_len, buf.len(), k, got, n, max_payload) {
                     LargeReply::Next(joined) => {
                         got = joined;
@@ -3781,6 +3815,26 @@ pub const fn pci_config_mirror_for_family(
 /// [`pci_config_mirror_for_family`] for a decoded boot ID. `GspFirmwareChipFamily::from_boot_id`
 /// folds Rubin (arch `0x1c`) into `Gb20x`, but 580.178.04 has no Rubin, so the GB20x evidence
 /// does not cover it and Rubin keeps `(0, 0)`.
+/// [`pci_config_mirror_for_family`] for an [`ArchFamily`](crate::gpu::chip_arch::ArchFamily).
+/// Reuses the single `pci_config_mirror_for_family` table so R580 and R620 bring-up agree on
+/// Turing/Ampere/Ada (`0x08_8000`), Hopper/Blackwell2 (`0x09_2000`), and Blackwell1/Rubin (`0`).
+pub const fn pci_config_mirror_for_arch_family(
+    family: crate::gpu::chip_arch::ArchFamily,
+) -> (u32, u32) {
+    use crate::gpu::chip_arch::ArchFamily;
+    use crate::gpu::gsp_boot::GspFirmwareChipFamily;
+    let fw_family = match family {
+        ArchFamily::Turing => GspFirmwareChipFamily::Tu10x,
+        ArchFamily::Ampere => GspFirmwareChipFamily::Ga10x,
+        ArchFamily::Ada => GspFirmwareChipFamily::Ad10x,
+        ArchFamily::Hopper => GspFirmwareChipFamily::Gh100,
+        ArchFamily::Blackwell1 => GspFirmwareChipFamily::Gb10x,
+        ArchFamily::Blackwell2 => GspFirmwareChipFamily::Gb20x,
+        _ => GspFirmwareChipFamily::Null,
+    };
+    pci_config_mirror_for_family(fw_family)
+}
+
 pub const fn pci_config_mirror_for_boot(boot: &crate::gpu::chip_arch::BootId) -> (u32, u32) {
     if matches!(
         boot.arch_family(),
@@ -4190,6 +4244,9 @@ pub mod static_info {
     pub const INTERNAL_CLIENT: usize = 0x6c0;
     pub const INTERNAL_DEVICE: usize = 0x6c4;
     pub const INTERNAL_SUBDEVICE: usize = 0x6c8;
+    /// `fwWprLayoutOffset`: `nonWprHeapOffset`, then `frtsOffset`.
+    pub const NON_WPR_HEAP_OFFSET: usize = 0x6e8;
+    pub const FRTS_OFFSET: usize = 0x6f0;
 }
 
 /// What the kernel side keeps from `GET_GSP_STATIC_INFO`.
@@ -4725,10 +4782,10 @@ mod tests {
     fn gb20x_evict_sysmem_stops_on_bus_loss() {
         for start in [u32::MAX, 201] {
             let mut reads = [start, u32::MAX].into_iter();
-            gb20x_evict_sysmem(
+            assert!(!gb20x_evict_sysmem(
                 |_| Some(reads.next().unwrap()),
                 || panic!("polled after bus loss"),
-            );
+            ));
             assert_eq!(reads.len(), usize::from(start == u32::MAX));
         }
     }
@@ -4743,11 +4800,11 @@ mod tests {
             (0x10_f814, 0x8000_0000), // newer token after wrap
             (0xb8_0f10, 7),
             (0xb8_0f14, 0x8000_0007),
-            (0xb8_0f14, 7), // final sample after timeout
+            (0xb8_0f14, 0x8000_0007), // final sample after timeout, still pending
         ]
         .into_iter();
         let mut timeouts = [false, true].into_iter();
-        gb20x_evict_sysmem(
+        let completed = gb20x_evict_sysmem(
             |reg| {
                 let (expected, value) = reads.next().unwrap();
                 assert_eq!(reg, expected);
@@ -4755,6 +4812,7 @@ mod tests {
             },
             || timeouts.next().unwrap(),
         );
+        assert!(!completed);
         assert_eq!((reads.len(), timeouts.len()), (0, 0));
     }
 
@@ -5103,11 +5161,12 @@ mod tests {
 
         // VfTlbInvalidate::SysmemPdb sets bit 1 (`APERTURE_SYS_MEM`) while VideoPdb leaves it clear.
         let mut sys_writes = Vec::new();
-        VfTlbInvalidate::SysmemPdb(0x1_2345_6000)
+        VfTlbInvalidate::SysmemPdb(0x1_2345_6000, true)
             .issue(|| Ok::<(), ()>(()), |r, v| sys_writes.push((r, v)))
             .unwrap();
         assert_eq!(sys_writes[0].0, 0xb8_30a0);
         assert_eq!(sys_writes[0].1 & 0x2, 0x2);
+        assert_eq!(sys_writes[2], (0xb8_30b0, 0x8000_00c1));
         let mut vid_writes = Vec::new();
         VfTlbInvalidate::VideoPdb(0x1_2345_6000, false)
             .issue(|| Ok::<(), ()>(()), |r, v| vid_writes.push((r, v)))
@@ -5509,7 +5568,13 @@ mod tests {
         l.cap_wpr_end(0x9_fec0_0000);
         assert_eq!((l.frts_addr, l.frts_size), (0x9_fec0_0000, 0));
         assert_eq!((l.vga_addr, l.vga_size), (0x9_fff0_0000, 0x10_0000));
-        l.place_wpr2(0x1000, 0x1d0_eea0, true).unwrap();
+        l.place_wpr2(
+            0x1000,
+            0x1d0_eea0,
+            &FwHeapSizeParams::from_profile(&crate::profile::R580_FW_HEAP, true, false),
+            Some(crate::gpu::gsp_boot::PRESCRUBBED_TOP_FB),
+        )
+        .unwrap();
         assert!(l.boot_addr + l.boot_size <= 0x9_fec0_0000);
         // 0 + 8 + 4 + 96 MiB, not cut by the scrubbed 256 MiB
         assert_eq!(l.heap_size, 108 << 20);
@@ -5545,15 +5610,145 @@ mod tests {
         // an 8 GiB TU104 with the VGA workspace at the end of FB and a 30 MB GSP-RM image
         let mut l = fb_layout(8192, 0).unwrap();
         assert_eq!(l.frts_addr, 0x1_ffe0_0000);
-        l.place_wpr2(0x1000, 30_000_000, true).unwrap();
+        l.place_wpr2(
+            0x1000,
+            30_000_000,
+            &FwHeapSizeParams::from_profile(&crate::profile::R580_FW_HEAP, true, false),
+            Some(crate::gpu::gsp_boot::PRESCRUBBED_TOP_FB),
+        )
+        .unwrap();
         assert_eq!((l.boot_addr, l.elf_addr), (0x1_ffdf_f000, 0x1_fe16_0000));
-        // 0 + 8 + 1 + 96 MiB
+        // 580.178.04: 0 + 8 + 1 + 96 MiB (no ucode reclaim)
         assert_eq!((l.heap_addr, l.heap_size), (0x1_f780_0000, 0x690_0000));
         assert_eq!((l.wpr2_addr, l.nonwpr_addr), (0x1_f770_0000, 0x1_f760_0000));
         // a heap that would reach below the scrubbed 256 MiB is cut to fit
         let mut l = fb_layout(8192, 0).unwrap();
-        l.place_wpr2(0x1000, 200 << 20, true).unwrap();
+        l.place_wpr2(
+            0x1000,
+            200 << 20,
+            &FwHeapSizeParams::from_profile(&crate::profile::R580_FW_HEAP, true, false),
+            Some(crate::gpu::gsp_boot::PRESCRUBBED_TOP_FB),
+        )
+        .unwrap();
         assert_eq!(l.heap_size, 51 << 20);
+    }
+
+    #[test]
+    fn fw_heap_size_pins_tu104_8gib_and_ad102_24gib_per_profile() {
+        use crate::gpu::gsp_boot::calculate_fw_heap_size;
+        use crate::profile::{request, Request, PROFILES};
+
+        fn profile(ver: &[u8]) -> &'static crate::profile::DriverProfile {
+            match request(ver) {
+                Request::Profile(i) => PROFILES[i],
+                _ => panic!("no compiled-in profile for this release"),
+            }
+        }
+
+        // 580.178.04 / 615.71.09: no ucode reclaim
+        assert_eq!(
+            calculate_fw_heap_size(
+                8 << 30,
+                &FwHeapSizeParams::from_profile(&crate::profile::R580_FW_HEAP, true, false)
+            ),
+            105 << 20
+        ); // TU104: 0+8+1+96
+        assert_eq!(
+            calculate_fw_heap_size(
+                24 << 30,
+                &FwHeapSizeParams::from_profile(&crate::profile::R580_FW_HEAP, false, false)
+            ),
+            129 << 20
+        ); // AD102: 22+8+3+96
+        let p615 = profile(b"615.71.09");
+        assert_eq!(
+            calculate_fw_heap_size(
+                8 << 30,
+                &FwHeapSizeParams::from_profile(&p615.layout.fw_heap, true, false)
+            ),
+            105 << 20
+        );
+        assert_eq!(
+            calculate_fw_heap_size(
+                24 << 30,
+                &FwHeapSizeParams::from_profile(&p615.layout.fw_heap, false, false)
+            ),
+            129 << 20
+        );
+
+        // 620.73.04 / 620.85.02 / 621.73.03: +7 MiB TU reclaim / +55 MiB GA10x reclaim, carveout 7
+        for ver in [b"620.73.04", b"620.85.02", b"621.73.03"] {
+            let dp = profile(ver);
+            assert_eq!(
+                calculate_fw_heap_size(
+                    8 << 30,
+                    &FwHeapSizeParams::from_profile(&dp.layout.fw_heap, true, false)
+                ),
+                112 << 20,
+                "TU104 8 GiB"
+            ); // 0+8+1+96+7
+            assert_eq!(
+                calculate_fw_heap_size(
+                    24 << 30,
+                    &FwHeapSizeParams::from_profile(&dp.layout.fw_heap, false, false)
+                ),
+                169 << 20,
+                "AD102 24 GiB"
+            ); // 7+8+3+96+55
+        }
+
+        // Scrubbed 256 MiB cap still binds a huge calculated heap (stock kgspGetFwHeapSize_IMPL).
+        let mut l = fb_layout(8192, 0).unwrap();
+        let huge = FwHeapSizeParams {
+            os_carveout: 0,
+            base_rm: 8 << 20,
+            size_per_gb: 96 << 10,
+            client_alloc: (48 << 10) * 2048,
+            ucode_reclaim: 200 << 20,
+            min_mb: 28,
+        };
+        let uncapped = calculate_fw_heap_size(8 << 30, &huge);
+        l.place_wpr2(
+            0x1000,
+            30_000_000,
+            &huge,
+            Some(crate::gpu::gsp_boot::PRESCRUBBED_TOP_FB),
+        )
+        .unwrap();
+        assert!(l.heap_size < uncapped); // scrubbed window cut the 305 MiB ask
+        assert!(l.heap_size <= 256 << 20);
+        // PARITY: no window (AD10x scrubber ucode, GA100, FMC chips): the whole calculated heap.
+        let mut ada = fb_layout(8192, 0).unwrap();
+        ada.place_wpr2(0x1000, 30_000_000, &huge, None).unwrap();
+        assert_eq!(ada.heap_size, uncapped & !0xf_ffff); // 1 MiB-aligned as place_wpr2 stores
+        use GspFirmwareChipFamily as F;
+        for (family, window) in [
+            (F::Tu10x, Some(crate::gpu::gsp_boot::PRESCRUBBED_TOP_FB)),
+            (F::Tu11x, Some(crate::gpu::gsp_boot::PRESCRUBBED_TOP_FB)),
+            (F::Ga10x, Some(crate::gpu::gsp_boot::PRESCRUBBED_TOP_FB)),
+            (F::Ad10x, None), // scrubber ucode
+            (F::Ga100, None),
+            (F::Gb20x, None),
+        ] {
+            assert_eq!(family.prescrubbed_heap_window(), window, "{family:?}");
+        }
+        // A GA100 VBIOS lock deep below the FB end (row remapper): stock limits nothing (NV_U64_MAX), so the
+        // heap keeps its full size; the 256 MiB window would have left 256 - 2 - 159 = 95 MiB.
+        let mut ga100 = fb_layout(40 << 10, 0).unwrap();
+        ga100.cap_wpr_end(ga100.fb_size - (128 << 20));
+        let heap = FwHeapSizeParams::from_profile(&crate::profile::R580_FW_HEAP, true, false);
+        ga100
+            .place_wpr2(
+                0x1000,
+                30 << 20,
+                &heap,
+                GspFirmwareChipFamily::Ga100.prescrubbed_heap_window(),
+            )
+            .unwrap();
+        assert_eq!(
+            ga100.heap_size,
+            calculate_fw_heap_size(40 << 30, &heap) & !0xf_ffff
+        );
     }
 
     #[test]
@@ -5585,7 +5780,13 @@ mod tests {
         let mut l = fb_layout(24576, 1).unwrap();
         assert_eq!((l.vga_addr, l.vga_size), (0x5_fff0_0000, 0x10_0000));
         assert_eq!(l.frts_addr, 0x5_ffe0_0000);
-        l.place_wpr2(0x6000, 74_985_472, false).unwrap();
+        l.place_wpr2(
+            0x6000,
+            74_985_472,
+            &FwHeapSizeParams::from_profile(&crate::profile::R580_FW_HEAP, false, false),
+            Some(crate::gpu::gsp_boot::PRESCRUBBED_TOP_FB),
+        )
+        .unwrap();
         assert_eq!(l.boot_addr, 0x5_ffdf_a000);
         assert_eq!(l.elf_addr, 0x5_fb67_0000);
         assert_eq!((l.heap_addr, l.heap_size), (0x5_f350_0000, 0x810_0000));
@@ -5813,6 +6014,51 @@ mod tests {
     }
 
     #[test]
+    fn pci_config_mirror_for_arch_family_matches_boot_table() {
+        use crate::gpu::chip_arch::{ArchFamily, BootId};
+
+        assert_eq!(
+            pci_config_mirror_for_arch_family(ArchFamily::Turing),
+            (0x08_8000, 0x1000)
+        );
+        assert_eq!(
+            pci_config_mirror_for_arch_family(ArchFamily::Ampere),
+            (0x08_8000, 0x1000)
+        );
+        assert_eq!(
+            pci_config_mirror_for_arch_family(ArchFamily::Ada),
+            (0x08_8000, 0x1000)
+        );
+        assert_eq!(
+            pci_config_mirror_for_arch_family(ArchFamily::Hopper),
+            (0x09_2000, 0x1000)
+        );
+        assert_eq!(
+            pci_config_mirror_for_arch_family(ArchFamily::Blackwell1),
+            (0, 0)
+        );
+        assert_eq!(
+            pci_config_mirror_for_arch_family(ArchFamily::Blackwell2),
+            (0x09_2000, 0x1000)
+        );
+        assert_eq!(pci_config_mirror_for_arch_family(ArchFamily::Rubin), (0, 0));
+        // Cross-check against BootId path for GB206, GH100, GB100, and Rubin.
+        for boot in [
+            BootId::from_pmc_boot(0x1b60_00a1, 0x1b6a_1000), // GB206 (Blackwell2)
+            BootId::from_pmc_boot(0, 0x1800_0000),           // GH100 (Hopper)
+            BootId::from_pmc_boot(0, 0x1a00_0000),           // GB100 (Blackwell1)
+            BootId::from_pmc_boot(0, 0x1c0a_1000),           // Rubin
+        ] {
+            let family = boot.arch_family().expect("known GSP boot id");
+            assert_eq!(
+                pci_config_mirror_for_arch_family(family),
+                pci_config_mirror_for_boot(&boot),
+                "{family:?}"
+            );
+        }
+    }
+
+    #[test]
     fn system_info_580_uses_amd_chipset_and_link_properties() {
         // 580.178.04 _nv019449rm -> _nv000019rm -> _nv019483rm. The 790e
         // LPC bridge takes precedence over a 14d8 host bridge (issue #2110).
@@ -6010,7 +6256,14 @@ mod tests {
             assert_eq!(layout.fb_size, u64::from(mb) << 20);
             assert_eq!(layout.frts_size, if has_frts { 0x10_0000 } else { 0 });
             let libos2 = mb == 22_528;
-            layout.place_wpr2(64 << 10, 64 << 20, libos2).unwrap();
+            layout
+                .place_wpr2(
+                    64 << 10,
+                    64 << 20,
+                    &FwHeapSizeParams::from_profile(&crate::profile::R580_FW_HEAP, libos2, false),
+                    Some(crate::gpu::gsp_boot::PRESCRUBBED_TOP_FB),
+                )
+                .unwrap();
             assert!(layout.wpr2_addr < layout.fb_size);
             assert!(layout.wpr2_addr + layout.wpr2_size <= layout.fb_size);
             assert!(layout.heap_size >= if libos2 { 64 << 20 } else { 128 << 20 });
@@ -6019,7 +6272,13 @@ mod tests {
         // Verify clamping a 64 GiB CMP 170HX down to 40 GiB (40960 MiB) keeps WPR2 at
         // physical 64 GiB top-of-VRAM while restricting client_last to 40 GiB.
         let mut phys = fb_layout_for_family(65_536, 1, false).unwrap();
-        phys.place_wpr2(64 << 10, 64 << 20, false).unwrap();
+        phys.place_wpr2(
+            64 << 10,
+            64 << 20,
+            &FwHeapSizeParams::from_profile(&crate::profile::R580_FW_HEAP, false, false),
+            Some(crate::gpu::gsp_boot::PRESCRUBBED_TOP_FB),
+        )
+        .unwrap();
         let heap_base = 0x20_0000u64;
         let natural_last = phys.nonwpr_addr - 1;
         let clamped_last =
@@ -6650,7 +6909,7 @@ mod tests {
             .unwrap();
         assert_eq!(writes, [(0xb8_30b0, 0x8000_0003)]);
         writes.clear();
-        // Turing: the same commands with SYS_MEMBAR and ACK_GLOBALLY, as in the recorded BAR1 0x8000_00c5.
+        // The same commands with SYS_MEMBAR and ACK_GLOBALLY, as in the recorded Turing BAR1 0x8000_00c5.
         VfTlbInvalidate::AllPdbs(true)
             .issue(|| Ok::<(), ()>(()), |reg, value| writes.push((reg, value)))
             .unwrap();
@@ -7863,7 +8122,13 @@ mod tests {
         assert_eq!(l.frts_addr, l.vga_addr - 0x10_0000);
 
         let boot_len = gsp_ucode::bootloader_for(family).unwrap().image.len() as u64;
-        l.place_wpr2(boot_len, 74_985_472, false).unwrap();
+        l.place_wpr2(
+            boot_len,
+            74_985_472,
+            &FwHeapSizeParams::from_profile(&crate::profile::R580_FW_HEAP, false, false),
+            Some(crate::gpu::gsp_boot::PRESCRUBBED_TOP_FB),
+        )
+        .unwrap();
         assert!(l.nonwpr_addr < l.wpr2_addr);
         assert!(l.wpr2_addr < l.heap_addr);
         assert!(l.heap_addr + l.heap_size <= l.elf_addr);
@@ -7875,7 +8140,14 @@ mod tests {
 
         // 4092 MiB usable FB variant (NV_USABLE_FB_SIZE_IN_MB trimmed by 4 MiB).
         let mut l_trim = fb_layout_for_family(4092, 0, true).unwrap();
-        l_trim.place_wpr2(boot_len, 74_985_472, false).unwrap();
+        l_trim
+            .place_wpr2(
+                boot_len,
+                74_985_472,
+                &FwHeapSizeParams::from_profile(&crate::profile::R580_FW_HEAP, false, false),
+                Some(crate::gpu::gsp_boot::PRESCRUBBED_TOP_FB),
+            )
+            .unwrap();
         assert_eq!(l_trim.fb_size, 4092u64 << 20);
         assert!(l_trim.nonwpr_addr > (3500u64 << 20));
 
@@ -8105,19 +8377,31 @@ mod tests {
     }
 
     #[test]
-    fn ga10x_control_aux_retry_preserves_error_copyback_only_for_aux_retry() {
-        let busy = crate::rmapi::status::BUSY_RETRY.0;
-        let timeout_retry = crate::rmapi::status::TIMEOUT_RETRY.0;
-        let invalid = crate::rmapi::status::INVALID_ARGUMENT.0;
-        let unsupported = crate::rmapi::status::NOT_SUPPORTED.0;
-
-        assert!(control_copies_params_on_error(0x0073_1341, busy));
-        assert!(control_copies_params_on_error(0x0073_1341, timeout_retry));
-        assert!(!control_copies_params_on_error(0x0073_1341, 0));
-        assert!(!control_copies_params_on_error(0x0073_1341, invalid));
-        assert!(!control_copies_params_on_error(0x0073_1341, unsupported));
-        assert!(!control_copies_params_on_error(0x0073_1343, busy));
+    fn ga10x_control_aux_retry_copies_error_replies_of_copyout_on_error_controls() {
+        use crate::rmapi::status;
+        let busy = status::BUSY_RETRY.0;
+        let timeout_retry = status::TIMEOUT_RETRY.0;
+        let unsupported = status::NOT_SUPPORTED.0;
+        for cmd in [0x0073_0108, 0x0073_1341, 0x0073_1343, 0x0073_1383] {
+            for st in [
+                busy,
+                timeout_retry,
+                status::NOT_READY.0,
+                status::TIMEOUT.0,
+                status::GENERIC.0,
+                status::INVALID_ARGUMENT.0,
+                0xdead_beef,
+            ] {
+                assert!(control_copies_params_on_error(cmd, st), "{cmd:#x} {st:#x}");
+            }
+            assert!(!control_copies_params_on_error(cmd, 0));
+            assert!(!control_copies_params_on_error(cmd, unsupported));
+        }
         assert!(!control_copies_params_on_error(0x2080_0102, timeout_retry));
+        assert!(!control_copies_params_on_error(
+            0x2080_0102,
+            status::GENERIC.0
+        ));
         // Retry statuses must still propagate back to the caller as RM errors (no native fallback).
         assert_eq!(
             route_control_copyback(Ok((busy, false)), 48),
@@ -8299,11 +8583,30 @@ mod tests {
     }
 
     #[test]
+    fn ga10x_large_alloc_memory_waits_for_one_reply() {
+        const F: u32 = super::super::gsp_rpc::func::ALLOC_MEMORY;
+        const C: u32 = super::super::gsp_rpc::func::CONTINUATION_RECORD;
+        let abi = GspAbiVersion::R580;
+        let max = max_rpc_payload(abi);
+        let tx_len = 3 * max + 10;
+        let mut buf = vec![0u8; tx_len];
+        let mut fake = Fake::new(10, None, vec![(0x1f, max)]);
+
+        assert_eq!(
+            rpc_large(&mut fake, F, &mut buf, tx_len, abi),
+            Ok((0x1f, max))
+        );
+        assert_eq!(fake.pushes.len(), 4);
+        assert_eq!(fake.waits, vec![(F, 10)]);
+        assert_eq!(fake.stale, vec![(C, 11), (C, 12), (C, 13)]);
+    }
+
+    #[test]
     fn ga10x_large_rpc_too_many_records() {
         const F: u32 = 0x2080_0001;
         let abi = GspAbiVersion::R580;
         let max = max_rpc_payload(abi);
-        let tx_len = 3 * max + 1;
+        let tx_len = RPC_LARGE_MAX_RECORDS * max + 1;
         let mut buf = vec![0u8; tx_len];
         let mut fake = Fake::new(10, None, vec![]);
 
@@ -8397,11 +8700,8 @@ mod tests {
     #[test]
     fn ga10x_large_rpc_stale_ring_holds_the_marks() {
         let abi = GspAbiVersion::R580;
-        assert_eq!(
-            rpc_records(2 * MAX_ELEMENT_BYTES, abi),
-            RPC_LARGE_MAX_RECORDS
-        );
-        assert_eq!(RPC_LARGE_MAX_RECORDS, 3);
+        assert_eq!(rpc_records(2 * MAX_ELEMENT_BYTES, abi), 3);
+        assert_eq!(RPC_LARGE_MAX_RECORDS, 4);
         const { assert!(2 * RPC_LARGE_MAX_RECORDS <= RPC_STALE_SLOTS) };
     }
 
@@ -8499,7 +8799,7 @@ mod tests {
             assert_eq!(rpc_records_for(max_payload + 1, max_payload), 2);
             assert_eq!(rpc_records_for(2 * max_payload, max_payload), 2);
             assert_eq!(rpc_records_for(2 * max_payload + 1, max_payload), 3);
-            assert_eq!(rpc_records_for(scratch, max_payload), RPC_LARGE_MAX_RECORDS);
+            assert_eq!(rpc_records_for(scratch, max_payload), 3);
             assert_eq!(rpc_records_for(3 * max_payload, max_payload), 3);
             assert_eq!(rpc_records_for(3 * max_payload + 1, max_payload), 4);
             assert_eq!(
@@ -8563,12 +8863,13 @@ mod tests {
         assert!(fake.pushes.is_empty());
         assert_eq!(fake.seq, 7);
 
-        // 3 records + 1 byte is rejected with TooLarge before sending anything.
+        // The most records + 1 byte is rejected with TooLarge before sending anything.
         let max_payload = max_rpc_payload(GspAbiVersion::R620);
-        let mut big = vec![0u8; 3 * max_payload + 1];
+        let too_long = RPC_LARGE_MAX_RECORDS * max_payload + 1;
+        let mut big = vec![0u8; too_long];
         let mut fake = Fake::new(100, None, vec![]);
         assert_eq!(
-            rpc_large_for(&mut fake, F, &mut big, 3 * max_payload + 1, max_payload),
+            rpc_large_for(&mut fake, F, &mut big, too_long, max_payload),
             Err(LargeRpcErr::TooLarge)
         );
         assert!(fake.pushes.is_empty());
@@ -9651,7 +9952,7 @@ mod tests {
                 "probe calls {call} with RTD3 off"
             );
         }
-        const ALLOWED: [(&str, &str, usize); 11] = [
+        const ALLOWED: [(&str, &str, usize); 12] = [
             (
                 // `release_retained_store`, balancing its own pm_runtime_resume_and_get on a GPU without a driver.
                 "kernel-open/nvidia/pci_driver.c",
@@ -9700,6 +10001,13 @@ mod tests {
                 "kernel-open/nvidia/platform_driver.c",
                 "pm_runtime_put_sync(",
                 2,
+            ),
+            (
+                // Child `"hdaudio"` codec devices of the function-1 HDA sibling,
+                // never the GPU PCI function, balancing pm_runtime_resume_and_get around ELD writes.
+                "kernel-open/nvidia/modeset_iface_exports.c",
+                "pm_runtime_put_autosuspend(",
+                1,
             ),
             (
                 // Function-1 sibling HDA audio controller (PCI_CLASS_MULTIMEDIA_HD_AUDIO),
@@ -9946,18 +10254,22 @@ mod tests {
         assert!(!method.contains("Some(0)"));
     }
 
-    /// Modeset `Fallback` frames are zeroed before they can be mapped.
+    /// Modeset (and HMM root) `Fallback` frames are zeroed before they can be mapped: both allocate through
+    /// `kernel_vram_alloc`.
     #[test]
     fn modeset_fallback_frames_are_zeroed() {
         let src = include_str!("../../kernel/rmapi_node.rs");
-        let alloc = src.split_once("fn modeset_vram_alloc(").unwrap().1;
+        let modeset = src.split_once("fn modeset_vram_alloc(").unwrap().1;
+        let modeset = modeset.split_once("fn kernel_vram_alloc(").unwrap().0;
+        assert!(modeset.contains("kernel_vram_alloc("));
+        let alloc = src.split_once("fn kernel_vram_alloc(").unwrap().1;
         let alloc = alloc.split_once("fn modeset_vram_free(").unwrap().0;
         let fallback = alloc.split_once("ScrubGrant::Fallback(video)").unwrap().1;
-        let fallback = fallback.split_once("Err(").unwrap().0;
+        let fallback = fallback.split_once("Err(st)").unwrap().0;
         assert!(fallback.contains("zero_granted_video"));
         assert!(fallback.contains(".is_err()"));
         assert!(fallback.contains("free_scatter_id(video.scatter_id)"));
-        assert!(fallback.contains("return -12; // -ENOMEM"));
+        assert!(fallback.contains("return Err(-12); // -ENOMEM"));
         let zero_pos = alloc.find("zero_granted_video").unwrap();
         let insert_pos = alloc
             .find(".insert(nv_rs_core::rmapi::memory::Object")
@@ -9972,11 +10284,15 @@ mod tests {
         assert!(zero.contains("scrub_video_memory_for_kind"));
     }
 
-    /// A modeset free must not scrub a scanout a dup or an export pin still holds.
+    /// A modeset free must not scrub a scanout a dup or an export pin still holds: it frees through
+    /// `kernel_vram_free`, which releases the frames only when unreferenced.
     #[test]
     fn modeset_free_releases_only_unreferenced_video() {
         let src = include_str!("../../kernel/rmapi_node.rs");
-        let free = src.split_once("fn modeset_vram_free(").unwrap().1;
+        let modeset = src.split_once("fn modeset_vram_free(").unwrap().1;
+        let modeset = modeset.split_once("\n}\n").unwrap().0;
+        assert!(modeset.contains("kernel_vram_free("));
+        let free = src.split_once("fn kernel_vram_free(").unwrap().1;
         let free = free.split_once("\n}\n").unwrap().0;
         assert!(free.contains("channel::release_video_if_unreferenced("));
         assert!(!free.contains("release_video_final"));

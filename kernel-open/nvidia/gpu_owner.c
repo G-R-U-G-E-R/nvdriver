@@ -217,8 +217,16 @@ MODULE_PARM_DESC(runtime_engines, "Run faithful first-open stages through Level 
 bool nv_rs_runtime_engines(void) { return runtime_engines; }
 static bool pascal_cold_post_unverified;
 module_param(pascal_cold_post_unverified, bool, 0400);
-MODULE_PARM_DESC(pascal_cold_post_unverified, "Opt in to Pascal cold POST on GP104 (except GTX 1080), GP106, GP107, and GP108 boards beyond the verified GTX 1070, Tesla P4, and Quadro P400 (default: 0)");
+MODULE_PARM_DESC(pascal_cold_post_unverified, "Opt in to Pascal cold POST on unverified GP102, GP104 (except GTX 1080), GP106, GP107, and GP108 boards beyond the verified GTX 1080 Ti, GTX 1070, Tesla P4, and Quadro P400 (default: 0)");
 bool nv_rs_pascal_cold_post_unverified(void) { return pascal_cold_post_unverified; }
+static bool gp100_cold_post;
+module_param(gp100_cold_post, bool, 0400);
+MODULE_PARM_DESC(gp100_cold_post, "Opt-in: POST a never-started Tesla P100 (GP100) from its own VBIOS DEVINIT on the PMU before the runtime starts (Nouveau gm200_devinit_post order; refuses anything not exactly cold; one attempt per device per module load, another after a system sleep if it succeeded; default: 0)");
+bool nv_rs_gp100_cold_post(void) { return gp100_cold_post; }
+static unsigned int gp100_cold_fb = 7;
+module_param(gp100_cold_fb, uint, 0400);
+MODULE_PARM_DESC(gp100_cold_fb, "Tesla P100 (10de:15f8) only, and only right after gp100_cold_post POSTed the card in this load: set the memory-controller (FBPA) words NVIDIA's driver sets at every start and this driver otherwise never does (report 36). Bit mask: 1 = 0x9a0584 &= ~0x11000000 then 0x10ecc0 = ~0 (as nouveau gp100_ram_init), 2 = 0x9a0450 &= ~6, 4 = the 0x9a0388/0x9a0474..0x9a048c block, 0x80 = read and log only. No clock or voltage register. Every FBPA copy is read first and must hold a value NVIDIA's driver was seen to read; any doubt writes nothing. Measured on two cards: without group 2 a cold-started card runs its memory at 8/9 of the speed (477 against 537 GB/s). 0 = off (default: 7, all three groups, the state NVIDIA's driver sets)");
+unsigned int nv_rs_gp100_cold_fb(void) { return gp100_cold_fb; }
 static bool live_pci_irq = true;
 module_param(live_pci_irq, bool, 0444);
 MODULE_PARM_DESC(live_pci_irq, "Storm-guarded PCI IRQ arming in LiveEngine (default on; pass 0 to disable)");
@@ -480,7 +488,7 @@ void nv_rs_hbm_clock_outcome_log(u32 outcome, u32 requested_ndiv, u32 current_kh
                requested_ndiv);
         break;
     case 7:
-        pr_warn("nvidia_rs: GV100 HBM2 clock: v100_hbm_ndiv=%u ignored, an earlier survey or lock failure disabled HBM2 clock changes until the next bring-up\n",
+        pr_warn("nvidia_rs: GV100 HBM2 clock: v100_hbm_ndiv=%u ignored, an earlier failure disabled HBM2 clock changes until the next bring-up\n",
                 requested_ndiv);
         break;
     case 8:
@@ -490,6 +498,10 @@ void nv_rs_hbm_clock_outcome_log(u32 outcome, u32 requested_ndiv, u32 current_kh
     case 9:
         pr_warn("nvidia_rs: GV100 HBM2 clock: v100_hbm_ndiv=%u not applied (%s); left at %u.%u MHz\n",
                 requested_ndiv, fault, mhz, mhz_tenth);
+        break;
+    case 10:
+        pr_warn("nvidia_rs: GV100 HBM2 clock: the PMU did not confirm the memory's precharge time; clock not changed, v100_hbm_ndiv=%u ignored until the next bring-up\n",
+                requested_ndiv);
         break;
     default:
         pr_warn("nvidia_rs: GV100 HBM2 clock: unexpected outcome %u (v100_hbm_ndiv=%u)\n",
@@ -559,7 +571,7 @@ size_t nv_rs_v100_p0_gpc_ndiv_map_copy(u8 *out, size_t cap)
 }
 static unsigned int v100_p0_volt_uv = 0;
 module_param(v100_p0_volt_uv, uint, 0444);
-MODULE_PARM_DESC(v100_p0_volt_uv, "Live GV100/V100 PMU VOLT LOGIC rail target voltage in uV (0=auto V/F curve, clamped to [800000, 1050000] uV)");
+MODULE_PARM_DESC(v100_p0_volt_uv, "Live GV100/V100 PMU VOLT LOGIC rail target voltage in uV (0=auto V/F curve, clamped to [800000, 1050000] uV and rounded up to a multiple of 6250 uV)");
 u32 nv_rs_v100_p0_volt_uv(void) {
     if (v100_p0_volt_uv == 0)
         return 0;
@@ -573,6 +585,25 @@ static bool v100_pmu_volt = true;
 module_param(v100_pmu_volt, bool, 0444);
 MODULE_PARM_DESC(v100_pmu_volt, "GV100: enable automatic PMU VOLT dynamic V/F scaling from VBIOS tables (default 1; 0 disables automatic V/F selection, keeping boot rail & 1290 MHz cap unless explicit v100_p0_volt_uv override is set, #543/#853)");
 bool nv_rs_v100_pmu_volt(void) { return v100_pmu_volt; }
+static bool v100_fan_control = true;
+module_param(v100_fan_control, bool, 0444);
+MODULE_PARM_DESC(v100_fan_control, "GV100 with a fan: let the PMU drive the fan by the card's own VBIOS curve (default 1; 0 sends no fan command: the fan keeps the speed it had at the first open until the driver gives it back)");
+bool nv_rs_v100_fan_control(void) { return v100_fan_control; }
+/* One line for each start of a GV100 that is not known to be without a fan. */
+void nv_rs_fan_start_log(u32 gpu_id, u32 step, u32 status, bool open_fails)
+{
+    static const char *const steps[] = {
+        "v100_fan_control=0", "no VBIOS tables", "unknown fan tables",
+        "THERM groups", "cooler group", "policy group", "FAN_LOAD",
+    };
+
+    if (!status)
+        pr_info("nvidia_rs: GV100 fan gpu=0x%08x: on, driven by the PMU\n", gpu_id);
+    else
+        pr_warn("nvidia_rs: GV100 fan gpu=0x%08x: not controlled (%s, status 0x%x), %s\n",
+                gpu_id, step < ARRAY_SIZE(steps) ? steps[step] : "?", status,
+                open_fails ? "so the open fails" : "the open goes on");
+}
 /* #136: live board power + `nvidia-smi -pl` on GV100 boards whose PMU PMGR groups are
  * otherwise never populated (seen on SXM2-to-PCIe adapter boards). Builds the nine
  * PERF/PMGR board-object groups from the card's own VBIOS, sends them to the PMU, then
@@ -750,6 +781,15 @@ void nv_rs_p0_gpc_clamp_log(u32 gpu_id, u32 req_ndiv, u32 req_khz, u32 applied_n
             req_ndiv, req_khz / 1000, (req_khz % 1000) / 100,
             applied_ndiv, applied_khz / 1000, (applied_khz % 1000) / 100);
 }
+void nv_rs_power_floor_log(u32 gpu_id, u32 floor_khz, bool held)
+{
+    if (held)
+        pr_warn("nvidia_rs: GV100 gpu=0x%08x: no power reading from the PMU, so the driver limits the GPC clock to %u MHz (the power inputs of this board have limits)\n",
+                gpu_id, floor_khz / 1000);
+    else
+        pr_info("nvidia_rs: GV100 gpu=0x%08x: the driver no longer limits the GPC clock to %u MHz for want of a power reading\n",
+                gpu_id, floor_khz / 1000);
+}
 void nv_rs_volt_scale_log(u32 gpu_id, u32 load_st, u32 get_st, u32 set_st,
                           u32 boot_uv, u32 target_uv, u32 pwm_before, u32 pwm_after)
 {
@@ -765,6 +805,10 @@ static bool nvlink = true;
 module_param(nvlink, bool, 0444);
 MODULE_PARM_DESC(nvlink, "Automatically bring up GV100 NVLink 2.0 (MINION + AN0 discovery + ACTIVE + HSHUB) on all NVLink GPUs (default: 1)");
 bool nv_rs_nvlink_enabled(void) { return nvlink; }
+static bool gsp_sleep_selftest;
+module_param(gsp_sleep_selftest, bool, 0444);
+MODULE_PARM_DESC(gsp_sleep_selftest, "Development only: after each boot GSP-RM saves itself as for a sleep and boots again from there (GB20x, 580; default: 0)");
+bool nv_rs_gsp_sleep_selftest(void) { return gsp_sleep_selftest; }
 static bool unlock_ada_tensor;
 module_param(unlock_ada_tensor, bool, 0444);
 MODULE_PARM_DESC(unlock_ada_tensor, "Opt-in Turing/Ampere/Ada pre-GSP SM speed-select FP32-accumulate Tensor Core unlock (alias: unlock_tensor_fp32_acc; default: 0)");
@@ -2056,6 +2100,21 @@ void nv_rs_legacy_fw_log(struct nv_rs_pci *pci, const char *what, int err)
         dev_err(dev, "%s: %d\n", what, err);
     else
         pr_err("nvidia_rs: %s: %d\n", what, err);
+}
+/* `acr_state`: 0 = ACR halted and left `acr_mailbox`, positive = ACR did not run, negative = error. */
+void nv_rs_legacy_no_compute_log(struct nv_rs_pci *pci, u32 fecs_cpuctl, int acr_state, u32 acr_mailbox)
+{
+    char acr[32] = "did not run";
+
+    if (!pci)
+        return;
+    if (acr_state < 0)
+        snprintf(acr, sizeof(acr), "failed (%d)", acr_state);
+    else if (!acr_state)
+        snprintf(acr, sizeof(acr), "mailbox 0x%08x", acr_mailbox);
+    dev_warn(nv_rs_pci_device(pci),
+             "CUDA does not run on this GPU yet: nvidia-smi can work, but creating a CUDA context fails or hangs, because the graphics controller FECS is not running and this driver does not start it (FECS CPUCTL 0x%08x, ACR %s)\n",
+             fecs_cpuctl, acr);
 }
 void nv_rs_open_trace(const char *where)
 {

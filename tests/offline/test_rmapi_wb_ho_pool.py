@@ -26,10 +26,15 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
+_VM_TESTS = str(ROOT / "tests/vm")
+if _VM_TESTS not in sys.path:
+    sys.path.insert(0, _VM_TESTS)
+from cc_helper import cc_cmd, run_probe  # noqa: E402
 SOURCE = ROOT / "kernel-open/nvidia/rmapi_node.c"
 
 HARNESS = r"""
@@ -1550,6 +1555,7 @@ int main(void)
         u64 c_wb = 0, c_wbho = 0, c_pat = 0;
 
         CHECK(nv_rs_rmapi_total_pool_pages() == 128, "sc5: 128p across all 3 pools");
+        CHECK(nv_rs_rmapi_reclaimable_pool_pages() == 96, "sc5: order-0 WB is not reclaimable");
         mutex_lock(&nv_rs_rmapi_alloc_lock);
         CHECK(mock_reserve_reuse(NV_RS_POOL_WB, 16, &c_wb), "sc5: reserve WB o0");
         CHECK(mock_reserve_reuse(NV_RS_POOL_WB_HO, 16, &c_wbho), "sc5: reserve WB_HO");
@@ -3461,20 +3467,23 @@ class RmapiWbHoPoolTests(unittest.TestCase):
         )
 
     def _compile_and_run(self, extra_cflags: tuple[str, ...] = ()) -> None:
-        cc = os.environ.get("CC") or shutil.which("cc") or shutil.which("gcc")
-        if cc is None:
-            self.skipTest("no C compiler")
+        if os.environ.get("CC", "").strip():
+            compiler = cc_cmd()
+        else:
+            cc = shutil.which("cc") or shutil.which("gcc")
+            if cc is None:
+                self.skipTest("no C compiler")
+            compiler = [cc]
         harness = self._build_harness()
         with tempfile.TemporaryDirectory() as directory:
             source = Path(directory) / "wb_ho_pool.c"
             binary = Path(directory) / "wb_ho_pool"
             source.write_text(harness, encoding="utf-8")
             subprocess.run(
-                [cc, "-std=gnu11", "-Wall", "-Wextra", "-Werror", *extra_cflags, source, "-o", binary],
+                [*compiler, "-std=gnu11", "-Wall", "-Wextra", "-Werror", *extra_cflags, source, "-o", binary],
                 check=True,
             )
-            result = subprocess.run([binary], capture_output=True, text=True)
-            self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
+            run_probe(binary, f"rmapi_wb_ho_pool:{self._testMethodName}", timeout=60)
 
     def test_wb_ho_pool_invariants_and_lifecycle(self):
         self._compile_and_run()

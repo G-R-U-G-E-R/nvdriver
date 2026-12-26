@@ -336,14 +336,14 @@ impl RpcHeader {
         if out.len() < RPC_HEADER_BYTES {
             return Err(Error::BufferTooSmall);
         }
-        out[0..4].copy_from_slice(&self.header_version.to_le_bytes());
-        out[4..8].copy_from_slice(&self.signature.to_le_bytes());
-        out[8..12].copy_from_slice(&self.length.to_le_bytes());
-        out[12..16].copy_from_slice(&self.function.to_le_bytes());
-        out[16..20].copy_from_slice(&self.rpc_result.to_le_bytes());
-        out[20..24].copy_from_slice(&self.rpc_result_private.to_le_bytes());
-        out[24..28].copy_from_slice(&self.sequence.to_le_bytes());
-        out[28..32].copy_from_slice(&self.cpu_rm_gfid.to_le_bytes());
+        idx::put_u32(out, 0, self.header_version);
+        idx::put_u32(out, 4, self.signature);
+        idx::put_u32(out, 8, self.length);
+        idx::put_u32(out, 12, self.function);
+        idx::put_u32(out, 16, self.rpc_result);
+        idx::put_u32(out, 20, self.rpc_result_private);
+        idx::put_u32(out, 24, self.sequence);
+        idx::put_u32(out, 28, self.cpu_rm_gfid);
         Ok(())
     }
 
@@ -423,29 +423,23 @@ pub fn pack_message(
     if frame.len() < total || rpc_len != RPC_HEADER_BYTES + payload.len() {
         return Err(Error::BufferTooSmall);
     }
-    for b in &mut frame[..MSG_ELEM_HEADER_BYTES] {
-        *b = core::hint::black_box(0);
-    }
+    idx::zero(&mut frame[..MSG_ELEM_HEADER_BYTES]);
     let elem_count = total.div_ceil(MSG_PAGE_BYTES) as u32;
     // Offset +0x24 = seq_num, +0x28 = elem_count; +0x20 = checksum (filled after RPC+payload).
-    frame[0x24..0x28].copy_from_slice(&seq_num.to_le_bytes());
-    frame[0x28..0x2c].copy_from_slice(&elem_count.to_le_bytes());
+    idx::put_u32(frame, 0x24, seq_num);
+    idx::put_u32(frame, 0x28, elem_count);
     rpc.encode(&mut frame[MSG_ELEM_HEADER_BYTES..MSG_ELEM_HEADER_BYTES + RPC_HEADER_BYTES])?;
-    for (dst, &src) in frame[MSG_ELEM_HEADER_BYTES + RPC_HEADER_BYTES..total]
-        .iter_mut()
-        .zip(payload.iter())
-    {
-        *dst = core::hint::black_box(src);
-    }
+    idx::copy(
+        &mut frame[MSG_ELEM_HEADER_BYTES + RPC_HEADER_BYTES..total],
+        payload,
+    );
     // `_nv000343rm` zero-pads any trailing non-8-byte tail and XOR-folds from +0x00..total.
     let aligned_total = (total + 7) & !7;
     if frame.len() >= aligned_total {
-        for b in &mut frame[total..aligned_total] {
-            *b = core::hint::black_box(0);
-        }
+        idx::zero(&mut frame[total..aligned_total]);
     }
     let csum = message_checksum(&frame[0..total]);
-    frame[0x20..0x24].copy_from_slice(&csum.to_le_bytes());
+    idx::put_u32(frame, 0x20, csum);
     Ok((total, elem_count))
 }
 
@@ -521,10 +515,10 @@ impl GmcApiHeader {
         if out.len() < GMCAPI_HEADER_BYTES {
             return Err(Error::BufferTooSmall);
         }
-        out[0x00..0x04].copy_from_slice(&self.command.to_le_bytes());
-        out[0x04..0x08].copy_from_slice(&self.size.to_le_bytes());
-        out[0x08..0x10].copy_from_slice(&self.sequence.to_le_bytes());
-        out[0x10..0x14].copy_from_slice(&self.param.to_le_bytes());
+        idx::put_u32(out, 0x00, self.command);
+        idx::put_u32(out, 0x04, self.size);
+        idx::put_u64(out, 0x08, self.sequence);
+        idx::put_u32(out, 0x10, self.param);
         for b in &mut out[0x14..GMCAPI_HEADER_BYTES] {
             *b = core::hint::black_box(0);
         }
@@ -584,32 +578,23 @@ pub fn pack_message_620(
     if frame.len() < total {
         return Err(Error::BufferTooSmall);
     }
-    for b in &mut frame[..hdr_bytes] {
-        *b = core::hint::black_box(0);
-    }
-    frame[0x00..0x04].copy_from_slice(&MCTP_MAGIC.to_le_bytes());
-    frame[0x04..0x08].copy_from_slice(&(mctp_payload_size as u32).to_le_bytes());
-    frame[0x08..0x0c].copy_from_slice(&mctp_create_transport_header(1, 1, 0, 0, 0).to_le_bytes());
-    frame[0x0c..0x10].copy_from_slice(&mctp_create_nvdm_header(nvdm_type).to_le_bytes());
+    idx::zero(&mut frame[..hdr_bytes]);
+    idx::put_u32(frame, 0x00, MCTP_MAGIC);
+    idx::put_u32(frame, 0x04, mctp_payload_size as u32);
+    idx::put_u32(frame, 0x08, mctp_create_transport_header(1, 1, 0, 0, 0));
+    idx::put_u32(frame, 0x0c, mctp_create_nvdm_header(nvdm_type));
     if encrypted {
         if let Some(tag) = auth_tag {
-            for (dst, &src) in frame[0x10..0x20].iter_mut().zip(tag.iter()) {
-                *dst = core::hint::black_box(src);
-            }
+            idx::copy(&mut frame[0x10..0x20], tag);
         }
-        frame[0x20..0x24].copy_from_slice(&(rpc_len as u32).to_le_bytes());
-        frame[0x24..0x28].copy_from_slice(&0u32.to_le_bytes());
+        idx::put_u32(frame, 0x20, rpc_len as u32);
+        idx::put_u32(frame, 0x24, 0);
     } else {
-        frame[0x10..0x14].copy_from_slice(&(rpc_len as u32).to_le_bytes());
-        frame[0x14..0x18].copy_from_slice(&0u32.to_le_bytes());
+        idx::put_u32(frame, 0x10, rpc_len as u32);
+        idx::put_u32(frame, 0x14, 0);
     }
     rpc.encode(&mut frame[hdr_bytes..hdr_bytes + RPC_HEADER_BYTES])?;
-    for (dst, &src) in frame[hdr_bytes + RPC_HEADER_BYTES..total]
-        .iter_mut()
-        .zip(payload.iter())
-    {
-        *dst = core::hint::black_box(src);
-    }
+    idx::copy(&mut frame[hdr_bytes + RPC_HEADER_BYTES..total], payload);
     Ok((total, elem_count))
 }
 
@@ -728,8 +713,7 @@ pub const FREE_PAYLOAD_BYTES: usize = 0x10;
 pub const DUP_OBJECT_PAYLOAD_BYTES: usize = 0x1c;
 
 /// Encodes a fixed header of little-endian `u32` fields followed by `params`.
-/// The last field is the header's `params_size`. Byte loops keep the kernel
-/// object free of `memcpy`/`memset`.
+/// The last field is the header's `params_size`.
 fn encode_header(
     fields: &[u32],
     params: &[u8],
@@ -874,10 +858,10 @@ impl FreePayload {
         if out.len() < FREE_PAYLOAD_BYTES {
             return Err(Error::BufferTooSmall);
         }
-        out[0x00..0x04].copy_from_slice(&self.client.to_le_bytes());
-        out[0x04..0x08].copy_from_slice(&self.parent.to_le_bytes());
-        out[0x08..0x0c].copy_from_slice(&self.object.to_le_bytes());
-        out[0x0c..0x10].copy_from_slice(&self.status.to_le_bytes());
+        idx::put_u32(out, 0x00, self.client);
+        idx::put_u32(out, 0x04, self.parent);
+        idx::put_u32(out, 0x08, self.object);
+        idx::put_u32(out, 0x0c, self.status);
         Ok(FREE_PAYLOAD_BYTES)
     }
 }
@@ -899,13 +883,13 @@ impl DupObjectPayload {
         if out.len() < DUP_OBJECT_PAYLOAD_BYTES {
             return Err(Error::BufferTooSmall);
         }
-        out[0x00..0x04].copy_from_slice(&self.client.to_le_bytes());
-        out[0x04..0x08].copy_from_slice(&self.parent.to_le_bytes());
-        out[0x08..0x0c].copy_from_slice(&self.object.to_le_bytes());
-        out[0x0c..0x10].copy_from_slice(&self.client_src.to_le_bytes());
-        out[0x10..0x14].copy_from_slice(&self.object_src.to_le_bytes());
-        out[0x14..0x18].copy_from_slice(&self.flags.to_le_bytes());
-        out[0x18..0x1c].copy_from_slice(&self.status.to_le_bytes());
+        idx::put_u32(out, 0x00, self.client);
+        idx::put_u32(out, 0x04, self.parent);
+        idx::put_u32(out, 0x08, self.object);
+        idx::put_u32(out, 0x0c, self.client_src);
+        idx::put_u32(out, 0x10, self.object_src);
+        idx::put_u32(out, 0x14, self.flags);
+        idx::put_u32(out, 0x18, self.status);
         Ok(DUP_OBJECT_PAYLOAD_BYTES)
     }
 

@@ -639,6 +639,10 @@ nv_rs_core_goes_with() { # nv_rs_core_goes_with BRIDGE CORE [PROVIDER...]
 }
 
 NV_RS_BOOT_HOOK=/usr/local/sbin/nvidia-rs-boot.sh
+# A copy of the bridge running now, for this boot only (/run): the build reload_stage1.sh restores when a teardown
+# fails and the installed bridge is not the one running (written by reload_stage1.sh and by install_desktop_boot.sh).
+# Assigned here, never inherited: reload_stage1.sh removes its .new copy on exit.
+NV_RS_RUNNING_BRIDGE=/run/nvidia-rs-running-bridge.ko
 # Prints the form the installed boot hook loads and, for a driver profile's form, its release ("580 " or
 # "615 615.71.09"); nothing without a hook. Read from the hook's own assignments, which install_desktop_boot.sh writes
 # with printf %q (FORM= and, for a driver profile, DRIVER_VER=); the hook is never executed. A hook without FORM= was
@@ -750,6 +754,32 @@ nv_rs_entries_withdrawn() { # nv_rs_entries_withdrawn FORM RELEASE KVER PCI_BDF
     else
         [ "${HOOK_KVER}" != "$3" ] || [ "${HOOK_TARGET}" != "$4" ]
     fi
+}
+
+# Filter the managed GRUB source. Only a compatible 580 hook can keep booting another kernel while modules
+# change. Keep an entry only if its single linux line names that other kernel explicitly.
+nv_rs_filter_entries() { # nv_rs_filter_entries all|modules|stage2 FORM KVER
+    awk -v mode="$1" -v form="$2" -v kver="$3" '
+        /^menuentry \047/ && (mode != "stage2" || / \(Stage 2\)\047/) {
+            entry = $0 ORS
+            images = other = 0
+            next
+        }
+        !entry { print; next }
+        {
+            entry = entry $0 ORS
+            if ($1 ~ /^linux(16|efi)?$/) {
+                images++
+                image = $2
+                other = sub(/^\/(boot\/)?vmlinuz-/, "", image) && image ~ /^[[:alnum:]_.+~-]+$/ && image != kver
+            }
+        }
+        /^}/ {
+            if (mode == "modules" && form == "580" && images == 1 && other)
+                printf "%s", entry
+            entry = ""
+        }
+    '
 }
 
 nv_rs_init_system() { # prints systemd or runit
@@ -1883,7 +1913,8 @@ nv_rs_check_udev_devnode_integration() {
     fi
     if [ ! -r "$rules" ] \
         || ! nv_rs_udev_rules_has "$rules" "IMPORT{program}=\"${helper_ref}\"" \
-        || ! nv_rs_udev_rules_has "$rules" 'ENV{NV_RS_DEVFILE_APPLY}=="1"'; then
+        || ! nv_rs_udev_rules_has "$rules" 'ENV{NV_RS_DEVFILE_APPLY}=="1"' \
+        || ! nv_rs_udev_rules_has "$rules" 'SUBSYSTEM=="nvidia-rs-compat", KERNEL=="nvidiactl|nvidia[0-9]*|nvidia-rs-uvm"'; then
         echo "error: live non-root DeviceFile policy (${NV_RS_DEVFILE_UID}:${NV_RS_DEVFILE_GID}/${NV_RS_DEVFILE_MODE_OCT}) requires updated ${rules} referencing ${helper_ref}; rerun tools/install_desktop_boot.sh first" >&2
         return 1
     fi

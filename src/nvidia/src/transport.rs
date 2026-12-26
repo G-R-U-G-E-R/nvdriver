@@ -21,9 +21,9 @@ pub fn decode_alloc(top: &[u8]) -> Result<RmAlloc, TransportError> {
         });
     }
     let mut expanded = [0u8; 48];
-    expanded[..24].copy_from_slice(&top[..24]);
-    expanded[32..36].copy_from_slice(&top[24..28]);
-    expanded[40..44].copy_from_slice(&top[28..32]);
+    crate::le::idx::copy(&mut expanded[..24], &top[..24]);
+    crate::le::idx::copy(&mut expanded[32..36], &top[24..28]);
+    crate::le::idx::copy(&mut expanded[40..44], &top[28..32]);
     Ok(RmAlloc::decode(&expanded).expect("fixed length"))
 }
 pub trait RmBackend {
@@ -104,7 +104,7 @@ pub fn preflight_control<B: RmBackend>(
         control_flags_status(args.cmd, args.flags).or_else(|| backend.control_preflight(&args))
     };
     if let Some(status) = status {
-        top[28..32].copy_from_slice(&status.0.to_le_bytes());
+        crate::le::idx::put_u32(top, 28, status.0);
         Ok(true)
     } else {
         Ok(false)
@@ -164,11 +164,11 @@ pub fn dispatch<B: RmBackend>(
             let mut encoded = [0u8; 48];
             args.encode(&mut encoded).expect("fixed buffer");
             if legacy {
-                top[..24].copy_from_slice(&encoded[..24]);
-                top[24..28].copy_from_slice(&encoded[32..36]);
-                top[28..32].copy_from_slice(&encoded[40..44]);
+                crate::le::idx::copy(&mut top[..24], &encoded[..24]);
+                crate::le::idx::copy(&mut top[24..28], &encoded[32..36]);
+                crate::le::idx::copy(&mut top[28..32], &encoded[40..44]);
             } else {
-                top[..44].copy_from_slice(&encoded[..44]);
+                crate::le::idx::copy(&mut top[..44], &encoded[..44]);
             }
             Ok(status)
         }

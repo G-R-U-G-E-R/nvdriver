@@ -46,6 +46,11 @@ uses `libasan6`/`libubsan6` and reports `libasan.so.6`). A version mismatch
 leaves the same failure: without a matching runtime the `test_file_cleanup` step
 stops with `libasan.so.8: cannot open shared object file`.
 
+On Fedora/Nobara, running the QEMU EDU and sandboxed offline steps in
+`tools/validate_all.sh --offline` also requires `glibc-static` (otherwise
+`guest_build` fails linking `rmapi_user_test` with `cannot find -lc`),
+`busybox`, `qemu-system-x86-core`, and `bubblewrap`.
+
 ### NixOS
 
 NixOS does not populate `/lib/modules/$(uname -r)/build` or writable `/lib/modules` / `/etc/modprobe.d` paths like conventional FHS distributions. Enter a build shell that includes the matching kernel development tree (replace `linuxPackages` with your configured `boot.kernelPackages` attribute, e.g. `linuxPackages_latest`):
@@ -199,7 +204,7 @@ What `./install.sh` does automatically:
 3. Extracts pre-GSP firmware packs (`gv100.fw`, `gp100.fw`, `gp10x.fw`, `gm20x.fw`) from your installed 580.178.04 `nv-kernel.o_binary` (checking both `/usr/src/nvidia-srv-580.178.04/` and `/usr/src/nvidia-580.178.04/`) and copies GSP firmware blobs (`gsp_*.bin`) to `/lib/firmware/nvidia/`.
 4. Installs the kernel modules into `/lib/modules/$(uname -r)/updates/nvdriver`, writes `/etc/modprobe.d/nvdriver.conf` with the module options (blacklisting `nouveau` and stock `nvidia*` with `install nvidia /bin/false` only under `AUTOLOAD=1`), configures udev rules + `nvdriver-devnodes.service` (Docker/Podman CDI-compatible bind mounts), and loads `nvidia_rs`.
    The boot binder is armed when `nvidia_rs` is expected to load at boot: with `AUTOLOAD=1`, or with `CONFIGURE_MODPROBE=0` (module loading managed outside the installer). Trial mode leaves it installed but disabled, and a rerun with `BIND_DEV_NODES=0` disables a unit an earlier run enabled, because nothing would create the control node at boot and the unit would wait 60 s before failing.
-   Autoloading at boot is opt-in (`AUTOLOAD=1`): by default the installer loads the modules for the current boot only and writes no blacklist, so stock `nvidia` comes back on a reboot instead of a half-broken `nvidia_rs_drm` with `fbdev=0` and no stock driver behind it. That live rewrite does not touch the initramfs: if the image still embeds an earlier nvdriver blacklist, rebuild it before rebooting (Step 5).
+   Autoloading at boot is opt-in (`AUTOLOAD=1`). By default the installer loads the modules for the current boot only and writes no blacklist. Before rebooting into stock `nvidia`, check for manual overrides and a stale initramfs (Step 5).
 
 #### Common `./install.sh` options
 
@@ -330,16 +335,27 @@ If stock `nvidia.ko` previously initialized your GPU during the current boot, **
 
 ### Trial mode (`AUTOLOAD=0`, the default)
 
-With `CONFIGURE_MODPROBE=1` (the default), the installer loaded `nvidia_rs` for the current boot only and removed the boot-time policy it manages, so a reboot **ends the trial**: stock `nvidia` initializes the GPU again and the module is not loaded. That is the intended recovery path and needs no step of its own. The installer verifies both files after the conversion and aborts if one of them still says otherwise; if a run was interrupted, rerun `./install.sh`, or check by hand:
+By default the installer loads `nvidia_rs` for the current boot only. If you previously enabled `AUTOLOAD=1`, choose one way to undo it:
+
+- **Rerun the installer:** use `CONFIGURE_MODPROBE=1 AUTOLOAD=0 ./install.sh` with your other required install options, including `MOK_PRIV` and `MOK_DER` if you use custom Secure Boot keys (Step 3). This removes `/etc/modules-load.d/nvdriver.conf` and rewrites `/etc/modprobe.d/nvdriver.conf` without the stock blacklist.
+- **Without rebuilding or signing:** if the installer fails or you cannot run it, remove the installer-created `/etc/modules-load.d/nvdriver.conf` first, then `/etc/modprobe.d/nvdriver.conf`. If you customized either file, remove only nvdriver's autoload entries, blacklists, `install` overrides and `alias char-major-195-* nvidia_rs`. On systemd hosts, disable each installed nvdriver unit for the next boot with `sudo systemctl disable nvdriver-devnodes.service` and `sudo systemctl disable nvdriver-tune.service`.
+
+Check the result before rebooting. Both searches should find no matches. Investigate any read errors:
 
 ```sh
-ls /etc/modules-load.d/nvdriver.conf 2>/dev/null             # must print nothing
-grep -E '^(blacklist|install) nvidia' /etc/modprobe.d/nvdriver.conf   # must match nothing
+if [ -f /etc/modules-load.d/nvdriver.conf ]; then
+  grep -E '^[[:space:]]*nvidia_rs' /etc/modules-load.d/nvdriver.conf
+fi
+if [ -f /etc/modprobe.d/nvdriver.conf ]; then
+  grep -E '^[[:space:]]*((blacklist|install)[[:space:]]+nvidia|alias[[:space:]]+char-major-195-.*[[:space:]]+nvidia_rs)' /etc/modprobe.d/nvdriver.conf
+fi
 ```
 
-With `CONFIGURE_MODPROBE=0` the installer writes no boot-time policy at all, so it cannot end a takeover: a blacklist or an autoload entry you manage yourself (a drop-in under `/etc/modprobe.d` or `/etc/modules-load.d`, a systemd unit, or the initramfs) still decides the next boot. Remove any externally managed blacklists or autoload configuration yourself before relying on the stock fallback (`./uninstall.sh` only removes installer-managed files), and rebuild the initramfs if it still embeds a stock blacklist.
+**Before rebooting into the stock driver:**
 
-The only thing to rebuild is a stale initramfs: if an earlier `AUTOLOAD=1` install embedded a blacklist for stock `nvidia` in the boot image, rebuild it with the command for your distribution above, so the blacklist is gone and the stock driver can take the card back. The live `/etc/modprobe.d/nvdriver.conf` was already rewritten by the installer; the initramfs is the copy that survives a reboot.
+- Undo any manual blacklists, `install` overrides and `nvidia_rs` autoload entries. With `CONFIGURE_MODPROBE=0`, the installer leaves all modprobe and autoload files in place, including those from previous installs.
+- If you created `/etc/modprobe.d/nvidia-blacklist.conf` in [Volta step 2](#volta-gv100-on-bare-metal), delete it. If the file already existed, remove only the two `install` lines you added. Neither `./install.sh` nor `./uninstall.sh` removes this file.
+- If the initramfs contains **any** stock-driver blacklist, override or `nvidia_rs` autoload entry, **rebuild it after removing the overrides** using the command for your distribution above. This also applies to files you manage yourself with `CONFIGURE_MODPROBE=0`.
 
 To run the trial again after that reboot, rerun `./install.sh`; to switch to boot-time autoloading, run `AUTOLOAD=1 ./install.sh` and follow the opt-in section above.
 
@@ -365,6 +381,29 @@ for h in /sys/class/hwmon/hwmon*; do
     echo "$h: temp=$(($(cat "$h/temp1_input")/1000))C gpc=$(cat "$h/gpc_clock_mhz")MHz mem=$(cat "$h/mem_clock_mhz")MHz"
 done
 ```
+
+---
+
+## Volta (GV100) on bare metal
+
+1. **Extract signed GV100 firmware** (`./install.sh` does this too when it finds the package) from your installed stock `580.178.04` package (auto-detects `/usr/src/nvidia-srv-580.178.04/` and `/usr/src/nvidia-580.178.04/`):
+   ```sh
+   sudo python3 tools/extract_gv100_firmware.py --out /lib/firmware/nvidia-rs/580.178.04/gv100.fw
+   ```
+   If the host has a different stock version installed (for example `580.196.07`), fetch the `580.178.04` object first. This unpacks one file from NVIDIA's installer without running or installing it, and verifies its digest:
+   ```sh
+   sh tools/fetch_580_kernel_object.sh
+   sudo python3 tools/extract_gv100_firmware.py --rm-object target/stock-580.178.04/nv-kernel.o_binary --out /lib/firmware/nvidia-rs/580.178.04/gv100.fw
+   ```
+2. **Keep `nvidia-modprobe` from loading stock `nvidia.ko` over `nvidia_rs`** (plain `blacklist` is bypassed by explicit `modprobe nvidia`; boot clean so stock `nvidia.ko` does not touch the GPU first):
+   ```text
+   # /etc/modprobe.d/nvidia-blacklist.conf
+   install nvidia /bin/false
+   install nvidia_uvm /bin/false
+   ```
+   **To return to stock**, undo any earlier `AUTOLOAD=1` install as in [Step 5, trial mode](#trial-mode-autoload0-the-default). Keep your required options (including custom `MOK_PRIV` and `MOK_DER`) when running `CONFIGURE_MODPROBE=1 AUTOLOAD=0 ./install.sh`. If you cannot build or sign, follow the manual steps there to clear both `nvdriver.conf` files and disable the services.
+   Then delete `/etc/modprobe.d/nvidia-blacklist.conf` if you created it here, or remove only the two lines you added. The installer leaves this file in place. If the initramfs contains any of these files or other stock-driver overrides, rebuild it before rebooting (Step 5).
+3. **Load `nvidia_rs` with live runtime engines** (for example via `./install.sh` with `MODPROBE_ARGS="pci_target=* runtime_engines=1"`), and run unmodified `nvidia-smi` / CUDA workloads through `tools/rmapi_namespace_launcher.py` (which bind-mounts `/sys/module/nvidia_rs` -> `/sys/module/nvidia` so NVML sees `/sys/module/nvidia/initstate` == `live`).
 
 ---
 
@@ -399,10 +438,27 @@ modules unloaded or masked) `cuInit` aborts with 999. When `nvidia_rs.ko` owns t
 `/sys/module/nvidia_uvm` as a link to `/sys/module/nvidia_rs` so the probe sees `live` and uses the
 built-in UVM. This is on by default; load the module with `uvm_sysfs_compat=0` to turn the link off on
 a host where stock `nvidia_uvm` owns that name. Check with `cat /sys/module/nvidia_uvm/initstate`
-(prints `live`). The `/dev/nvidia-uvm` node must also reach nvdriver's UVM misc device
+(prints `live`). The `/dev/nvidia-uvm` node must also reach nvdriver's UVM device
 (`/dev/nvidia-rs-uvm`, `tools/bind_dev_nodes.sh` / `tools/vm/run_vfio_guest.py` bind it). A stale
 stock `240:0` node left from a previous stock module load makes `cuInit` fail with 999 again even
-with the sysfs link present; replace it with the bind mount or symlink to `/dev/nvidia-rs-uvm`.
+with the sysfs link present; replace it with the bind mount or symlink to `/dev/nvidia-rs-uvm`. When
+the UVM node has stock's kind of number (next section), `nvidia-modprobe` repairs a stale node itself.
+
+### The UVM node's device number and mode
+
+When `nvidia_rs` stands in for `nvidia_uvm` (the case above), `/dev/nvidia-rs-uvm` has stock's kind of number: minor 0
+of a major that `/proc/devices` lists as `nvidia-uvm`. NVML and CUDA compare the two at every start and otherwise run
+the setuid `nvidia-modprobe`. The first start after a boot still runs it, to make `/dev/nvidia-uvm-tools` (nvdriver does
+not serve that node). With `uvm_sysfs_compat=0`, or when stock `nvidia` owns major 195, the node is a misc device.
+
+- As with stock, `nvidia-modprobe` gives the UVM node to root with mode 0666, whatever `NVreg_DeviceFileUID`,
+  `NVreg_DeviceFileGID`, `NVreg_DeviceFileMode`, your udev rules or `tools/dev_mode.sh` say. NVML and CUDA do the same
+  themselves when they run as root. With the bind mount or the symlink it is the same node under both names.
+- The node is in the udev subsystem `nvidia-rs-compat`, not in `misc`. After an update from an older nvdriver, run
+  `tools/install_desktop_boot.sh` or `tools/dev_mode.sh on` again if you use them, and let your own rules for it
+  match both: `SUBSYSTEM=="misc|nvidia-rs-compat"`.
+- The number can change when the module is loaded again. Recreate containers that were started with
+  `--device /dev/nvidia-uvm` before the update or the reload.
 
 ### NVIDIA CDI refresh requires PyYAML
 
@@ -433,9 +489,35 @@ Some custom kernels (such as CachyOS or custom Gentoo kernels) disable `CONFIG_M
 
 ### GP104 recovery after a Devinit DMA timeout
 
-If a Tesla P4, GTX 1070, Quadro P400, or a board admitted by `pascal_cold_post_unverified` logs `Devinit DMA retained`, close its clients and unbind its PCI function from `nvidia_rs`. The driver keeps the DMA buffers and pins the module, so an unload attempt reports that the module is in use. For a connected function, cleanup checks for disabled bus mastering and drained PCIe transactions while it is unbound; physical disconnect also allows the retained owner to be released.
+If a GTX 1080 Ti, Tesla P4, GTX 1070, Quadro P400, or a board admitted by `pascal_cold_post_unverified` logs `Devinit DMA retained`, close its clients and unbind its PCI function from `nvidia_rs`. The driver keeps the DMA buffers and pins the module, so an unload attempt reports that the module is in use. For a connected function, cleanup checks for disabled bus mastering and drained PCIe transactions while it is unbound; physical disconnect also allows the retained owner to be released.
 
 Binding the connected function to `nvidia_rs` retries the drain during PCI probe. The probe returns `EAGAIN` while the old owner finishes cleanup. Once the kernel logs `Devinit DMA cleanup complete; BAR0 released`, bind again; this line can also follow physical disconnect, when there is no function to bind. If the device remains connected and the drain keeps failing, arrange a maintenance power cycle.
+
+### Starting a Tesla P100 that no firmware initialized
+
+A Tesla P100 stays uninitialized when no firmware runs its option ROM, for example in a VM without the ROM or on a host whose UEFI skips the slot. Its memory then has no size, and the kernel log says `GPU not started: its memory size cannot be measured`. Load the module with `gp100_cold_post=1`, and the first open starts the card from its own VBIOS, the way nouveau does. Only the Tesla P100 PCIe 16 GB (`10de:15f8`) is supported.
+
+The kernel log has one `bringup note` per step. `4c47035d` is the result:
+
+| `4c47035d` | Meaning |
+| :--- | :--- |
+| `00000000` | The card was cold and was started. All 16 memory partitions are there and add up to the size the card reports. |
+| `00000001` | The card was already initialized. Nothing was written. |
+| `800000xx` | Refused or failed; `4c470351` holds `xx` again in its top byte, then a detail. |
+
+| `xx` | Reason |
+| :--- | :--- |
+| `01`, `02`, `07` | A register was unstable, read as a PRI error, or could not be read. `07` can also come after the start, when the result is checked. |
+| `03` | Not a GP100 A1. |
+| `04`, `05` | Neither initialized nor in the power-on state, for example because something else used the PMU since power-on, or not a `10de:15f8` (detail `088000`). |
+| `06` | The card already had its attempt since the module was loaded. After a system sleep it gets one more, but only if the last one succeeded. |
+| `10` to `15` | The VBIOS could not be read twice with the same content, has a layout this code does not know, or there was no memory to hold it. Nothing was written to the PMU. |
+| `20` to `23` | The PMU upload, the VBIOS program or the start of the second VBIOS program failed. |
+| `30` to `34` | The VBIOS program finished, but the memory is not complete. |
+
+The power-on state was measured after the power had been cut. A card that was reset in another way, for example by VFIO between two guests, may not match it and is then refused with `05`.
+
+When the kernel log says `Tesla P100 cold start failed after it began`, shut the machine down and cut its power before the next attempt. Go by this line, not by the number: it comes with every reason from `20` up, and with a late `07`. Later opens log another line, for example that the start is not repeated (`06`); the advice still holds. A reboot may leave the card as it is, and after a module reload a card whose start failed late can pass for an initialized one.
 
 ### `nvidia_rs` stays in use after `GSP-RM not confirmed stopped`
 
@@ -519,13 +601,11 @@ If `./install.sh` stops during the unload step with `Module nvidia_rs is in use`
 
 ## Rolling Back / Uninstalling
 
-To remove `nvdriver` and return to your distribution's stock `nvidia` or `nouveau` driver:
+To remove `nvdriver` and return to your distribution's stock `nvidia` or `nouveau` driver, first follow the [manual recovery steps](#trial-mode-autoload0-the-default), including removal of any manual Volta overrides. Remove any remaining `options nvidia_rs*` lines from customized files, preserving unrelated settings. Then remove the remaining installer files:
 
 ```sh
 sudo systemctl disable --now nvdriver-devnodes.service 2>/dev/null || true
 sudo rm -f \
-  /etc/modprobe.d/nvdriver.conf \
-  /etc/modules-load.d/nvdriver.conf \
   /etc/udev/rules.d/70-nvdriver.rules \
   /etc/systemd/system/nvdriver-devnodes.service \
   /etc/systemd/system/nvidia-cdi-refresh.service.d/10-nvdriver-dev-char.conf \
@@ -534,9 +614,9 @@ sudo rm -f \
 sudo rm -rf "/lib/modules/$(uname -r)/updates/nvdriver"
 sudo depmod -a
 sudo systemctl daemon-reload
-# Rebuild your distro's initramfs (update-initramfs -u / dracut --force --regenerate-all / mkinitcpio -P)
-sudo reboot
 ```
+
+Use the initramfs command for your distribution in Step 5, then reboot.
 
 ### NixOS Rollback
 

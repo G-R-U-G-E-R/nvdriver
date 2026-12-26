@@ -81,6 +81,11 @@
 #endif
 
 #ifdef NV_RS_HAVE_DRM_FBDEV_TTM_H
+#ifdef NV_RS_HAVE_DRM_CLIENTS_FBDEV_HELPER_H
+#include <drm/clients/drm_fbdev_helper.h>
+#else
+#include <drm/drm_fb_helper.h>
+#endif
 #include <drm/drm_fbdev_ttm.h>
 #elif defined(NV_RS_HAVE_DRM_FBDEV_GENERIC_H)
 #include <drm/drm_fbdev_generic.h>
@@ -503,6 +508,12 @@ struct nv_rs_gem_object {
 	void __iomem *prime_bar1_io;
 	/* Never read or written: registers the BAR1 range as write-combined (nv_rs_gem_mmap). */
 	void __iomem *bar1_wc;
+	/* Revocable in-kernel fbdev client BAR1 vmap state (drm_fbdev_ttm vmap_local/vunmap_local) */
+	bool is_fbdev_client;
+	bool fbdev_vmap_revoked;
+	unsigned int fbdev_vmap_active;
+	void __iomem *fbdev_bar1_io;
+	struct mutex fbdev_vmap_lock;
 	/* Userptr backing */
 	struct page **user_pages;
 	unsigned long user_pages_count;
@@ -549,6 +560,7 @@ static DEFINE_SPINLOCK(nv_rs_active_fences_lock);
 static LIST_HEAD(nv_rs_active_fences);
 static DEFINE_SPINLOCK(nv_rs_pending_waits_lock);
 static LIST_HEAD(nv_rs_pending_waits);
+static DECLARE_WAIT_QUEUE_HEAD(nv_rs_fbdev_vmap_wq);
 
 struct nv_rs_semsurf_wait_cb {
 	struct dma_fence_cb cb;
@@ -741,6 +753,46 @@ static void nv_rs_prime_fence_revoke_bar1(struct nv_rs_kms_bar1_revoker *rev)
 	nv_rs_prime_fence_unmap_bar1(nv_gem);
 }
 
+static bool nv_rs_fbdev_vmap_is_idle(struct nv_rs_gem_object *nv_gem)
+{
+	bool idle;
+
+	mutex_lock(&nv_gem->fbdev_vmap_lock);
+	idle = (nv_gem->fbdev_vmap_active == 0);
+	mutex_unlock(&nv_gem->fbdev_vmap_lock);
+	return idle;
+}
+
+static void nv_rs_fbdev_unmap_bar1(struct nv_rs_gem_object *nv_gem)
+{
+	void __iomem *io;
+
+	if (!nv_gem || !nv_gem->is_fbdev_client)
+		return;
+	mutex_lock(&nv_gem->fbdev_vmap_lock);
+	nv_gem->fbdev_vmap_revoked = true;
+	mutex_unlock(&nv_gem->fbdev_vmap_lock);
+
+	wait_event(nv_rs_fbdev_vmap_wq, nv_rs_fbdev_vmap_is_idle(nv_gem));
+
+	mutex_lock(&nv_gem->fbdev_vmap_lock);
+	io = nv_gem->fbdev_bar1_io;
+	nv_gem->fbdev_bar1_io = NULL;
+	mutex_unlock(&nv_gem->fbdev_vmap_lock);
+	if (io)
+		iounmap(io);
+}
+
+static void nv_rs_fbdev_revoke_bar1(struct nv_rs_kms_bar1_revoker *rev)
+{
+	struct nv_rs_gem_object *nv_gem =
+		container_of(rev, struct nv_rs_gem_object, bar1_revoker);
+
+	nv_rs_gem_zap_mappings(&nv_gem->base);
+	nv_rs_gem_unmap_bar1_wc(nv_gem);
+	nv_rs_fbdev_unmap_bar1(nv_gem);
+}
+
 static void nv_rs_gem_attach_bar1_revoker_fn(
 	struct nv_rs_gem_object *nv_gem,
 	void (*revoke_fn)(struct nv_rs_kms_bar1_revoker *))
@@ -780,9 +832,28 @@ static void nv_rs_gem_release_kms(struct nv_rs_gem_object *nv_gem, struct nv_rs_
 	nv_rs_gem_detach_bar1_revoker(nv_gem);
 	if (nv_gem->kind == NV_RS_GEM_PRIME_FENCE_CTX)
 		nv_rs_prime_fence_unmap_bar1(nv_gem);
+	if (nv_gem->is_fbdev_client)
+		nv_rs_fbdev_unmap_bar1(nv_gem);
 	nv_rs_gem_unmap_bar1_wc(nv_gem);
 	nv_kms.free_memory(kms, nv_gem->kms_mem);
 	nv_gem->kms_mem = NULL;
+}
+
+static bool nv_rs_has_c97e_window(const struct nv_rs_drm_device *nv_dev)
+{
+	return nv_dev->caps.display_present &&
+	       nv_dev->caps.window_channel_class >= 0xc97eU;
+}
+
+static void nv_rs_free_fbdev_sgt(struct nv_rs_drm_device *nv_dev,
+				 struct sg_table *sgt)
+{
+	if (!sgt)
+		return;
+	if (nv_dev && nv_dev->pdev)
+		dma_unmap_sgtable(&nv_dev->pdev->dev, sgt, DMA_TO_DEVICE, 0);
+	sg_free_table(sgt);
+	kfree(sgt);
 }
 
 static void nv_rs_gem_free_object(struct drm_gem_object *obj)
@@ -816,11 +887,7 @@ static void nv_rs_gem_free_object(struct drm_gem_object *obj)
 
 	/* the device's DMA mapping of an fbdev buffer's pages; pdev is held until nv_rs_drm_release() */
 	if (nv_gem->fbdev_sgt) {
-		if (nv_dev->pdev)
-			dma_unmap_sgtable(&nv_dev->pdev->dev, nv_gem->fbdev_sgt,
-					  DMA_TO_DEVICE, 0);
-		sg_free_table(nv_gem->fbdev_sgt);
-		kfree(nv_gem->fbdev_sgt);
+		nv_rs_free_fbdev_sgt(nv_dev, nv_gem->fbdev_sgt);
 		nv_gem->fbdev_sgt = NULL;
 	}
 	if (kms) {
@@ -858,6 +925,10 @@ static void nv_rs_gem_free_object(struct drm_gem_object *obj)
 	}
 	nv_rs_kms_exit(idx);
 
+	if (nv_gem->is_fbdev_client) {
+		nv_rs_fbdev_unmap_bar1(nv_gem);
+		mutex_destroy(&nv_gem->fbdev_vmap_lock);
+	}
 	drm_gem_object_release(obj);
 	kfree(nv_gem);
 	drm_dev_put(dev);
@@ -947,11 +1018,39 @@ static int nv_rs_gem_vmap_locked(struct nv_rs_gem_object *nv_gem, struct iosys_m
 		struct nv_rs_kms_memory *mem = nv_gem->kms_mem;
 
 		if (mem->is_vidmem && mem->bar1_phys) {
-			/* Linux dma_buf_vmap() has no kernel-level revocation callback, so
-			 * disallow direct BAR1 kernel vmaps for both static and dynamic BAR1
-			 * to prevent unrevocable ioremap pointers from outliving GPU removal
-			 * (#1525). Userspace mmap remains supported via nv_rs_gem_bar1_vm_ops. */
-			return -EOPNOTSUPP;
+			/* Non-exportable in-kernel fbdev clients (drm_fbdev_ttm) use a vzalloc
+			 * shadow buffer and pair every transient vmap_local() + memcpy_toio()
+			 * with vunmap_local(), allowing revocable BAR1 WC mappings that drain
+			 * synchronously on BAR1 revocation / GPU removal. General GEM objects
+			 * still refuse direct BAR1 kernel vmaps (#1525). */
+			if (!nv_gem->is_fbdev_client)
+				return -EOPNOTSUPP;
+			mutex_lock(&nv_gem->fbdev_vmap_lock);
+			if (nv_gem->fbdev_vmap_revoked) {
+				mutex_unlock(&nv_gem->fbdev_vmap_lock);
+				return -ENODEV;
+			}
+			mutex_lock(&mem->bar1_lock);
+			if (mem->bar1_revoked || !mem->bar1_phys) {
+				mutex_unlock(&mem->bar1_lock);
+				mutex_unlock(&nv_gem->fbdev_vmap_lock);
+				return -ENODEV;
+			}
+			if (!nv_gem->fbdev_bar1_io) {
+				void __iomem *io = ioremap_wc(mem->bar1_phys, mem->size);
+
+				if (!io) {
+					mutex_unlock(&mem->bar1_lock);
+					mutex_unlock(&nv_gem->fbdev_vmap_lock);
+					return -ENOMEM;
+				}
+				nv_gem->fbdev_bar1_io = io;
+			}
+			mutex_unlock(&mem->bar1_lock);
+			nv_gem->fbdev_vmap_active++;
+			iosys_map_set_vaddr_iomem(map, nv_gem->fbdev_bar1_io);
+			mutex_unlock(&nv_gem->fbdev_vmap_lock);
+			return 0;
 		}
 		if (mem->pages) {
 			if (!mem->kmap_addr) {
@@ -971,7 +1070,20 @@ static int nv_rs_gem_vmap_locked(struct nv_rs_gem_object *nv_gem, struct iosys_m
 
 static void nv_rs_gem_vunmap(struct drm_gem_object *obj, struct iosys_map *map)
 {
-	(void)obj;
+	struct nv_rs_gem_object *nv_gem = to_nv_gem(obj);
+
+	if (nv_gem->is_fbdev_client && map->is_iomem) {
+		bool wake = false;
+
+		mutex_lock(&nv_gem->fbdev_vmap_lock);
+		if (nv_gem->fbdev_vmap_active > 0) {
+			nv_gem->fbdev_vmap_active--;
+			wake = (nv_gem->fbdev_vmap_active == 0);
+		}
+		mutex_unlock(&nv_gem->fbdev_vmap_lock);
+		if (wake)
+			wake_up_all(&nv_rs_fbdev_vmap_wq);
+	}
 	iosys_map_clear(map);
 }
 #endif
@@ -1295,11 +1407,19 @@ static void nv_rs_gem_close_object(struct drm_gem_object *obj,
 	mutex_unlock(&nv_gem->fence_ctx_lifecycle_lock);
 }
 
+static struct dma_buf *nv_rs_gem_prime_export(struct drm_gem_object *obj,
+					      int flags)
+{
+	if (to_nv_gem(obj)->is_fbdev_client)
+		return ERR_PTR(-EOPNOTSUPP);
+	return drm_gem_prime_export(obj, flags);
+}
+
 static const struct drm_gem_object_funcs nv_rs_gem_object_funcs = {
 	.free         = nv_rs_gem_free_object,
 	.open         = nv_rs_gem_open_object,
 	.close        = nv_rs_gem_close_object,
-	.export       = drm_gem_prime_export,
+	.export       = nv_rs_gem_prime_export,
 	.pin          = nv_rs_gem_pin,
 	.get_sg_table = nv_rs_gem_get_sg_table,
 #ifdef NV_RS_HAVE_DRM_IOSYS_MAP
@@ -1310,13 +1430,14 @@ static const struct drm_gem_object_funcs nv_rs_gem_object_funcs = {
 	.vm_ops       = &nv_rs_gem_vm_ops,
 };
 
-static struct nv_rs_gem_object *nv_rs_gem_create_nvkms(struct nv_rs_drm_device *nv_dev,
-						       u64 size, u8 block_linear,
-						       u8 compressible, u32 flags)
+static struct nv_rs_gem_object *nv_rs_gem_create_nvkms_ext(
+	struct nv_rs_drm_device *nv_dev, u64 size, u8 block_linear,
+	u8 compressible, u32 flags, bool is_fbdev_client)
 {
 	struct nv_rs_kms_device *kms;
 	struct nv_rs_kms_memory *mem;
 	struct nv_rs_gem_object *nv_gem;
+	struct sg_table *fbdev_sgt = NULL;
 	int idx, ret;
 
 	/* dumb_create and the fbdev buffer come here outside an nv_rs ioctl's drm_dev_enter() */
@@ -1332,8 +1453,45 @@ static struct nv_rs_gem_object *nv_rs_gem_create_nvkms(struct nv_rs_drm_device *
 		goto out;
 	}
 
+	if ((flags & NV_RS_KMS_ALLOC_FORCE_SYSMEM) && !mem->is_vidmem) {
+		bool need_scanout_sgt = !mem->no_scanout &&
+					nv_rs_has_c97e_window(nv_dev);
+		int sgt_err = -ENOMEM;
+
+		if (mem->pages && nv_dev->pdev) {
+			struct sg_table *sgt = drm_prime_pages_to_sg(
+				nv_dev->dev, mem->pages, mem->page_count);
+
+			if (IS_ERR(sgt)) {
+				sgt_err = PTR_ERR(sgt);
+			} else {
+				int map_rc = dma_map_sgtable(&nv_dev->pdev->dev, sgt,
+							     DMA_TO_DEVICE, 0);
+				if (map_rc == 0 && sgt->nents == 1 && sgt->sgl &&
+				    sg_dma_address(sgt->sgl) != 0) {
+					fbdev_sgt = sgt;
+					sgt_err = 0;
+				} else {
+					if (map_rc == 0) {
+						nv_rs_free_fbdev_sgt(nv_dev, sgt);
+					} else {
+						sgt_err = map_rc;
+						sg_free_table(sgt);
+						kfree(sgt);
+					}
+				}
+			}
+		}
+		if (need_scanout_sgt && !fbdev_sgt) {
+			nv_kms.free_memory(kms, mem);
+			nv_gem = ERR_PTR(sgt_err);
+			goto out;
+		}
+	}
+
 	nv_gem = kzalloc(sizeof(*nv_gem), GFP_KERNEL);
 	if (!nv_gem) {
+		nv_rs_free_fbdev_sgt(nv_dev, fbdev_sgt);
 		nv_kms.free_memory(kms, mem);
 		nv_gem = ERR_PTR(-ENOMEM);
 		goto out;
@@ -1342,39 +1500,39 @@ static struct nv_rs_gem_object *nv_rs_gem_create_nvkms(struct nv_rs_drm_device *
 	nv_gem->nv_dev = nv_dev;
 	nv_gem->kind = NV_RS_GEM_NVKMS;
 	nv_gem->kms_mem = mem;
+	nv_gem->fbdev_sgt = fbdev_sgt;
+	nv_gem->is_fbdev_client = is_fbdev_client;
+	if (is_fbdev_client)
+		mutex_init(&nv_gem->fbdev_vmap_lock);
 	nv_gem->base.funcs = &nv_rs_gem_object_funcs;
 
 	ret = drm_gem_object_init(nv_dev->dev, &nv_gem->base, mem->size);
 	if (ret) {
+		if (is_fbdev_client)
+			mutex_destroy(&nv_gem->fbdev_vmap_lock);
+		nv_rs_free_fbdev_sgt(nv_dev, fbdev_sgt);
 		nv_kms.free_memory(kms, mem);
 		kfree(nv_gem);
 		nv_gem = ERR_PTR(ret);
 		goto out;
 	}
 	nv_rs_gem_track(nv_gem);
-	nv_rs_gem_attach_bar1_revoker(nv_gem);
-	if ((flags & NV_RS_KMS_ALLOC_FORCE_SYSMEM) && !mem->is_vidmem &&
-	    mem->pages && nv_dev->pdev) {
-		struct sg_table *sgt = drm_prime_pages_to_sg(nv_dev->dev, mem->pages,
-							     mem->page_count);
-		if (!IS_ERR(sgt)) {
-			int map_rc = dma_map_sgtable(&nv_dev->pdev->dev, sgt,
-						     DMA_TO_DEVICE, 0);
-			if (map_rc == 0 && sgt->nents == 1 && sgt->sgl) {
-				nv_gem->fbdev_sgt = sgt;
-			} else {
-				if (map_rc == 0)
-					dma_unmap_sgtable(&nv_dev->pdev->dev, sgt,
-							  DMA_TO_DEVICE, 0);
-				sg_free_table(sgt);
-				kfree(sgt);
-			}
-		}
-	}
+	if (is_fbdev_client)
+		nv_rs_gem_attach_bar1_revoker_fn(nv_gem, nv_rs_fbdev_revoke_bar1);
+	else
+		nv_rs_gem_attach_bar1_revoker(nv_gem);
 	drm_dev_get(nv_dev->dev);
 out:
 	nv_rs_kms_exit(idx);
 	return nv_gem;
+}
+
+static struct nv_rs_gem_object *nv_rs_gem_create_nvkms(struct nv_rs_drm_device *nv_dev,
+						       u64 size, u8 block_linear,
+						       u8 compressible, u32 flags)
+{
+	return nv_rs_gem_create_nvkms_ext(nv_dev, size, block_linear,
+					  compressible, flags, false);
 }
 
 static struct drm_gem_object *nv_rs_gem_prime_import_sg_table(
@@ -1475,7 +1633,7 @@ static void nv_rs_semsurf_fence_init(struct nv_rs_semsurf_fence *nf, u64 wait_va
 #endif
 }
 
-static void nv_rs_semsurf_waiter_fired(void *ctx)
+static void nv_rs_semsurf_waiter_fired(void *ctx, int err)
 {
 	struct nv_rs_semsurf_fence *nf = ctx;
 	unsigned long flags;
@@ -1490,9 +1648,12 @@ static void nv_rs_semsurf_waiter_fired(void *ctx)
 	spin_unlock_irqrestore(&nf->lock, flags);
 
 	nv_rs_trace_semsurf(NV_RS_SEMSURF_FENCE_SIGNAL, nf->base.context, nf->sem_index,
-			    nf->wait_value, nf->base.seqno, do_signal ? 0 : -EALREADY);
-	if (do_signal)
+			    nf->wait_value, nf->base.seqno, do_signal ? err : -EALREADY);
+	if (do_signal) {
+		if (err)
+			dma_fence_set_error(&nf->base, err);
 		dma_fence_signal(&nf->base);
+	}
 	if (cancel_timeout && cancel_delayed_work(&nf->timeout_work))
 		dma_fence_put(&nf->base); /* Drop timeout_work ref. */
 	dma_fence_put(&nf->base); /* Drop waiter ref. */
@@ -2371,6 +2532,8 @@ static int nv_rs_ioctl_gem_alloc_nvkms_memory(struct drm_device *dev, void *data
 	}
 
 	ret = drm_gem_handle_create(file_priv, &nv_gem->base, &p->handle);
+	if (ret == 0)
+		p->compressible = nv_gem->kms_mem ? nv_gem->kms_mem->compressible : 0;
 	drm_gem_object_put(&nv_gem->base);
 out_exit:
 	drm_dev_exit(idx);
@@ -3728,6 +3891,11 @@ static bool nv_rs_import_scannable(const struct nv_rs_drm_device *nv_dev,
 	return !nv_rs_has_window(nv_dev);
 }
 
+static bool nv_rs_pitch_aligned_64b(u32 pitch)
+{
+	return pitch >= 64U && (pitch & 0x3fU) == 0U;
+}
+
 static struct drm_framebuffer *nv_rs_fb_create(
 	struct drm_device *dev, struct drm_file *file_priv,
 #ifdef NV_RS_HAVE_DRM_FB_CREATE_FORMAT_INFO
@@ -3745,6 +3913,7 @@ static struct drm_framebuffer *nv_rs_fb_create(
 	struct nv_rs_drm_fb *nv_fb;
 	unsigned int i, num_planes;
 	bool has_unscannable_import = false;
+	bool explicit_bl;
 	int ret;
 
 	if (!fmt_info || fmt_info->num_planes == 0 ||
@@ -3815,6 +3984,25 @@ static struct drm_framebuffer *nv_rs_fb_create(
 			has_unscannable_import = true;
 	}
 
+	/*
+	 * Match stock 580.178.04 (nvidia-drm-fb.c + nvkms-kapi.c GetSurfaceParams):
+	 * enforce 64-byte pitch alignment at fb_create time only for scannable
+	 * framebuffers with an explicit NVIDIA block-linear modifier; linear,
+	 * implicit-BL (including small cursor buffers), and unscannable import
+	 * framebuffers are accepted here and validated on primary-plane atomic check.
+	 */
+	explicit_bl = (mode_cmd->flags & DRM_MODE_FB_MODIFIERS) != 0 &&
+		      (mode_cmd->modifier[0] >> 56) == 0x03ULL &&
+		      (mode_cmd->modifier[0] & 0x10ULL) != 0ULL;
+	if (!has_unscannable_import && explicit_bl) {
+		for (i = 0; i < num_planes; i++) {
+			if (!nv_rs_pitch_aligned_64b(mode_cmd->pitches[i])) {
+				ret = -EINVAL;
+				goto err_put_objs;
+			}
+		}
+	}
+
 	nv_fb = kzalloc(sizeof(*nv_fb), GFP_KERNEL);
 	if (!nv_fb) {
 		ret = -ENOMEM;
@@ -3862,6 +4050,43 @@ err_put_objs:
 	return ERR_PTR(ret);
 }
 
+#if defined(DRM_FBDEV_TTM_DRIVER_OPS) && defined(NV_RS_HAVE_DRM_IOSYS_MAP)
+/* True only for the device's registered drm_fb_helper client (drm_fbdev_ttm),
+ * which renders into a vzalloc shadow buffer and pairs every transient
+ * drm_client_buffer_vmap_local() memcpy_toio blit with an immediate
+ * vunmap_local(). Other in-kernel DRM clients (e.g. drm_log) may hold a
+ * persistent vmap until their own teardown and must stay on page-backed
+ * system memory so BAR1 revocation can never block on them (SD-241). */
+static bool nv_rs_is_fbdev_ttm_client(const struct drm_file *file_priv,
+				      const struct drm_device *dev)
+{
+	const struct drm_fb_helper *fbh;
+
+	if (!file_priv || file_priv->filp || !dev)
+		return false;
+	fbh = READ_ONCE(dev->fb_helper);
+	return fbh && READ_ONCE(fbh->client.file) == file_priv;
+}
+
+/* Whether drm_fbdev_ttm's buffer has to be re-made in system memory (stock
+ * divergence SD-241). Video memory behind a dynamic BAR1 window (bar1_cookie != 0)
+ * loses the window at suspend and runtime teardown (kms_revoke_dyn_bar1) and
+ * nothing maps it again, so the console would stop updating after the first
+ * resume; a static BAR1 mapping survives and stays on video memory. System
+ * memory returned by a non-forced allocation also needs NV_RS_KMS_ALLOC_FORCE_SYSMEM
+ * so pre-C97E gets a bound display context DMA and C97E+ builds its DMA-mapped
+ * fbdev_sgt. */
+static bool nv_rs_fbdev_mem_needs_sysmem(const struct nv_rs_drm_device *nv_dev,
+					 const struct nv_rs_kms_memory *mem)
+{
+	if (mem->is_vidmem)
+		return !mem->bar1_phys || mem->bar1_cookie != 0 || mem->bar1_revoked;
+	if (nv_rs_has_c97e_window(nv_dev))
+		return true;
+	return mem->rm_ctxdma_handle == 0U && nv_rs_has_window(nv_dev);
+}
+#endif
+
 static int nv_rs_dumb_create(struct drm_file *file_priv, struct drm_device *dev,
 			     struct drm_mode_create_dumb *args)
 {
@@ -3876,12 +4101,65 @@ static int nv_rs_dumb_create(struct drm_file *file_priv, struct drm_device *dev,
 	pitch = ALIGN((u64)args->width * DIV_ROUND_UP(args->bpp, 8), 256);
 	size = PAGE_ALIGN(pitch * args->height);
 
-	/* In-kernel DRM clients (e.g. fbdev=1 via drm_client_open, which has
-	 * file_priv->filp == NULL) require kernel vmap(); back them with scannable
-	 * page-backed sysmem since direct BAR1 kernel vmaps return -EOPNOTSUPP (#1525). */
-	nv_gem = nv_rs_gem_create_nvkms(
-		nv_dev, size, 0, 0,
-		(!file_priv || !file_priv->filp) ? NV_RS_KMS_ALLOC_FORCE_SYSMEM : 0U);
+	{
+		bool is_kernel_client = (!file_priv || !file_priv->filp);
+#if defined(DRM_FBDEV_TTM_DRIVER_OPS) && defined(NV_RS_HAVE_DRM_IOSYS_MAP)
+		bool is_fbdev_ttm = nv_rs_is_fbdev_ttm_client(file_priv, dev);
+
+		/* Stock 580.178.04 nvidia-drm-drv.c:2074-2078 and
+		 * nvidia-drm-gem-nvkms-memory.c:194-209, 325-387 back dumb buffers
+		 * with video memory when hasVideoMemory is set and expose a BAR1 WC
+		 * mapping through prime_vmap. Here only the device's drm_fbdev_ttm
+		 * client (transient vmap_local/vunmap_local shadow-buffer blits) gets
+		 * revocable static-BAR1 VRAM with forced-sysmem fallback, while
+		 * userspace dumb buffers refuse kernel BAR1 vmaps (#1525) and other
+		 * in-kernel DRM clients stay on page-backed sysmem (stock divergence
+		 * SD-241). */
+		if (is_fbdev_ttm) {
+			bool retry_sysmem;
+
+			nv_gem = nv_rs_gem_create_nvkms_ext(nv_dev, size, 0, 0,
+							    0U, true);
+			retry_sysmem = (IS_ERR(nv_gem) &&
+					PTR_ERR(nv_gem) == -ENOMEM);
+			if (!IS_ERR(nv_gem)) {
+				struct nv_rs_kms_device *kms;
+				bool kms_gone;
+				int idx;
+
+				kms = nv_rs_kms_enter(nv_dev, &idx);
+				kms_gone = (!kms || !nv_gem->kms_mem);
+				if (!kms_gone)
+					retry_sysmem = nv_rs_fbdev_mem_needs_sysmem(
+						nv_dev, nv_gem->kms_mem);
+				nv_rs_kms_exit(idx);
+				if (kms_gone) {
+					drm_gem_object_put(&nv_gem->base);
+					return -ENODEV;
+				}
+				if (retry_sysmem)
+					drm_gem_object_put(&nv_gem->base);
+			}
+			if (retry_sysmem)
+				nv_gem = nv_rs_gem_create_nvkms_ext(
+					nv_dev, size, 0, 0,
+					NV_RS_KMS_ALLOC_FORCE_SYSMEM, true);
+		} else {
+			nv_gem = nv_rs_gem_create_nvkms_ext(
+				nv_dev, size, 0, 0,
+				is_kernel_client ? NV_RS_KMS_ALLOC_FORCE_SYSMEM : 0U,
+				false);
+		}
+#else
+		/* Pre-drm_fbdev_ttm generic helpers keep a persistent vmap pointer;
+		 * back in-kernel clients with scannable page-backed sysmem (#1525,
+		 * stock divergence SD-241). */
+		nv_gem = nv_rs_gem_create_nvkms_ext(
+			nv_dev, size, 0, 0,
+			is_kernel_client ? NV_RS_KMS_ALLOC_FORCE_SYSMEM : 0U,
+			false);
+#endif
+	}
 	if (IS_ERR(nv_gem))
 		return PTR_ERR(nv_gem);
 
@@ -4163,6 +4441,8 @@ static int nv_rs_plane_atomic_check(struct drm_plane *plane,
 	    (new_state->crtc_w > 256 || new_state->crtc_h > 256))
 		return -EINVAL;
 	if (plane->type == DRM_PLANE_TYPE_PRIMARY) {
+		if (!nv_rs_pitch_aligned_64b(new_state->fb->pitches[0]))
+			return -EINVAL;
 		if (((new_state->src_x | new_state->src_y |
 		      new_state->src_w | new_state->src_h) & 0xffffU) != 0U)
 			return -EINVAL;
@@ -5301,6 +5581,7 @@ static void nv_rs_drm_master_drop(struct drm_device *dev,
 				  struct drm_file *file_priv)
 {
 	struct nv_rs_drm_device *nv_dev = to_nv_drm_dev(dev);
+	int idx;
 
 	if (!nv_dev)
 		return;
@@ -5312,6 +5593,14 @@ static void nv_rs_drm_master_drop(struct drm_device *dev,
 		nv_rs_drm_clear_master_locked(nv_dev);
 	}
 	mutex_unlock(&nv_dev->master_lock);
+
+	/* Without a console framebuffer nothing takes the outputs over, and they would show the last frame of the old
+	 * master until the next one comes. Turn them off as stock does (nv_drm_master_drop). The commit takes
+	 * master_lock, and must find no master to record. An unplug turns them off itself. */
+	if (modeset && !fbdev && drm_dev_enter(dev, &idx)) {
+		drm_atomic_helper_shutdown(dev);
+		drm_dev_exit(idx);
+	}
 }
 
 static void nv_rs_drm_release(struct drm_device *dev)

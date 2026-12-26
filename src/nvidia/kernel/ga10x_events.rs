@@ -47,6 +47,7 @@ unsafe extern "C" {
     ) -> i32;
     fn nv_rs_irq_bind(irq: *mut c_void, ops: *const IrqCallbacks, ctx: *mut c_void) -> i32;
     fn nv_rs_irq_arm(irq: *mut c_void) -> i32;
+    fn nv_rs_irq_quiesce(irq: *mut c_void) -> i32;
     fn nv_rs_irq_close(irq: *mut c_void) -> i32;
     fn nv_rs_irq_close_lost(irq: *mut c_void) -> i32;
     fn nv_rs_irq_mode(irq: *const c_void) -> u32;
@@ -55,6 +56,8 @@ unsafe extern "C" {
     fn nv_rs_rmapi_engine_events(gpu: u32, mask: u32) -> i32;
     fn nv_rs_rmapi_engine_events_later();
     fn nv_rs_ga10x_events_enabled() -> bool;
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_rmapi_fast_post_nonstall(gpu: u32, mask: u32) -> u32;
     #[cfg(not(any(test, feature = "host")))]
     fn nv_rs_kcb_lock_acquire() -> c_ulong;
     #[cfg(not(any(test, feature = "host")))]
@@ -76,9 +79,7 @@ pub(crate) fn spin_then_sleep_pause(spins: &mut u32) {
 
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) fn fast_post_nonstall(gpu: u32, mask: u32) -> u32 {
-    unsafe extern "C" {
-        fn nv_rs_rmapi_fast_post_nonstall(gpu: u32, mask: u32) -> u32;
-    }
+    // SAFETY: `nv_rs_rmapi_fast_post_nonstall` is provided by the C shim and safe to call from IRQ context.
     unsafe { nv_rs_rmapi_fast_post_nonstall(gpu, mask) }
 }
 
@@ -466,7 +467,7 @@ impl<const N: usize> VblankEdgeTable<N> {
         };
         let prev = entry
             .holders
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
             .unwrap_or(0);
         if prev == 1 {
             let _ = entry.key.compare_exchange(gpu_id.wrapping_add(1), 0, Ordering::SeqCst, Ordering::Acquire);
@@ -1726,6 +1727,25 @@ pub(crate) fn arm(g: &mut Ga10xGpu) -> bool {
         0,
     );
     rc == 0
+}
+
+/// Masks the interrupts for a system sleep, or enables them again, if they were on. What is registered stays.
+#[inline(never)]
+pub(crate) fn sleep(g: &mut Ga10xGpu, stop: bool) -> Result<(), i32> {
+    let irq = g.ev.irq.load(Ordering::Acquire);
+    if irq.is_null() || !g.ev.armed.load(Ordering::Acquire) {
+        return Ok(());
+    }
+    // SAFETY: a live interrupt owner; the RM API lock keeps it so.
+    match unsafe { if stop { nv_rs_irq_quiesce(irq) } else { nv_rs_irq_arm(irq) } } {
+        0 => {
+            if !stop {
+                wr(g.pci, GSP_INTR_RETRIGGER, 1); // as in `arm`
+            }
+            Ok(())
+        }
+        e => Err(e),
+    }
 }
 
 /// At teardown: the enables off, the handler and the vector freed.

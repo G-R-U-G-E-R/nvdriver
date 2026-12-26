@@ -13,6 +13,7 @@ import tempfile
 import textwrap
 import time
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 CAPTURE_ENV_KEYS = {
@@ -91,6 +92,52 @@ class TestRunNativeHello(unittest.TestCase):
             mod.main(["--pci", "ffff:ff:ff.0", "--expect-pci-driver", "nvidia_rs", "--label", "test"])
         self.assertIn("refusing mismatched PCI driver: None", str(ctx.exception))
 
+    def test_make_builds_and_runs_the_kernel_for_the_named_architecture(self) -> None:
+        env = {key: value for key, value in os.environ.items()
+               if key not in ("MAKEFLAGS", "MFLAGS", "MAKEOVERRIDES", "NATIVE_HELLO_ARCH")}
+        for options, arch, name in (([], "sm_70", "native_hello.sm70.cubin"),
+                                    (["NATIVE_HELLO_ARCH=sm_60"], "sm_60", "native_hello.sm60.cubin")):
+            plan = subprocess.run(
+                ["make", "-n", "-B", "-C", str(ROOT), "test-native-hello", "PCI_BDF=0000:01:00.0",
+                 "EXPECT_PCI_DRIVER=nvidia", "EVIDENCE_LABEL=test", *options],
+                env=env, capture_output=True, text=True, check=True).stdout.splitlines()
+            cubin = str(ROOT / "target/hardware-hello" / name)
+            nvcc = [line.split() for line in plan if line.startswith("nvcc ")]
+            self.assertEqual([(line[2], line[-1]) for line in nvcc], [(f"-arch={arch}", cubin)])
+            runs = [line for line in plan if "run_native_hello.py" in line]
+            self.assertEqual(len(runs), 1)
+            self.assertIn(f'--cubin "{cubin}"', runs[0])
+
+    def test_main_runs_and_records_the_given_kernel(self) -> None:
+        mod = load_module("run_native_hello", "tools/run_native_hello.py")
+        commands = []
+
+        def strace(command, **_kwargs):
+            commands.append(command)
+            seed = int(command[-1])
+            return subprocess.CompletedProcess(command, 0, json.dumps(
+                {"passed": True, "seed": seed, "verified_words": 64, "context_destroyed": True}), "")
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            for name in ("target/hardware-hello/native-hello", "tests/hardware/native_hello.rs",
+                         "tests/hardware/native_hello.cu", "libcuda.so.1", "p100.cubin"):
+                (root / name).parent.mkdir(parents=True, exist_ok=True)
+                (root / name).write_text(name)
+            with mock.patch.object(mod, "ROOT", root), \
+                    mock.patch.object(mod, "binding", return_value="nvidia"), \
+                    mock.patch.object(mod.subprocess, "check_output",
+                                      return_value=f"\tlibcuda.so.1 => {root}/libcuda.so.1 (0x0)\n"), \
+                    mock.patch.object(mod.subprocess, "run", side_effect=strace), \
+                    mock.patch("builtins.print"):
+                rc = mod.main(["--pci", "0000:01:00.0", "--expect-pci-driver", "nvidia", "--label", "test",
+                               "--cubin", str(root / "p100.cubin")])
+            report = json.loads((root / "reports/native-hello-test/validation.json").read_text())
+        self.assertEqual(rc, 0)
+        self.assertEqual([command[-3] for command in commands], [str(root / "p100.cubin")] * 2)
+        self.assertIn(str(root / "p100.cubin"), report["artifacts"])
+        self.assertIn("p100.cubin", report["scope"])
+
 
 class TestCaptureAndReplayScripts(unittest.TestCase):
     def test_shell_syntax_clean(self) -> None:
@@ -140,12 +187,11 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
                     self.assertEqual(trace.read_text(), "previous capture")
 
     def test_capture_stock_run_propagates_exit_code_and_creates_subdir(self) -> None:
-        script = str(ROOT / "tools/ioctl_capture/capture_stock.sh")
         with tempfile.TemporaryDirectory() as td:
             # Run inside a temporary copy layout so repo captures/ stays clean.
             tmp_root = Path(td)
             (tmp_root / "tools/ioctl_capture").mkdir(parents=True)
-            for name in ("capture_stock.sh", "nv_ioctl_capture.c"):
+            for name in ("capture_stock.sh", "nv_ioctl_capture.c", "rm_alloc_param_sizes.h"):
                 (tmp_root / "tools/ioctl_capture" / name).write_text(
                     (ROOT / "tools/ioctl_capture" / name).read_text()
                 )
@@ -156,14 +202,17 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
                 artifact = tmp_root / f"captures/sub/ok_case.{suffix}"
                 artifact.write_text("old private data\n")
                 artifact.chmod(0o644)
-            ok = subprocess.run(
-                ["sh", tmp_script, "run", "sub/ok_case", "--", "sh", "-c", "echo hi"],
-                env=capture_env(),
-                capture_output=True,
-                text=True,
-            )
+            # A previous writer can still roll back a short write on its open descriptor.
+            with (tmp_root / "captures/sub/ok_case.jsonl").open("r+b") as previous:
+                ok = subprocess.run(
+                    ["sh", tmp_script, "run", "sub/ok_case", "--", "sh", "-c", "echo hi"],
+                    env=capture_env(),
+                    capture_output=True,
+                    text=True,
+                )
+                previous.truncate(8)
             self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
-            self.assertTrue((tmp_root / "captures/sub/ok_case.jsonl").is_file())
+            self.assertEqual((tmp_root / "captures/sub/ok_case.jsonl").read_bytes(), b"")
             self.assertEqual((tmp_root / "captures/sub/ok_case.stdout").read_text(), "hi\n")
             self.assertEqual(
                 (tmp_root / "captures/sub/ok_case.verdict").read_text(),
@@ -219,7 +268,7 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
             space_checkout = tmp_root / "checkout with space"
             space_tools = space_checkout / "tools/ioctl_capture"
             space_tools.mkdir(parents=True)
-            for name in ("capture_stock.sh", "nv_ioctl_capture.c"):
+            for name in ("capture_stock.sh", "nv_ioctl_capture.c", "rm_alloc_param_sizes.h"):
                 (space_tools / name).write_text(
                     (tmp_root / "tools/ioctl_capture" / name).read_text()
                 )
@@ -367,6 +416,21 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
                 status_preserved.stdout + status_preserved.stderr,
             )
             self.assertIn("could not persist the capture verdict", status_preserved.stderr)
+
+            # A signal between mktemp and the rename must not leave the temporary file behind.
+            interrupt_bin = tmp_root / "interrupt-bin"
+            interrupt_bin.mkdir()
+            fake_mv = interrupt_bin / "mv"
+            fake_mv.write_text("#!/bin/sh\nkill -TERM $PPID\n")
+            fake_mv.chmod(0o755)
+            interrupted = subprocess.run(
+                ["sh", tmp_script, "run", "sub/interrupted", "--", "true"],
+                env=capture_env(PATH=f"{interrupt_bin}:{os.environ['PATH']}"),
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(interrupted.returncode, 143, interrupted.stdout + interrupted.stderr)
+            self.assertEqual(list((tmp_root / "captures").rglob(".capture.*")), [])
 
             for bad_timeout in ("--help", "0", "00", "000", "-5", "abc"):
                 bad_to = subprocess.run(

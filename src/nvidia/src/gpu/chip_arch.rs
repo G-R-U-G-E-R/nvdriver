@@ -215,6 +215,14 @@ impl ArchFamily {
         )
     }
 
+    /// Returns `true` for GH100 and every later family. Ada came before it.
+    pub const fn hopper_plus(self) -> bool {
+        matches!(
+            self,
+            Self::Hopper | Self::Blackwell1 | Self::Blackwell2 | Self::Rubin
+        )
+    }
+
     /// Returns `true` for GSP-RM architectures (Turing, Ampere, Ada, Hopper, Blackwell).
     pub const fn uses_gsp_rm(self) -> bool {
         !self.is_pre_gsp()
@@ -682,6 +690,31 @@ pub struct ChipProfile {
     /// GSP-RM capability from `_nv031458rm` (`hardware::firmware_capability`).
     pub gsp_supported: bool,
     pub gsp_default: bool,
+}
+
+impl ChipProfile {
+    /// GA100 (`boot42_impl == 0`): LibOS2 / TU falcons, no VBIOS FRTS.
+    pub const fn is_ga100(self) -> bool {
+        matches!(self.family, ArchFamily::Ampere) && self.boot42_impl == 0
+    }
+
+    /// Blackwell Tegra: Blackwell1 `boot42_impl == 0xb`, or Blackwell2 `0xb`/`0xc`
+    /// (GB20B/GB20C). Zero non-WPR / PMU reserved.
+    pub const fn is_gb_tegra(self) -> bool {
+        (matches!(self.family, ArchFamily::Blackwell1) && self.boot42_impl == 0xb)
+            || (matches!(self.family, ArchFamily::Blackwell2)
+                && matches!(self.boot42_impl, 0xb | 0xc))
+    }
+
+    /// LibOS2 OS carveout + min (Turing and GA100).
+    pub const fn libos2(self) -> bool {
+        matches!(self.family, ArchFamily::Turing) || self.is_ga100()
+    }
+
+    /// GH100+ base RM size (`fwHeapParamBaseSize` Hopper+ arm).
+    pub const fn hopper_plus(self) -> bool {
+        self.family.hopper_plus()
+    }
 }
 
 /// Exact `_nv000100rm` GPFIFO channel class recognition for NVIDIA 580.178.04.

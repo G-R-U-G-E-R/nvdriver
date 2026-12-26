@@ -191,6 +191,14 @@ class TestSymbolConformance(unittest.TestCase):
         self.assertFalse(result["checks"]["r620_access_bits_handlers_wired"])
         self.assertEqual(set(result["missing_access_bits_handlers"]), set(uvm_check.R620_ACCESS_BITS_HANDLERS))
 
+    def test_r620_bridge_must_not_export_the_r580_only_symbols(self) -> None:
+        data = self._uvm_base_inputs()
+        data["expected_symbol_count"] = 79
+        check = "r580_only_symbols_not_exported"
+        self.assertTrue(uvm_check.evaluate_conformance(**data)["checks"][check])
+        data["bridge_symvers"]["nvUvmInterfaceRegisterUvmCallbacks"] = "0x00000000"
+        self.assertFalse(uvm_check.evaluate_conformance(**data)["checks"][check])
+
     def test_stock_imports_require_access_bits_even_when_exact_checks_are_skipped(self) -> None:
         inputs = self._uvm_base_inputs(modversions=False)
         inputs["stock_uvm_und"].update(uvm_check.R620_ACCESS_BITS_SYMBOLS)
@@ -455,6 +463,9 @@ class TestSymbolConformance(unittest.TestCase):
                         self.assertTrue(mod.has_modversions_section(ko))
                         with self.assertRaisesRegex(ValueError, "extended module versions"):
                             mod.parse_modversions(ko)
+                with self.subTest(tool="bridge_modversions.read_elf_modversions", sections=sections):
+                    with self.assertRaisesRegex(ValueError, "extended module versions"):
+                        bridge_modversions.read_elf_modversions(ko)
 
     def test_uvm_and_modeset_share_bridge_modversions_helpers(self) -> None:
         for attr in (
@@ -484,6 +495,43 @@ class TestSymbolConformance(unittest.TestCase):
             self.assertEqual(
                 bridge_modversions.read_reference_driver_version(Path(tmpdir) / "missing.mk"), ""
             )
+
+    def test_read_elf_modversions_handles_extended_compact_fixed_and_absent(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ko = Path(tmpdir) / "sample.ko"
+            # Absent modversions sections -> empty dict.
+            subprocess.run(["as", "-o", str(ko)], input=".text\n.globl f\nf:\nret\n", text=True, check=True)
+            self.assertEqual(bridge_modversions.read_elf_modversions(ko), {})
+
+            # Fixed __versions section matched to the reader's unsigned-long width.
+            ulong_size = struct.calcsize("N")
+            crc_dir = ".quad" if ulong_size == 8 else ".long"
+            fixed = (
+                '.section __versions,"a"\n'
+                f"{crc_dir} 0x12345678\n"
+                '.ascii "foo_sym"\n'
+                f".zero {57 - ulong_size}\n"
+            )
+            subprocess.run(["as", "-o", str(ko)], input=fixed, text=True, check=True)
+            self.assertEqual(bridge_modversions.read_elf_modversions(ko), {"foo_sym": "0x12345678"})
+
+            # Compact __versions section.
+            compact = (
+                '.section __versions,"a"\n'
+                ".long 16\n.long 0xdeadbeef\n"
+                '.asciz "bar_sym"\n'
+            )
+            subprocess.run(["as", "-o", str(ko)], input=compact, text=True, check=True)
+            self.assertEqual(bridge_modversions.read_elf_modversions(ko), {"bar_sym": "0xdeadbeef"})
+
+            # Extended sections take precedence over __versions.
+            ext = (
+                '.section __version_ext_crcs,"a"\n.long 0xabcdef01\n'
+                '.section __version_ext_names,"a"\n.asciz "ext_sym"\n'
+                '.section __versions,"a"\n.long 16\n.long 0xdeadbeef\n.asciz "bar_sym"\n'
+            )
+            subprocess.run(["as", "-o", str(ko)], input=ext, text=True, check=True)
+            self.assertEqual(bridge_modversions.read_elf_modversions(ko), {"ext_sym": "0xabcdef01"})
 
 
 if __name__ == "__main__":

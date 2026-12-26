@@ -14,11 +14,13 @@
 //! the parameter block in and out.
 pub mod abi;
 pub mod alloc_registry;
+pub mod brand_caps;
 pub mod build_versions;
 pub mod cache;
 pub mod channel;
 pub mod channel_image;
 pub mod client;
+pub mod clock_log;
 pub mod control_access;
 mod control_lookup;
 pub mod control_table;
@@ -36,8 +38,12 @@ pub mod ctrl_ext9;
 pub mod escape;
 pub mod event;
 pub mod gpu;
+mod gv100_clock_steps;
 mod hdmi_frl;
+pub mod kepler470_abi;
+mod kepler470_tables;
 pub mod l2_layout;
+pub mod maxwell_therm;
 pub mod mem_mapper;
 pub mod memory;
 pub mod node;
@@ -50,6 +56,7 @@ pub mod server;
 pub mod slab;
 pub mod status;
 pub mod system;
+pub mod util_log;
 pub mod vaspace;
 
 /// Runs an extended control through the REA batches in their established order.

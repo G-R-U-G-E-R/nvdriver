@@ -65,9 +65,9 @@ impl GspFwRelease {
     /// The 580 release whose GSP-RM matches the userspace driver version reported to NVML and libcuda
     /// (`driver_version`): 580.196.07 or 580.173.02 for those versions, otherwise 580.178.04.
     pub fn for_driver_version(version: &[u8]) -> Self {
-        if version == EXPECTED_FW_VERSION_580_196.as_bytes() {
+        if idx::eq(version, EXPECTED_FW_VERSION_580_196.as_bytes()) {
             Self::V580_196_07
-        } else if version == EXPECTED_FW_VERSION_580_173.as_bytes() {
+        } else if idx::eq(version, EXPECTED_FW_VERSION_580_173.as_bytes()) {
             Self::V580_173_02
         } else {
             Self::V580_178_04
@@ -80,14 +80,21 @@ impl GspFwRelease {
             .iter()
             .position(|&b| b == 0)
             .unwrap_or(version.len());
-        match &version[..len] {
-            b"580.178.04" => Some(Self::V580_178_04),
-            b"580.196.07" => Some(Self::V580_196_07),
-            b"580.173.02" => Some(Self::V580_173_02),
-            b"620.70.06" => Some(Self::V620_70_06),
-            b"620.73.04" => Some(Self::V620_73_04),
-            b"620.85.02" => Some(Self::V620_85_02),
-            _ => None,
+        let trimmed = &version[..len];
+        if idx::eq(trimmed, b"580.178.04") {
+            Some(Self::V580_178_04)
+        } else if idx::eq(trimmed, b"580.196.07") {
+            Some(Self::V580_196_07)
+        } else if idx::eq(trimmed, b"580.173.02") {
+            Some(Self::V580_173_02)
+        } else if idx::eq(trimmed, b"620.70.06") {
+            Some(Self::V620_70_06)
+        } else if idx::eq(trimmed, b"620.73.04") {
+            Some(Self::V620_73_04)
+        } else if idx::eq(trimmed, b"620.85.02") {
+            Some(Self::V620_85_02)
+        } else {
+            None
         }
     }
 }

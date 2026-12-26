@@ -421,6 +421,40 @@ class PreflightTest(unittest.TestCase):
         result = self.report(which=lambda name: None if name == "make" else "/fake/tool")
         self.assertTrue(any("not found: make" in x for x in result["observed_build_blockers"]))
 
+    def test_modinfo_sbin_fallback_respects_injected_which(self):
+        self.prepared()
+
+        def fake_which(cmd, path=None):
+            if cmd == "modinfo" and path == "/usr/sbin:/sbin":
+                return "/usr/sbin/modinfo"
+            if cmd == "modinfo":
+                return None
+            return "/fake/tool"
+
+        # Injected which= must not fall back to probing host /usr/sbin:/sbin for modinfo.
+        with mock.patch.object(preflight.shutil, "which", side_effect=fake_which):
+            injected = self.report(which=lambda name: None if name == "modinfo" else "/fake/tool")
+        self.assertFalse(injected["command_fallbacks"]["modinfo"])
+        self.assertIn("Required build/inspection command not found: modinfo",
+                      injected["observed_build_blockers"])
+
+        # Default which=None uses shutil.which and keeps the /usr/sbin:/sbin fallback when modinfo is off PATH.
+        with mock.patch.object(preflight.shutil, "which", side_effect=fake_which):
+            default_res = preflight.collect(
+                "6.12-test", self.build, sys_root=self.sys, firmware_root=self.fw,
+                etc_root=self.etc, policy_roots=[("etc", self.etc)],
+            )
+        self.assertTrue(default_res["command_fallbacks"]["modinfo"])
+        self.assertNotIn("Required build/inspection command not found: modinfo",
+                         default_res["observed_build_blockers"])
+
+        # Explicitly passing preflight.shutil.which also preserves the /usr/sbin:/sbin fallback.
+        with mock.patch.object(preflight.shutil, "which", side_effect=fake_which):
+            explicit_default = self.report(which=preflight.shutil.which)
+        self.assertTrue(explicit_default["command_fallbacks"]["modinfo"])
+        self.assertNotIn("Required build/inspection command not found: modinfo",
+                         explicit_default["observed_build_blockers"])
+
     def _add_pci_dev(self, bdf, vendor, device="0x2702", cls="0x030000", driver=None, group=None):
         root = self.sys / "bus/pci/devices" / bdf
         self.put(root, "vendor", vendor)

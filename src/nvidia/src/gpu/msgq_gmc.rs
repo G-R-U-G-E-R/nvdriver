@@ -63,12 +63,12 @@ pub struct TxHeader {
 impl TxHeader {
     pub fn to_bytes(&self) -> [u8; TX_HEADER_BYTES] {
         let mut b = [0u8; TX_HEADER_BYTES];
-        b[0..2].copy_from_slice(&self.version_major.to_le_bytes());
-        b[2..4].copy_from_slice(&self.version_minor.to_le_bytes());
-        b[4..8].copy_from_slice(&self.size.to_le_bytes());
-        b[8..12].copy_from_slice(&self.msg_size.to_le_bytes());
-        b[12..16].copy_from_slice(&self.msg_count.to_le_bytes());
-        b[16..20].copy_from_slice(&self.entry_off.to_le_bytes());
+        crate::le::idx::put_u16(&mut b, 0, self.version_major);
+        crate::le::idx::put_u16(&mut b, 2, self.version_minor);
+        crate::le::idx::put_u32(&mut b, 4, self.size);
+        crate::le::idx::put_u32(&mut b, 8, self.msg_size);
+        crate::le::idx::put_u32(&mut b, 12, self.msg_count);
+        crate::le::idx::put_u32(&mut b, 16, self.entry_off);
         b
     }
 

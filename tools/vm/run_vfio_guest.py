@@ -49,6 +49,12 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tools"))
+try:
+    from evidence_json import loads as load_evidence
+finally:
+    sys.path.pop(0)
+
 OUT = ROOT / "target/vm-vfio"
 FS = OUT / "root"
 INITRAMFS = OUT / "initramfs.cpio.gz"
@@ -332,6 +338,20 @@ def check_clean_unload(out: str, driver: str) -> bool:
 # writes) inherits them, so the lock lasts as long as a step stuck in the kernel does.
 HOST_STEP_FDS: List[int] = []
 HOST_STEP_KILL_WAIT_S = 5.0
+HOST_STEP_STDERR_MAX = 500
+
+
+class HostStepError(subprocess.CalledProcessError):
+    """CalledProcessError whose string form keeps a bounded stderr excerpt so reports do not lose it."""
+
+    def __str__(self) -> str:
+        base = super().__str__()
+        err = _as_text(self.stderr).strip()
+        if not err:
+            return base
+        if len(err) > HOST_STEP_STDERR_MAX:
+            err = err[:HOST_STEP_STDERR_MAX] + "..."
+        return f"{base} (stderr: {err})"
 
 
 def sh(cmd: str, check: bool = True, timeout: int = 60, binary: bool = False) -> subprocess.CompletedProcess:
@@ -352,9 +372,13 @@ def sh(cmd: str, check: bool = True, timeout: int = 60, binary: bool = False) ->
         except subprocess.TimeoutExpired:
             raise HostStepStuck(proc.pid, cmd, group_members(proc.pid)) from exc
         raise
+    finally:
+        for stream in (proc.stdout, proc.stderr):
+            if stream is not None:
+                stream.close()
     res = subprocess.CompletedProcess(cmd, proc.returncode, out, err)
-    if check:
-        res.check_returncode()
+    if check and res.returncode:
+        raise HostStepError(res.returncode, res.args, output=res.stdout, stderr=res.stderr)
     return res
 
 
@@ -470,8 +494,19 @@ def validate_iommu_group(bdf: str, members: Sequence[str], *, sys_root: Path = P
     return ordered
 
 
-def find_nvidia_dev_holders(proc_root: Path = Path("/proc")) -> List[Tuple[int, str, str]]:
-    """Returns `[(pid, comm, target_path), ...]` for processes holding `/dev/nvidia*` open.
+def char_device(path: str | Path) -> Optional[int]:
+    """Device number of the character device at `path`, None when it is something else."""
+    info = os.stat(path)
+    return info.st_rdev if stat.S_ISCHR(info.st_mode) else None
+
+
+def find_nvidia_dev_holders(
+    proc_root: Path = Path("/proc"), node: Optional[str] = None
+) -> List[Tuple[int, str, str]]:
+    """Returns `[(pid, comm, target_path), ...]` for processes holding `/dev/nvidia*` open,
+    or only those holding the device of `node` open, for one GPU's own `/dev/nvidia<minor>`.
+    `node` is compared by device number: a node that was removed and made again leaves the name
+    `/dev/nvidia0 (deleted)` in the file table of a process that still has the first one open.
 
     Scans both `/proc/<pid>/fd` and live worker threads under `/proc/<pid>/task/<tid>/fd`
     so an exited thread-group leader (e.g. `pthread_exit()`) or unshared worker FD table
@@ -485,6 +520,14 @@ def find_nvidia_dev_holders(proc_root: Path = Path("/proc")) -> List[Tuple[int, 
         raise RuntimeError(
             f"Cannot scan {proc_root} for active /dev/nvidia* holders (not a directory)"
         )
+    device: Optional[int] = None
+    if node is not None:
+        try:
+            device = char_device(node)
+        except OSError as exc:
+            raise RuntimeError(f"Cannot look at {node} ({exc})") from exc
+        if device is None:
+            raise RuntimeError(f"{node} is not a character device")
     for entry in proc_root.iterdir():
         if not entry.name.isdigit():
             continue
@@ -526,7 +569,20 @@ def find_nvidia_dev_holders(proc_root: Path = Path("/proc")) -> List[Tuple[int, 
                         f"Incomplete /dev/nvidia* holder scan: cannot readlink {fd} ({exc}). "
                         "Re-run with sufficient privileges (e.g. sudo) or pass --force-unbind at your own risk."
                     ) from exc
-                if target.startswith("/dev/nvidia"):
+                if device is None:
+                    held = target.startswith("/dev/nvidia")
+                elif "/dev/" not in target:
+                    held = False  # not looked at: a file of a dead network or FUSE mount can hang or refuse
+                else:
+                    try:
+                        held = char_device(fd) == device
+                    except (FileNotFoundError, ProcessLookupError):
+                        continue
+                    except OSError as exc:
+                        raise RuntimeError(
+                            f"Incomplete /dev/nvidia* holder scan: cannot look at {fd} ({exc})"
+                        ) from exc
+                if held:
                     if not comm:
                         try:
                             comm = (entry / "comm").read_text(errors="replace").strip()  # any byte may be in a name
@@ -1137,7 +1193,8 @@ class SignalFlag:
 
     `check()` is the one place the flag is read; callers invoke it at fixed points (between host
     phases, right before Popen, once per poll-loop pass, right before the final publish). The stop
-    path never calls it, so a signal can never abort a reap."""
+    path never calls it, so a signal can never abort a reap. A SIGHUP that was already ignored (nohup)
+    stays ignored, here and in QEMU."""
     SIGNALS = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
 
     def __init__(self) -> None:
@@ -1150,6 +1207,8 @@ class SignalFlag:
 
     def install(self) -> "SignalFlag":
         for sig in self.SIGNALS:
+            if sig == signal.SIGHUP and signal.getsignal(sig) == signal.SIG_IGN:
+                continue
             self._old[sig] = signal.signal(sig, self._on)
         return self
 
@@ -1290,6 +1349,16 @@ def _stat_kind(p: Any) -> Optional[int]:
         raise ValueError(f"{p}: cannot look up ({exc.strerror})") from exc
 
 
+def _is_link(p: Any) -> bool:
+    """os.path.islink answers False for a path it cannot read; here that is a ValueError, as in `_stat_kind`."""
+    try:
+        return stat.S_ISLNK(os.lstat(p).st_mode)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError as exc:
+        raise ValueError(f"{p}: cannot look up ({exc.strerror})") from exc
+
+
 def _hash_files(root: Path, names: Sequence[str], _seen: Optional[set] = None) -> str:
     """One digest over `names` (relative to root, sorted): name, kind, exec bit and content. A symlink is hashed
     by its target text AND by what it resolves to (a file's bytes, a directory's whole tree), so retargeting it
@@ -1302,7 +1371,7 @@ def _hash_files(root: Path, names: Sequence[str], _seen: Optional[set] = None) -
         d.update(os.fsencode(name) + b"\0")
         if not _lexists(p):  # a tracked file deleted from the checkout is a defined state, not an unknown
             d.update(b"absent")
-        elif p.is_symlink():
+        elif _is_link(p):
             d.update(b"L" + os.fsencode(os.readlink(p)))
             real = os.path.realpath(p)
             mode = _stat_kind(real)
@@ -1337,7 +1406,7 @@ def _walk_names(top: Path) -> List[str]:
         raise ValueError(f"{exc.filename}: cannot list directory ({exc.strerror})")
     for dp, dns, fs in os.walk(top, onerror=fail):
         out += [os.path.relpath(os.path.join(dp, n), top) for n in fs]
-        out += [os.path.relpath(os.path.join(dp, n), top) for n in dns if os.path.islink(os.path.join(dp, n))]
+        out += [os.path.relpath(os.path.join(dp, n), top) for n in dns if _is_link(os.path.join(dp, n))]
     return out
 
 # `git rev-parse --local-env-vars`: an inherited GIT_DIR (e.g. from a git hook) would make git read another repository.
@@ -1514,6 +1583,21 @@ def root_refusal(tool: str = "tools/vm/run_vfio_guest.py", rootless: str = "--se
 _RETAINED_DIRS: Dict[Path, int] = {}  # run directory -> fd opened when it was created; closed at exit
 
 
+def strict_json_loads(raw: str | bytes, *, outer_depth: int = 0) -> Any:
+    """Keep enough stack for recursive comparisons and publication, even with an iterative JSON decoder."""
+    def check_depth(value: Any, depth: int) -> None:
+        if not isinstance(value, (dict, list)):
+            return
+        if depth >= 128:
+            raise ValueError("JSON nesting exceeds 128 containers")
+        for child in value.values() if isinstance(value, dict) else value:
+            check_depth(child, depth + 1)
+
+    obj = load_evidence(raw)
+    check_depth(obj, outer_depth)
+    return obj
+
+
 def publish_json(path: Path, obj: Dict[str, Any]) -> None:
     """Atomically replace `path` (inside this run's private directory) with `obj`, working through the
     directory's retained fd: an exclusive mode-0600 temp name, fsync, rename, fsync of the directory."""
@@ -1523,14 +1607,22 @@ def publish_json(path: Path, obj: Dict[str, Any]) -> None:
         dfd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
     tmp = f".{path.name}.{secrets.token_hex(6)}"
     try:
+        payload = json.dumps(obj, indent=2, allow_nan=False) + "\n"
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=dfd)
         with os.fdopen(fd, "w") as fh:
-            fh.write(json.dumps(obj, indent=2) + "\n")
+            fh.write(payload)
             fh.flush()
             os.fsync(fh.fileno())
         os.rename(tmp, path.name, src_dir_fd=dfd, dst_dir_fd=dfd)
         tmp = ""
-        os.fsync(dfd)
+        try:
+            os.fsync(dfd)
+        except OSError as exc:
+            detail = exc.strerror or str(exc)
+            raise OSError(
+                exc.errno,
+                f"{path} was already renamed into place (published on disk), but directory fsync failed: {detail}",
+            ) from exc
     finally:
         if tmp:
             try:
@@ -1741,19 +1833,88 @@ def validate_inputs(args: Any, sys_root: Path = Path("/sys")) -> Optional[str]:
     return next((c for c in checks if c), None)
 
 
-def parse_suite_summaries(text: str) -> List[Dict[str, Any]]:
-    """Every `{...}` line of `text` that parses as a JSON object with a `passed` key, in order."""
+def _looks_like_suite_summary_line(line: str) -> bool:
+    """Recognize a top-level `"passed"` member, including `\\uXXXX` escapes.
+
+    Uses a single-pass linear scan over quoted string tokens (tracking backslash escapes) so
+    truncated strings containing many escaped quotes never cause quadratic regex backtracking.
+    """
+    depth = i = 0
+    n = len(line)
+    while i < n:
+        if line[i] != '"':
+            if line[i] in "{[":
+                depth += 1
+            elif line[i] in "}]":
+                depth -= 1
+            i += 1
+            continue
+        start = i
+        j = start + 1
+        has_escape = False
+        while j < n:
+            ch = line[j]
+            if ch == "\\":
+                has_escape = True
+                j += 2
+                continue
+            if ch == '"':
+                break
+            j += 1
+        if j >= n:
+            break
+        k = j + 1
+        while k < n and line[k] in " \t\r\n":
+            k += 1
+        if depth == 1 and k < n and line[k] == ":":
+            if not has_escape:
+                if line[start + 1 : j] == "passed":
+                    return True
+            else:
+                try:
+                    if json.loads(line[start : j + 1]) == "passed":
+                        return True
+                except (json.JSONDecodeError, ValueError):
+                    pass
+        i = j + 1
+    return False
+
+
+def serial_lines(text: str) -> List[str]:
+    # str.splitlines() also splits on characters that are legal inside JSON strings.
+    return re.split(r"[\r\n]+", text)
+
+
+def parse_suite_summaries(text: str, *, rejected: Optional[List[int]] = None) -> List[Dict[str, Any]]:
+    """Every `{...}` line of `text` that parses as a strict JSON object with a `passed` key, in order.
+
+    Lines that look like suite JSON summaries (starting with `{` and containing a `"passed"` key,
+    even when escaped such as `"pa\\u0073sed"`) but fail strict JSON decoding (e.g. truncated JSON,
+    `NaN`/`Infinity`, non-finite float, or excessive nesting) are recorded as explicit failure
+    entries (`passed: False`) so malformed summaries always fail closed rather than being silently
+    dropped. Record their indices separately: valid guest objects can also contain `parse_error`.
+    """
     found: List[Dict[str, Any]] = []
-    for line in text.splitlines():
+    for line in serial_lines(text):
         t = line.strip()
-        if not (t.startswith("{") and t.endswith("}")):
+        if not t.startswith("{"):
             continue
-        try:
-            obj = json.loads(t)
-        except json.JSONDecodeError:
-            continue
-        if isinstance(obj, dict) and "passed" in obj:
-            found.append(obj)
+        if t.endswith("}"):
+            try:
+                # The runner embeds the summary under the report's suite_result key.
+                obj = strict_json_loads(t, outer_depth=1)
+            except (json.JSONDecodeError, ValueError, RecursionError) as exc:
+                reason = f"{type(exc).__name__}: {exc}"
+            else:
+                if isinstance(obj, dict) and "passed" in obj:
+                    found.append(obj)
+                continue
+        else:
+            reason = "truncated suite JSON summary"
+        if _looks_like_suite_summary_line(t):
+            if rejected is not None:
+                rejected.append(len(found))
+            found.append({"passed": False, "parse_error": reason, "raw_line": t[:200]})
     return found
 
 
@@ -2968,6 +3129,9 @@ def run_qemu_streaming(
                     flag.check()
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
+                    if proc.poll() is not None:  # it finished; only this check came after the deadline
+                        _drain_available(fd, 0.0)
+                        break
                     timed_out = True
                     _stop(proc, drain_output=True)
                     break
@@ -2987,6 +3151,9 @@ def run_qemu_streaming(
                 while rc is None:
                     if flag is not None:
                         flag.check()
+                    rc = proc.poll()
+                    if rc is not None:
+                        break
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         timed_out = True
@@ -3392,6 +3559,8 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
         help="Host PCI BDF to pass through (may be repeated; default: 0000:b3:00.0)",
     )
     ap.add_argument("--driver", choices=("rust", "stock"), default="rust", help="Driver to load inside the VM")
+    ap.add_argument("--require-stock-version", action="store_true",
+                    help="require a readable staged stock module version before any lock or unbind")
     ap.add_argument("--expect-stock-version", default=None, metavar="VER",
                     help="refuse (before the lock and any unbind) unless the stock nvidia.ko the guest loads has this version")
     ap.add_argument("--out-dir", default=None, metavar="DIR",
@@ -3590,6 +3759,8 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
     if stock and not stock["uvm_loaded"]:
         print("NOTE: nvidia-uvm.ko is not in the chosen stock module directory; the guest runs WITHOUT UVM "
               "(recorded as stock.uvm_loaded=false in the report)", flush=True)
+    if args.require_stock_version and not stock_version:
+        ap.error("cannot determine stock nvidia.ko version (host phase: nothing was locked or unbound)")
     if args.expect_stock_version and stock_version != args.expect_stock_version:
         ap.error(f"stock nvidia.ko is {stock_version}, expected {args.expect_stock_version} (host phase: nothing was locked or unbound)")
     flag.check()
@@ -3616,9 +3787,11 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
 
     # The binding plans decide what is passed through, locked and bound: QEMU's companion functions come from
     # the same plans (never a second sysfs read), and ensure_all_vfio_bound re-checks them under the lock.
-    audio_bdfs: Dict[str, str] = {}
-    if args.pass_audio:  # a separately grouped .1 joins the plan (locked, bound, recorded); an in-group one is already in it
-        audio_bdfs = {b: a for b in bdfs if (a := find_audio_sibling_bdf(b, sys_root))}
+    audio_siblings: Dict[str, str] = {}
+    if args.pass_audio or args.with_companions:
+        audio_siblings = {b: a for b in bdfs if (a := find_audio_sibling_bdf(b, sys_root))}
+    # A separately grouped .1 joins the plan only when --pass-audio is given; an in-group one is already in it.
+    audio_bdfs: Dict[str, str] = audio_siblings if args.pass_audio else {}
     plans = validate_vfio_targets(bdfs, force_unbind=args.force_unbind, sys_root=sys_root, audio_bdfs=audio_bdfs or None)
     lock_set = sorted({d for plan in plans for d in plan} | set(bdfs))
     companions: Dict[str, List[str]] = {}
@@ -3630,6 +3803,7 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
                      "--with-companions; request one function per slot (host phase: nothing was locked or unbound)")
     elif audio_bdfs:  # --pass-audio alone attaches only the HDA function, not the other same-slot functions
         companions = {b: [a] for b, a in audio_bdfs.items()}
+    pass_audio_effective = any(audio_siblings.get(b) in cs for b, cs in companions.items())
     pidfile = run_dir / "qemu.pid"
     rom_copy: Optional[Path] = None
     rom_sha256: Optional[str] = None
@@ -3682,7 +3856,7 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
             "modparams": args.modparams,
             "acpi_pr3": bool(args.acpi_pr3),
             "with_companions": bool(args.with_companions),
-            "pass_audio": bool(args.pass_audio),
+            "pass_audio": pass_audio_effective,  # what QEMU was actually given
             "rombar_off": bool(args.rombar_off or acpi_rom_copy),  # what QEMU was actually given
             "romfile": bool(args.romfile),  # the path stays out of the compared configuration; the bytes are hashed
             "romfile_sha256": rom_sha256,  # hash of the private copy QEMU was given
@@ -3754,7 +3928,7 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
             flag=flag, on_start=_guest_started)
         elapsed_ms = round((time.monotonic() - t0) * 1000.0, 1)
         run_rc = None
-        for line in out.splitlines():
+        for line in serial_lines(out):
             s_ = line.strip()
             if "NV_RS_VFIO_RUN_END rc=" in s_:
                 tail = s_.split("NV_RS_VFIO_RUN_END rc=", 1)[1].split()  # empty when the stream was cut at "rc="
@@ -3762,7 +3936,8 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
                     run_rc = int(tail[0]) if tail else None
                 except ValueError:
                     pass
-        summaries = parse_suite_summaries(out)
+        rejected_suites: List[int] = []
+        summaries = parse_suite_summaries(out, rejected=rejected_suites)
         clean_unload = check_clean_unload(out, args.driver)
         rmmod_ok = "NV_RS_VFIO_RMMOD_OK" in out
         booted = "NV_RS_VFIO_BOOT_OK" in out
@@ -3794,6 +3969,7 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
             "rmmod_ok": rmmod_ok,
             "clean_unload": clean_unload,
             "suite_result": summaries[-1] if summaries else None,
+            "rejected_suites": rejected_suites,
             "log_sha256": log_digest.hexdigest(),
             "tree_unchanged": tree_unchanged,
             "tree_after": tree_after,
@@ -3811,7 +3987,7 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
         HOST_STEP_FDS.clear()
         for fd in lock_fds:
             os.close(fd)
-    print(json.dumps(report, indent=2))
+    print(json.dumps(report, indent=2, allow_nan=False))
     return 0 if report["passed"] else 1
 
 

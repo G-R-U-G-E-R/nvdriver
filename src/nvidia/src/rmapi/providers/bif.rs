@@ -297,6 +297,83 @@ pub fn pex_counters(
     status::OK
 }
 
+/// `NV2080_CTRL_CMD_BUS_GET_PEX_UTIL_COUNTERS` (`0x20801819`) parameter size: the mask and seven `u32` counters.
+pub const PEX_UTIL_PARAMS: usize = 32;
+
+/// The register behind each mask bit and the factor of its value (`_nv017531rm`): the bytes sent and received, which
+/// the registers count in units of 1000 bytes, then five link state counters.
+const PEX_UTIL_COUNTERS: [(u32, u32); 7] = [
+    (0x88a48, 1000),
+    (0x88a4c, 1000),
+    (0x88a50, 1),
+    (0x88a54, 1),
+    (0x88a58, 1),
+    (0x88a60, 1),
+    (0x88a64, 1),
+];
+
+/// Bit 0 lets the seven counters run. The PMU firmware of stock 580.178.04 sets it, with the same code for GM107,
+/// GM20x, GP100, GP10x and GV100: read, set bit 0, write if the word changed. Stock RM never sets it.
+const PEX_UTIL_CONTROL: u32 = 0x88a44;
+const PEX_UTIL_RUN: u32 = 1;
+
+/// Lets the counters of [`pex_util_counters`] run, in place of the PMU firmware (stock divergence SD-139). Nothing is
+/// written when the register cannot be read: the control then answers NOT_SUPPORTED.
+pub fn start_pex_util_counters(
+    read32: impl FnOnce(u32) -> Result<u32, NvStatus>,
+    write32: impl FnOnce(u32, u32),
+) {
+    match read32(PEX_UTIL_CONTROL) {
+        Ok(word) if crate::gpu::bar0_poll::is_pri_fault_word(word) => {}
+        Ok(word) if word & PEX_UTIL_RUN == 0 => write32(PEX_UTIL_CONTROL, word | PEX_UTIL_RUN),
+        _ => {}
+    }
+}
+
+/// `0x20801819` (`_nv057451rm` -> `OBJBIF+0x3d8` `_nv017531rm`, the same function from GM107 to GV100): counter `b` for
+/// each set bit `b` of the mask at `params[0..4]`, and 0 for the others. Bits above 6 are ignored and the mask stays.
+/// Bit 31 of a register is not part of the count, and the byte counts wrap at 32 bits.
+///
+/// NVML reads one counter twice, 20 ms apart, and reports the difference.
+///
+/// A register that cannot be read (stock divergence SD-69) and counters that do not run (SD-139) give an error and
+/// leave `params` as sent.
+pub fn pex_util_counters(
+    mut read32: impl FnMut(u32) -> Result<u32, NvStatus>,
+    params: &mut [u8],
+) -> NvStatus {
+    if params.len() < PEX_UTIL_PARAMS {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    let mask = crate::le::idx::u32(params, 0);
+    let mut read = |register| match read32(register) {
+        Ok(word) if crate::gpu::bar0_poll::is_pri_fault_word(word) => Err(status::NOT_SUPPORTED),
+        result => result,
+    };
+    let mut counters = [0u32; PEX_UTIL_COUNTERS.len()];
+    if mask & 0x7f != 0 {
+        match read(PEX_UTIL_CONTROL) {
+            Ok(word) if word & PEX_UTIL_RUN != 0 => {}
+            Ok(_) => return status::NOT_SUPPORTED,
+            Err(status) => return status,
+        }
+    }
+    for (bit, (counter, (register, factor))) in
+        counters.iter_mut().zip(PEX_UTIL_COUNTERS).enumerate()
+    {
+        if mask & (1 << bit) != 0 {
+            *counter = match read(register) {
+                Ok(word) => (word & 0x7fff_ffff).wrapping_mul(factor),
+                Err(status) => return status,
+            };
+        }
+    }
+    for (index, counter) in counters.into_iter().enumerate() {
+        put_u32(params, 4 + 4 * index, counter);
+    }
+    status::OK
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -717,5 +794,114 @@ mod tests {
             status::INVALID_PARAM_STRUCT
         );
         assert_eq!(reads, 0);
+    }
+
+    /// Mask, register contents and reply, with the counters running (`0x88a44` reads 1). All replies come from
+    /// stock 580.178.04, whose `0x20801819` was run offline for GM107, GP102 and GV100 with these register
+    /// values; the three chips give the same words.
+    #[test]
+    fn the_utilisation_counters_are_the_ones_of_the_stock_control() {
+        const REGISTERS: [(u32, u32); 7] = [
+            (0x88a48, 0x0008_901f),
+            (0x88a4c, 0x0013_2a1e),
+            (0x88a50, 0x1111_1111),
+            (0x88a54, 0x9222_2222),
+            (0x88a58, 0x3333_3333),
+            (0x88a60, 0xc444_4444),
+            (0x88a64, 0x5555_5555),
+        ];
+        const ALL: [u32; 7] = [
+            0x2172_f918,
+            0x4adc_8530,
+            0x1111_1111,
+            0x1222_2222,
+            0x3333_3333,
+            0x4444_4444,
+            0x5555_5555,
+        ];
+        let ask = |mask: u32, value: &dyn Fn(usize) -> u32| {
+            let mut params = [0xa5u8; PEX_UTIL_PARAMS];
+            put_u32(&mut params, 0, mask);
+            let mut order = ReadLog::new();
+            let read = |register| {
+                order.push(register);
+                Ok(match REGISTERS.iter().position(|r| r.0 == register) {
+                    Some(index) => value(index),
+                    None => 1,
+                })
+            };
+            assert_eq!(pex_util_counters(read, &mut params), status::OK);
+            assert_eq!(crate::le::idx::u32(&params, 0), mask);
+            let reply: [u32; 7] = core::array::from_fn(|i| crate::le::idx::u32(&params, 4 + 4 * i));
+            (reply, order)
+        };
+        let recorded = |index: usize| REGISTERS[index].1;
+        for mask in [0x7f, u32::MAX] {
+            let (reply, order) = ask(mask, &recorded);
+            assert_eq!(reply, ALL);
+            assert_eq!(order.as_slice()[0], 0x88a44);
+            assert_eq!(order.as_slice()[1..], REGISTERS.map(|r| r.0));
+        }
+        // one bit reads one counter, and clears the other fields
+        for bit in 0..7 {
+            let (reply, order) = ask(1 << bit, &recorded);
+            let mut only = [0; 7];
+            only[bit] = ALL[bit];
+            assert_eq!(reply, only);
+            assert_eq!(order.as_slice(), [0x88a44, REGISTERS[bit].0]);
+        }
+        // no counter: mask 0, and a bit without a counter
+        for mask in [0, 0x80] {
+            let (reply, order) = ask(mask, &recorded);
+            assert_eq!(reply, [0; 7]);
+            assert!(order.as_slice().is_empty());
+        }
+        // register, bytes, link state count: bit 31 is dropped and the bytes wrap
+        for (word, bytes, count) in [
+            (1, 0x3e8, 1),
+            (0x8000_0001, 0x3e8, 1),
+            (0x0041_8937, 0xffff_fed8, 0x0041_8937),
+            (0x0041_8938, 0x2c0, 0x0041_8938),
+            (0x7fff_ffff, 0xffff_fc18, 0x7fff_ffff),
+            (0x8000_0000, 0, 0),
+        ] {
+            let (reply, _) = ask(7, &|_| word);
+            assert_eq!(reply, [bytes, bytes, count, 0, 0, 0, 0], "{word:#x}");
+        }
+    }
+
+    #[test]
+    fn a_utilisation_counter_that_cannot_be_read_is_an_error() {
+        const FAULT: Result<u32, NvStatus> = Ok(0xbadf_5041);
+        const FAILED: Result<u32, NvStatus> = Err(status::INVALID_STATE);
+        start_pex_util_counters(|_| FAILED, |_, _| panic!("a failed read writes nothing"));
+        for (control, second, expected) in [
+            (Ok(1), Ok(u32::MAX), status::NOT_SUPPORTED),
+            (Ok(1), FAULT, status::NOT_SUPPORTED),
+            (Ok(1), FAILED, status::INVALID_STATE),
+            // the counters do not run, or that cannot be read
+            (Ok(0), Ok(5), status::NOT_SUPPORTED),
+            (Ok(0xfe), Ok(5), status::NOT_SUPPORTED),
+            (FAULT, Ok(5), status::NOT_SUPPORTED),
+            (FAILED, Ok(5), status::INVALID_STATE),
+        ] {
+            let mut params = [0xa5u8; PEX_UTIL_PARAMS];
+            put_u32(&mut params, 0, 3);
+            let sent = params;
+            let read = |register| match register {
+                0x88a44 => control,
+                0x88a48 => Ok(5),
+                _ => second,
+            };
+            assert_eq!(pex_util_counters(read, &mut params), expected);
+            assert_eq!(params, sent, "a refusal writes nothing");
+        }
+        let mut short = [0xa5u8; PEX_UTIL_PARAMS - 1];
+        let read = |_| panic!("a short block reads nothing");
+        assert_eq!(
+            pex_util_counters(read, &mut short),
+            status::INVALID_PARAM_STRUCT
+        );
+        assert_eq!(short, [0xa5u8; PEX_UTIL_PARAMS - 1]);
     }
 }

@@ -249,7 +249,7 @@ fn native_bodies_only_on_unchanged_blocks() {
     // and, as the v1 form (both flags 0x10518, no ROUTE_TO_PHYSICAL), the kernel side's own control
     assert!(abi::native_body_applies(Abi::Gmc, 0x2080_183c, 28));
     // GET_GPU_FABRIC_PROBE_INFO (0x2080_01a3, flags 0x118, CPU-RM local): grew 56 -> 320 bytes in 615/620/621,
-    // with `NvU8 state` at offset 0 (`0 = UNSUPPORTED`), so nvdriver's zero-and-OK body matches both layouts
+    // with `NvU8 state` at offset 0 (`0 = UNSUPPORTED`), so nvdriver's body (`state` only) matches both layouts
     assert!(abi::native_body_applies(Abi::Gmc, 0x2080_01a3, 320));
     assert!(!abi::native_body_applies(Abi::Gmc, 0x2080_01a3, 56));
     // the 580 interface is not affected
@@ -496,10 +496,14 @@ fn gpu_id_info_mobile_flag_of_a_gsp_gpu() {
 
 #[test]
 fn profile_620_and_621_control_diffs_and_guards() {
-    use crate::profile::{self, v620_85_02, v621_73_03};
+    use crate::profile::{self, v620_73_04, v620_85_02, v621_73_03};
     use crate::rmapi::cache::ControlCache;
 
-    for prof in [&v620_85_02::PROFILE, &v621_73_03::PROFILE] {
+    for prof in [
+        &v620_73_04::PROFILE,
+        &v620_85_02::PROFILE,
+        &v621_73_03::PROFILE,
+    ] {
         assert_eq!(prof.open_items, 0, "{}", prof.version);
         assert!(prof.major() >= 620, "{}", prof.version);
         profile::set_thread_override(Some(Some(prof)));
@@ -529,6 +533,8 @@ fn profile_620_and_621_control_diffs_and_guards() {
             (0x2080_1112, 0x5c040, 3468),
             (0x2080_3001, 0x10118, 64),
             (0x2080_3002, 0x10108, 27704),
+            (0x2080_3050, 0x100_0048, 57400),
+            (0x2080_3051, 0x100_0044, 56),
             (0x2080_3083, 0x100_0048, 40),
         ] {
             let m = control_info_in(Abi::Gmc, cmd).unwrap();

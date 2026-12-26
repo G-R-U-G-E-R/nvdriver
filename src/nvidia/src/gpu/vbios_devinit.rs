@@ -40,14 +40,45 @@ impl PascalDevinitChip {
         }
     }
 
+    /// Map a legacy [`ChipId`](crate::gpu::legacy_hal::chip::ChipId) that uses the Pascal PMU
+    /// Devinit cold-POST path (`GP102`–`GP108`).
+    pub const fn from_chip_id(chip: crate::gpu::legacy_hal::chip::ChipId) -> Option<Self> {
+        use crate::gpu::legacy_hal::chip::ChipId;
+        match chip {
+            ChipId::Gp102 => Some(Self::Gp102),
+            ChipId::Gp104 => Some(Self::Gp104),
+            ChipId::Gp106 => Some(Self::Gp106),
+            ChipId::Gp107 => Some(Self::Gp107),
+            ChipId::Gp108 => Some(Self::Gp108),
+            _ => None,
+        }
+    }
+
     pub const fn uses_gp107_sequence(self) -> bool {
         matches!(self, Self::Gp107 | Self::Gp108)
     }
 
+    /// Single mapping from bare-metal-verified PCI device IDs to their expected Pascal
+    /// `PMC_BOOT_0` architecture for default PMU cold POST:
+    /// GTX 1080 Ti (`0x1b06`, GP102), GTX 1070 (`0x1b81`, GP104), Tesla P4 (`0x1bb3`, GP104),
+    /// and Quadro P400 (`0x1cb3`, GP107).
+    pub const fn verified_chip_for_device(device: u16) -> Option<Self> {
+        match device {
+            0x1b06 => Some(Self::Gp102),
+            0x1b81 | 0x1bb3 => Some(Self::Gp104),
+            0x1cb3 => Some(Self::Gp107),
+            _ => None,
+        }
+    }
+
+    pub const fn is_verified_device(device: u16) -> bool {
+        Self::verified_chip_for_device(device).is_some()
+    }
+
     pub const fn matches_verified_device(self, device: u16) -> bool {
         matches!(
-            (device, self),
-            (0x1b81 | 0x1bb3, Self::Gp104) | (0x1cb3, Self::Gp107)
+            Self::verified_chip_for_device(device),
+            Some(expected) if expected as u8 == self as u8
         )
     }
 }
@@ -56,16 +87,22 @@ impl PascalDevinitChip {
 /// index in stock's device-name table). #545 reports a cold GTX 1080 failing on the legacy path.
 pub const GTX_1080_DEVICES: [u16; 3] = [0x1b80, 0x1ba0, 0x1be0];
 
-/// Whether the selected unverified Pascal cold-POST path admits this device and identity.
+/// Whether the Pascal PMU cold-POST path admits this device and live `PMC_BOOT_0` identity.
+/// Verified boards run by default; unverified GP102/GP104/GP106/GP107/GP108 boards (including
+/// Tesla P40 `0x1b38`) require `pascal_cold_post_unverified=1`; GTX 1080 stays refused.
 pub const fn cold_post_admitted(
     device: u16,
     chip: PascalDevinitChip,
     allow_unverified: bool,
 ) -> bool {
-    if is_gtx_1080(device) || matches!(chip, PascalDevinitChip::Gp102) {
+    if is_gtx_1080(device) {
         return false;
     }
-    chip.matches_verified_device(device) || allow_unverified
+    if PascalDevinitChip::is_verified_device(device) {
+        chip.matches_verified_device(device)
+    } else {
+        allow_unverified
+    }
 }
 
 pub const fn is_gtx_1080(device: u16) -> bool {
@@ -77,6 +114,8 @@ pub const REG_DEVINIT_COMPLETED: u32 = 0x2_240c;
 pub const DEVINIT_COMPLETED_BIT: u32 = 1 << 1;
 /// Image type passed to `_nv052043rm` by `_nv000286rm`.
 pub const PMU_IMAGE_TYPE_DEVINIT: u32 = 0xb;
+/// Image type passed to `_nv052043rm` by `_nv060122rm` (26cbe2).
+pub const PMU_IMAGE_TYPE_PREOS: u32 = 0xc;
 /// Maximum DMA buffer size checked by `_nv000288rm` (`< 0x10000`).
 pub const MAX_DEVINIT_DMA_BYTES: usize = 0x10000;
 /// Minimum PROM prefix covering image 0 + UEFI image 1 + image 2 Devinit ucode.
@@ -101,6 +140,8 @@ pub enum Error {
 pub struct DevinitImage {
     /// Physical offset in the raw PROM image where `FALCON_UCODE_DESC_V1` payload begins.
     pub ucode_rom_offset: usize,
+    /// Virtual entry point. `_nv000286rm` sends 0 for Devinit instead (2ab212).
+    pub entry: u32,
     pub imem_phys_base: u32,
     pub imem_load_size: u32,
     pub imem_virt_base: u32,
@@ -312,10 +353,25 @@ pub fn parse_devinit_from_acpi_rom(rom: &[u8]) -> Result<DevinitImage, Error> {
     parse_devinit_from_rom_impl(rom, true)
 }
 
-fn parse_devinit_from_rom_impl(rom: &[u8], honor_npde: bool) -> Result<DevinitImage, Error> {
+/// Parses the ROM's PreOS image, which runs the board while no driver does: application 1, target 1 (`_nv037435rm`
+/// 263903-26394d, `_nv060132rm`). It has no tables and no scripts (`_nv060141rm`). `None`: the ROM lists none.
+pub fn parse_preos_from_rom(rom: &[u8]) -> Result<Option<DevinitImage>, Error> {
+    let Some((desc_off, ..)) = find_pmu_ucode(rom, false, 1)? else {
+        return Ok(None);
+    };
+    read_pmu_ucode(rom, desc_off).map(|(image, _)| Some(image))
+}
+
+/// Finds `app` for target 1 in the ROM's PMU table. Returns where its descriptor is, for `read_pmu_ucode`, and the
+/// map for `logical_to_rom`. The image is not returned: moving one around becomes a `memcpy` call in the kernel object.
+fn find_pmu_ucode(
+    rom: &[u8],
+    honor_npde: bool,
+    app: u8,
+) -> Result<Option<(usize, usize, usize)>, Error> {
     let bit_pos = rom
         .windows(6)
-        .position(|w| w == b"\xff\xb8BIT\x00")
+        .position(|w| crate::le::idx::eq(w, b"\xff\xb8BIT\x00"))
         .ok_or(Error::NoBitHeader)?;
     let hdr_sz = *rom.get(bit_pos + 8).ok_or(Error::Truncated)? as usize;
     let tok_sz = *rom.get(bit_pos + 9).ok_or(Error::Truncated)? as usize;
@@ -353,8 +409,11 @@ fn parse_devinit_from_rom_impl(rom: &[u8], honor_npde: bool) -> Result<DevinitIm
     if tbl_ver != 1 || tbl_hs < 6 || tbl_es < 6 || tbl_ec == 0 {
         return Err(Error::NoPmuLookupTable);
     }
-    let mut devinit_desc_off = None;
-    for i in 0..tbl_ec {
+    let mut found = None;
+    // As in stock: a row past the ROM's end is skipped (2622ae), an unreadable image fails (263958), the last counts.
+    // Rows of other applications are not checked, and bad sizes are refused (stock divergence SD-151).
+    let rows = (rom.len() + tbl_es).saturating_sub(tbl_off + tbl_hs + 6) / tbl_es;
+    for i in 0..tbl_ec.min(rows) {
         let eoff = i
             .checked_mul(tbl_es)
             .and_then(|d| tbl_off.checked_add(tbl_hs)?.checked_add(d))
@@ -364,16 +423,22 @@ fn parse_devinit_from_rom_impl(rom: &[u8], honor_npde: bool) -> Result<DevinitIm
             .get(eoff.checked_add(1).ok_or(Error::Truncated)?)
             .ok_or(Error::Truncated)?;
         let data_off = rd32(rom, eoff.checked_add(2).ok_or(Error::Truncated)?)? as usize;
-        if app_id == 4 && tgt_id == 1 {
-            devinit_desc_off = Some(logical_to_rom(data_off, img0_len, uefi_skip));
-            break;
+        if app_id == app && tgt_id == 1 {
+            let desc_off = logical_to_rom(data_off, img0_len, uefi_skip);
+            read_pmu_ucode(rom, desc_off)?;
+            found = Some((desc_off, img0_len, uefi_skip));
         }
     }
-    let desc_off = devinit_desc_off.ok_or(Error::NoDevinitEntry)?;
+    Ok(found)
+}
+
+/// The image behind one row of the PMU table, with empty tables and scripts, and its interface offset.
+fn read_pmu_ucode(rom: &[u8], desc_off: usize) -> Result<(DevinitImage, u32), Error> {
     let stored_sz = rd32(rom, desc_off)?;
     if stored_sz == 0 || (stored_sz & 1) != 0 {
         return Err(Error::BadUcodeDesc);
     }
+    let entry = rd32(rom, desc_off.checked_add(0x08).ok_or(Error::Truncated)?)?;
     let interface_off = rd32(rom, desc_off.checked_add(0x0c).ok_or(Error::Truncated)?)?;
     let imem_phys_base = rd32(rom, desc_off.checked_add(0x10).ok_or(Error::Truncated)?)?;
     let imem_load_size = rd32(rom, desc_off.checked_add(0x14).ok_or(Error::Truncated)?)?;
@@ -397,6 +462,40 @@ fn parse_devinit_from_rom_impl(rom: &[u8], honor_npde: bool) -> Result<DevinitIm
     if ucode_end > rom.len() || imem_rom_end > rom.len() || dmem_rom_end > rom.len() {
         return Err(Error::Truncated);
     }
+    Ok((
+        DevinitImage {
+            ucode_rom_offset,
+            entry,
+            imem_phys_base,
+            imem_load_size,
+            imem_virt_base,
+            imem_sec_base,
+            imem_sec_size,
+            dmem_offset,
+            dmem_phys_base,
+            dmem_load_size,
+            boot_status_dmem_off: None,
+            tables_dmem_off: 0,
+            tables_rom_off: 0,
+            tables_size: 0,
+            scripts_dmem_off: 0,
+            scripts_rom_off: 0,
+            scripts_size: 0,
+        },
+        interface_off,
+    ))
+}
+
+fn parse_devinit_from_rom_impl(rom: &[u8], honor_npde: bool) -> Result<DevinitImage, Error> {
+    let (desc_off, img0_len, uefi_skip) =
+        find_pmu_ucode(rom, honor_npde, 4)?.ok_or(Error::NoDevinitEntry)?;
+    let (image, interface_off) = read_pmu_ucode(rom, desc_off)?;
+    let DevinitImage {
+        ucode_rom_offset,
+        dmem_offset,
+        dmem_phys_base,
+        ..
+    } = image;
     let iface_delta = interface_off
         .checked_sub(dmem_phys_base)
         .ok_or(Error::NoAppInterface)?;
@@ -467,15 +566,6 @@ fn parse_devinit_from_rom_impl(rom: &[u8], honor_npde: bool) -> Result<DevinitIm
         return Err(Error::Truncated);
     }
     Ok(DevinitImage {
-        ucode_rom_offset,
-        imem_phys_base,
-        imem_load_size,
-        imem_virt_base,
-        imem_sec_base,
-        imem_sec_size,
-        dmem_offset,
-        dmem_phys_base,
-        dmem_load_size,
         boot_status_dmem_off,
         tables_dmem_off,
         tables_rom_off,
@@ -483,6 +573,7 @@ fn parse_devinit_from_rom_impl(rom: &[u8], honor_npde: bool) -> Result<DevinitIm
         scripts_dmem_off,
         scripts_rom_off,
         scripts_size,
+        ..image
     })
 }
 
@@ -734,6 +825,14 @@ pub fn build_pmu_bl_desc(packed: &PackedDevinit, code_dma: u64, data_dma: u64) -
     desc
 }
 
+/// The descriptor `_nv060122rm` builds for the PreOS image (26cb76-26cbd7):
+/// the devinit one, with the image's own entry point instead of zero.
+pub fn build_preos_desc(packed: &PackedDevinit, entry: u32, code: u64, data: u64) -> [u8; 0x54] {
+    let mut desc = build_pmu_bl_desc(packed, code, data);
+    crate::le::set::u32(&mut desc, 0x3c, entry);
+    desc
+}
+
 // ---------------------------------------------------------------------------
 // InfoROM Parser Suite (`_nv036917rm`, `_nv037381rm`, `_nv013828rm`,
 // `_nv013819rm`, `_nv013760rm`, `_nv037086rm`, `_nv037346rm`, `_nv037098rm`,
@@ -792,7 +891,7 @@ pub struct InfoRomOem {
     pub payload_len: u16,
 }
 
-/// Decoded InfoROM `ECC` object (v3 / v5 / v6 aggregate SBE/DBE counts).
+/// Decoded InfoROM `ECC` object (v3 / v4.1 / v5 / v6 aggregate SBE/DBE counts).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct InfoRomEcc {
     pub header: InfoRomObjectHeader,
@@ -1116,9 +1215,9 @@ pub fn parse_inforom_header(raw: &[u8]) -> Result<InfoRomObjectHeader, NvStatus>
 /// Parses an InfoROM `ROM` / `RFR` / `ROX` root directory object (`_nv013760rm`).
 pub fn parse_inforom_directory(raw: &[u8]) -> Result<InfoRomDirectory, NvStatus> {
     let header = parse_inforom_header(raw)?;
-    if &header.object_type != b"ROM"
-        && &header.object_type != b"RFR"
-        && &header.object_type != b"ROX"
+    if !crate::le::idx::eq(&header.object_type, b"ROM")
+        && !crate::le::idx::eq(&header.object_type, b"RFR")
+        && !crate::le::idx::eq(&header.object_type, b"ROX")
     {
         return Err(NvStatus(0x25));
     }
@@ -1178,7 +1277,7 @@ pub fn parse_inforom_img(raw: &[u8]) -> Result<InfoRomImg, NvStatus> {
 /// Parses an InfoROM `OBD` board info object (`"3s2bwbd116b"` 128B or `"3s2bwbd111b3d89b"` 224B).
 pub fn parse_inforom_obd(raw: &[u8]) -> Result<InfoRomObd, NvStatus> {
     let header = parse_inforom_header(raw)?;
-    if &header.object_type != b"OBD" || header.size < 128 {
+    if !crate::le::idx::eq(&header.object_type, b"OBD") || header.size < 128 {
         return Err(NvStatus(0x25));
     }
     let build_date = u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]);
@@ -1212,16 +1311,35 @@ pub fn parse_inforom_oem(raw: &[u8]) -> Result<InfoRomOem, NvStatus> {
     })
 }
 
-/// Parses an InfoROM `ECC` object (v3 / v5 / v6 aggregate SBE/DBE counts).
+/// Parses an InfoROM `ECC` object (v3 / v4.1 / v5 / v6 aggregate SBE/DBE counts).
+///
+/// For `v4.1` (`_nv037406rm` `"3s2bwb2d..."`, `_nv037265rm`), each of the 16 FB
+/// partitions at packed `raw[0x10 + p*20..]` holds 4 `(u32 sbe, u8 dbe)` pairs
+/// (`ltc[0], ltc[1], subp[0], subp[1]`).
 pub fn parse_inforom_ecc(raw: &[u8]) -> Result<InfoRomEcc, NvStatus> {
     let header = parse_inforom_header(raw)?;
-    if &header.object_type != b"ECC" || header.size < 24 {
+    if !crate::le::idx::eq(&header.object_type, b"ECC") || header.size < 24 {
         return Err(NvStatus(0x25));
     }
     let (sbe_total, dbe_total) = match header.version {
         3 => {
             let sbe = u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]) as u64;
             let dbe = u32::from_le_bytes([raw[12], raw[13], raw[14], raw[15]]) as u64;
+            (sbe, dbe)
+        }
+        4 if header.subversion == 1 => {
+            let mut sbe = 0u64;
+            let mut dbe = 0u64;
+            if !for_each_inforom_ecc_v41_partition(&header, raw, |_, entry| {
+                sbe = sbe
+                    .saturating_add(u64::from(entry[4]))
+                    .saturating_add(u64::from(entry[6]));
+                dbe = dbe
+                    .saturating_add(u64::from(entry[5]))
+                    .saturating_add(u64::from(entry[7]));
+            }) {
+                return Err(NvStatus(0x25));
+            }
             (sbe, dbe)
         }
         5 | 6 => {
@@ -1242,10 +1360,75 @@ pub fn parse_inforom_ecc(raw: &[u8]) -> Result<InfoRomEcc, NvStatus> {
     })
 }
 
+#[inline]
+fn decode_inforom_ecc_v41_partition(raw: &[u8], b: usize) -> [u32; 8] {
+    [
+        crate::le::idx::u32(raw, b),
+        u32::from(raw[b + 4]),
+        crate::le::idx::u32(raw, b + 5),
+        u32::from(raw[b + 9]),
+        crate::le::idx::u32(raw, b + 10),
+        u32::from(raw[b + 14]),
+        crate::le::idx::u32(raw, b + 15),
+        u32::from(raw[b + 19]),
+    ]
+}
+
+#[inline]
+fn for_each_inforom_ecc_v41_partition(
+    header: &InfoRomObjectHeader,
+    raw: &[u8],
+    mut visit: impl FnMut(usize, [u32; 8]),
+) -> bool {
+    const NEEDED: usize = 0x10 + 16 * 20;
+    if !crate::le::idx::eq(&header.object_type, b"ECC")
+        || header.version != 4
+        || header.subversion != 1
+        || header.size < NEEDED as u16
+        || raw.len() < NEEDED
+    {
+        return false;
+    }
+    let mut p = 0usize;
+    while p < 16 {
+        visit(p, decode_inforom_ecc_v41_partition(raw, 0x10 + p * 20));
+        p += 1;
+    }
+    true
+}
+
+/// Decodes InfoROM `ECC` v4.1 per-partition counters into `out` in place (`0` kernel stack,
+/// no `memcpy`/`memset`), matching `_nv037406rm` + `_nv037265rm`.
+/// Each `[u32; 8]` partition holds `[ltc0_sbe, ltc0_dbe, ltc1_sbe, ltc1_dbe, fb0_sbe, fb0_dbe, fb1_sbe, fb1_dbe]`.
+/// Set `verify_checksum = false` when decoding an object already verified at the JFFS block level.
+#[inline(never)]
+pub fn parse_inforom_ecc_v41_into_with_checksum(
+    raw: &[u8],
+    verify_checksum: bool,
+    out: &mut [[u32; 8]; 16],
+) -> bool {
+    let Ok(header) = parse_inforom_header_with_checksum(raw, verify_checksum) else {
+        return false;
+    };
+    for_each_inforom_ecc_v41_partition(&header, raw, |p, entry| {
+        let mut k = 0usize;
+        while k < 8 {
+            out[p][k] = entry[k];
+            k += 1;
+        }
+    })
+}
+
+/// Decodes InfoROM `ECC` v4.1 per-partition counters into `out` in place, verifying the
+/// inner object checksum (`inforom_verify_checksum`).
+pub fn parse_inforom_ecc_v41_into(raw: &[u8], out: &mut [[u32; 8]; 16]) -> bool {
+    parse_inforom_ecc_v41_into_with_checksum(raw, true, out)
+}
+
 /// Parses an InfoROM `RRL` row-remapper log object (`_nv037182rm` / `_nv037183rm`).
 pub fn parse_inforom_rrl(raw: &[u8]) -> Result<InfoRomRrl, NvStatus> {
     let header = parse_inforom_header(raw)?;
-    if &header.object_type != b"RRL" || header.size < 20 {
+    if !crate::le::idx::eq(&header.object_type, b"RRL") || header.size < 20 {
         return Err(NvStatus(0x25));
     }
     let flags = u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]);
@@ -1440,7 +1623,7 @@ pub fn parse_inforom_pbl(raw: &[u8]) -> Result<InfoRomPbl, NvStatus> {
 /// Parses an InfoROM `PWR` power/TGP limits object.
 pub fn parse_inforom_pwr(raw: &[u8]) -> Result<InfoRomPwr, NvStatus> {
     let header = parse_inforom_header(raw)?;
-    if &header.object_type != b"PWR" || header.size < 20 {
+    if !crate::le::idx::eq(&header.object_type, b"PWR") || header.size < 20 {
         return Err(NvStatus(0x25));
     }
     Ok(InfoRomPwr {
@@ -1453,10 +1636,15 @@ pub fn parse_inforom_pwr(raw: &[u8]) -> Result<InfoRomPwr, NvStatus> {
 
 /// Parses an InfoROM `SEN` / `EEN` / `DEN` object (`"3s2bwb26d"`, 112 bytes, `_nv037353rm`).
 pub fn parse_inforom_sen(raw: &[u8]) -> Result<InfoRomSen, NvStatus> {
-    let header = parse_inforom_header(raw)?;
-    if (&header.object_type != b"SEN"
-        && &header.object_type != b"EEN"
-        && &header.object_type != b"DEN")
+    parse_inforom_sen_with_checksum(raw, true)
+}
+
+/// [`parse_inforom_sen`] with the checksum check optional, as in [`parse_inforom_header_with_checksum`].
+pub fn parse_inforom_sen_with_checksum(raw: &[u8], verify: bool) -> Result<InfoRomSen, NvStatus> {
+    let header = parse_inforom_header_with_checksum(raw, verify)?;
+    if (!crate::le::idx::eq(&header.object_type, b"SEN")
+        && !crate::le::idx::eq(&header.object_type, b"EEN")
+        && !crate::le::idx::eq(&header.object_type, b"DEN"))
         || header.size != 112
     {
         return Err(NvStatus(0x25));
@@ -1481,7 +1669,7 @@ pub fn parse_inforom_sen(raw: &[u8]) -> Result<InfoRomSen, NvStatus> {
 /// Parses an InfoROM `GXI` GSP/InfoROM metadata object (`_nv037249rm`).
 pub fn parse_inforom_gxi(raw: &[u8]) -> Result<InfoRomGxi, NvStatus> {
     let header = parse_inforom_header(raw)?;
-    if &header.object_type != b"GXI" || header.size < 16 {
+    if !crate::le::idx::eq(&header.object_type, b"GXI") || header.size < 16 {
         return Err(NvStatus(0x25));
     }
     let activation_state = raw[8];
@@ -1584,21 +1772,51 @@ mod tests {
 
     #[test]
     fn verified_pascal_devices_keep_their_architecture_cross_checks() {
+        use crate::gpu::legacy_hal::chip::ChipId;
+
+        assert_eq!(
+            PascalDevinitChip::from_chip_id(ChipId::Gp102),
+            Some(PascalDevinitChip::Gp102)
+        );
+        assert_eq!(PascalDevinitChip::from_chip_id(ChipId::Gp100), None);
+        assert_eq!(PascalDevinitChip::from_chip_id(ChipId::Gm204), None);
+
+        assert!(PascalDevinitChip::is_verified_device(0x1b06));
+        assert!(PascalDevinitChip::is_verified_device(0x1b81));
+        assert!(PascalDevinitChip::is_verified_device(0x1bb3));
+        assert!(PascalDevinitChip::is_verified_device(0x1cb3));
+        assert!(!PascalDevinitChip::is_verified_device(0x1b38));
+
+        assert!(PascalDevinitChip::Gp102.matches_verified_device(0x1b06));
         assert!(PascalDevinitChip::Gp104.matches_verified_device(0x1b81));
         assert!(PascalDevinitChip::Gp104.matches_verified_device(0x1bb3));
         assert!(PascalDevinitChip::Gp107.matches_verified_device(0x1cb3));
+        assert!(!PascalDevinitChip::Gp102.matches_verified_device(0x1b38));
         assert!(!PascalDevinitChip::Gp102.matches_verified_device(0x1b81));
+        assert!(!PascalDevinitChip::Gp104.matches_verified_device(0x1b06));
         assert!(!PascalDevinitChip::Gp104.matches_verified_device(0x1cb3));
     }
 
     #[test]
-    fn unverified_cold_post_excludes_gp102_and_gtx_1080() {
-        for device in [0x1b06, 0x1b38, 0x1b07] {
-            assert!(!cold_post_admitted(device, PascalDevinitChip::Gp102, true));
+    fn cold_post_admission_gates_unverified_gp102_and_refuses_gtx_1080() {
+        // Verified GTX 1080 Ti (10de:1b06) runs by default on GP102.
+        assert!(cold_post_admitted(0x1b06, PascalDevinitChip::Gp102, false));
+        assert!(cold_post_admitted(0x1b06, PascalDevinitChip::Gp102, true));
+        // Unverified GP102 boards (e.g. Tesla P40 0x1b38, P102-100 0x1b07) stay opt-in.
+        for device in [0x1b38, 0x1b07] {
+            assert!(!cold_post_admitted(device, PascalDevinitChip::Gp102, false));
+            assert!(cold_post_admitted(device, PascalDevinitChip::Gp102, true));
         }
+        // GTX 1080 stays refused even with pascal_cold_post_unverified=1.
         for device in GTX_1080_DEVICES {
             assert!(!cold_post_admitted(device, PascalDevinitChip::Gp104, true));
         }
+        // Verified devices with a mismatched live PMC_BOOT_0 architecture stay refused even with opt-in.
+        assert!(!cold_post_admitted(0x1b81, PascalDevinitChip::Gp102, true));
+        assert!(!cold_post_admitted(0x1b81, PascalDevinitChip::Gp102, false));
+        assert!(!cold_post_admitted(0x1b06, PascalDevinitChip::Gp104, true));
+        assert!(!cold_post_admitted(0x1b06, PascalDevinitChip::Gp104, false));
+        assert!(!cold_post_admitted(0x1cb3, PascalDevinitChip::Gp104, true));
         assert!(cold_post_admitted(0x1b82, PascalDevinitChip::Gp104, true));
         assert!(!cold_post_admitted(0x1b82, PascalDevinitChip::Gp104, false));
         assert!(cold_post_admitted(0x1b81, PascalDevinitChip::Gp104, false));
@@ -1758,6 +1976,73 @@ mod tests {
             sha256(&data[..packed.data_buf_size as usize]),
             "b0d09ee425ea0ef634ba41c7809911677b7332a8900cdcf07a13d7e0f0cab39c"
         );
+    }
+
+    /// A ROM without expansion headers that lists `apps` as (app, target,
+    /// descriptor offset), with one descriptor at 0x200 and its code at 0x230.
+    fn rom_with_pmu_table(apps: &[(u8, u8, u32)]) -> std::vec::Vec<u8> {
+        let mut rom = vec![0u8; 0x600];
+        rom[0x40..0x46].copy_from_slice(b"\xff\xb8BIT\x00");
+        rom[0x48..0x4b].copy_from_slice(&[12, 6, 1]);
+        rom[0x4c..0x52].copy_from_slice(&[0x70, 2, 4, 0, 0x80, 0]);
+        rom[0x80..0x84].copy_from_slice(&0x100u32.to_le_bytes());
+        rom[0x100..0x104].copy_from_slice(&[1, 6, 6, apps.len() as u8]);
+        for (index, &(app, target, offset)) in apps.iter().enumerate() {
+            let at = 0x106 + index * 6;
+            rom[at..at + 2].copy_from_slice(&[app, target]);
+            rom[at + 2..at + 6].copy_from_slice(&offset.to_le_bytes());
+        }
+        // Size, uncompressed size, entry, interface, code (physical, size,
+        // virtual, secure start, secure size), data (offset, physical, size).
+        let (code, data) = ([0u32, 0x2f0, 0x100, 0x200, 0x1f0], [0x2f0, 0, 0xc0]);
+        let words = [&[0x3b0, 0x3b0, 0x1234, 0], &code[..], &data].concat();
+        for (at, word) in (0x200..).step_by(4).zip(words) {
+            rom[at..at + 4].copy_from_slice(&word.to_le_bytes());
+        }
+        rom[0x230..0x520].fill(0xc0);
+        rom[0x520..0x5e0].fill(0xda);
+        rom
+    }
+
+    #[test]
+    fn preos_image_is_app_1_target_1_with_its_own_entry() {
+        let rom = rom_with_pmu_table(&[(1, 0, 0x5f0), (4, 1, 0x5f0), (1, 1, 0x200)]);
+        let preos = parse_preos_from_rom(&rom).unwrap().unwrap();
+        assert_eq!((preos.ucode_rom_offset, preos.entry), (0x230, 0x1234));
+        // `_nv060141rm`: both buffers zeroed to 256 bytes, code and data only.
+        let (mut code, mut data) = (vec![0xa5; 0x400], vec![0xa5; 0x400]);
+        let packed = pack_devinit_buffers(&rom, &preos, &mut code, &mut data).unwrap();
+        assert_eq!((packed.code_buf_size, packed.data_buf_size), (0x300, 0x100));
+        let split = |b: &[u8], at: usize, byte| {
+            b[..at] == vec![byte; at] && b[at..] == vec![0; b.len() - at]
+        };
+        assert!(split(&code[..0x300], 0x2f0, 0xc0) && split(&data[..0x100], 0xc0, 0xda));
+        // `_nv060122rm`: words +20 to +48 of the descriptor.
+        let desc = build_preos_desc(&packed, preos.entry, 0x1_2345_6000, 0x2_3456_7000);
+        let mut expected = build_pmu_bl_desc(&packed, 0x1_2345_6000, 0x2_3456_7000);
+        let ranges = [0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0];
+        assert_eq!(expected[0x2c..0x40], ranges);
+        expected[0x3c..0x40].copy_from_slice(&0x1234u32.to_le_bytes());
+        assert_eq!(desc, expected);
+    }
+
+    #[test]
+    fn preos_lookup_tells_a_missing_image_from_a_bad_one() {
+        for apps in [&[(4, 1, 0x200)][..], &[(1, 0, 0x200)], &[(1, 2, 0x200)]] {
+            assert_eq!(parse_preos_from_rom(&rom_with_pmu_table(apps)), Ok(None));
+        }
+        let rom = rom_with_pmu_table(&[(1, 1, 0x200)]);
+        assert_eq!(parse_devinit_from_rom(&rom), Err(Error::NoDevinitEntry));
+        assert_eq!(parse_preos_from_rom(&rom[..0x5df]), Err(Error::Truncated));
+        assert_eq!(parse_preos_from_rom(&[0; 0x40]), Err(Error::NoBitHeader));
+        // Rows past the end of the ROM are skipped. Of several entries the last counts, but all must be readable.
+        let mut rom = rom_with_pmu_table(&[(1, 1, 0x1d0), (1, 1, 0x200)]);
+        rom.copy_within(0x200..0x230, 0x1d0);
+        rom[0x103] = 255;
+        let preos = parse_preos_from_rom(&rom).unwrap().unwrap();
+        assert_eq!(preos.ucode_rom_offset, 0x230);
+        rom[0x10a] = 1; // The first entry's offset, now 0x1_01d0.
+        assert_eq!(parse_preos_from_rom(&rom), Err(Error::Truncated));
     }
 
     #[test]
@@ -2018,6 +2303,7 @@ mod tests {
     fn pack_devinit_buffers_rejects_truncated_rom_slices_without_panicking() {
         let img = DevinitImage {
             ucode_rom_offset: 0x100,
+            entry: 0,
             imem_phys_base: 0,
             imem_load_size: 0x200,
             imem_virt_base: 0,
@@ -2223,5 +2509,27 @@ mod tests {
             assert_eq!(is_gpu_posted(&mut io), Ok(posted));
             assert_eq!(io.trace, [std::format!("r:2240c:{word:x}")]);
         }
+    }
+
+    #[test]
+    fn inforom_ecc_v41_parses_4032b_object_and_partitions() {
+        let mut ecc = std::vec![0u8; 4032];
+        // Partition 1 (`0x10 + 1*20`): ltc0=(5,1), ltc1=(0,0), fb0=(12,2), fb1=(3,0)
+        let p1 = 0x10 + 20;
+        ecc[p1..p1 + 4].copy_from_slice(&5u32.to_le_bytes());
+        ecc[p1 + 4] = 1;
+        ecc[p1 + 10..p1 + 14].copy_from_slice(&12u32.to_le_bytes());
+        ecc[p1 + 14] = 2;
+        ecc[p1 + 15..p1 + 19].copy_from_slice(&3u32.to_le_bytes());
+        finalize_inforom(&mut ecc, b"ECC", 4, 1);
+
+        let parsed = parse_inforom_ecc(&ecc).expect("v4.1 ECC object parses");
+        assert_eq!((parsed.header.version, parsed.header.subversion), (4, 1));
+        assert_eq!((parsed.sbe_total, parsed.dbe_total), (15, 2));
+
+        let mut parts = [[0u32; 8]; 16];
+        assert!(parse_inforom_ecc_v41_into(&ecc, &mut parts));
+        assert_eq!(parts[1], [5, 1, 0, 0, 12, 2, 3, 0]);
+        assert_eq!(parts[0], [0; 8]);
     }
 }

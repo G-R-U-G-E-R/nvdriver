@@ -279,7 +279,7 @@ pub fn build_ptes(
         )?;
         for (index, address) in addresses[..chunk].iter().enumerate() {
             let entry = &mut out[(done as usize + index) * entry_size..][..entry_size];
-            entry.fill(0);
+            crate::le::idx::zero(entry);
             entry[..8].copy_from_slice(&(template | (address >> 12) << 8).to_le_bytes());
         }
         done += chunk as u64;
@@ -365,7 +365,12 @@ pub mod info {
     pub const KIND: usize = 0x00;
     pub const SYSMEM: usize = 0x04;
     pub const EGM: usize = 0x05;
+    #[cfg(not(nv_rs_uvm_abi_620))]
     pub const DEVICE_DESCENDANT: usize = 0x06;
+    #[cfg(nv_rs_uvm_abi_620)]
+    pub const FABRICMEM: usize = 0x06;
+    #[cfg(nv_rs_uvm_abi_620)]
+    pub const DEVICE_DESCENDANT: usize = 0x07;
     pub const PAGE_SIZE: usize = 0x08;
     pub const CONTIGUOUS: usize = 0x10;
     pub const PHYSICAL_ADDRESS: usize = 0x18;
@@ -383,6 +388,10 @@ fn fill_memory_info(
     out.0[info::SIZE..info::SIZE + 8].copy_from_slice(&view.size.to_le_bytes());
     out.0[info::CONTIGUOUS] = u8::from(view.contiguous);
     out.0[info::EGM] = u8::from(view.egm);
+    #[cfg(nv_rs_uvm_abi_620)]
+    {
+        out.0[info::FABRICMEM] = 0;
+    }
     if view.contiguous {
         // The first address, encoded for the aperture (no change without a fabric).
         let mut address = [0u64; 1];

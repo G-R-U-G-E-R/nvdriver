@@ -161,7 +161,7 @@ fn address_space_info(
     // original leaves the rest of its block uninitialized; the data word is stored
     // whatever the status.
     let block = &mut scratch.fifo_info;
-    block.fill(0);
+    crate::le::idx::zero(block);
     block[..4].copy_from_slice(&1u32.to_le_bytes());
     block[4..8].copy_from_slice(&3u32.to_le_bytes());
     let result = api.control(client, subdevice.handle, 0x2080_1109, block)?;

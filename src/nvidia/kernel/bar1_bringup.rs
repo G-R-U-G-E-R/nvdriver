@@ -1441,6 +1441,9 @@ mod runtime_hold_tests {
         fn fixture_vram_disable();
         fn fixture_vram_window_value() -> u32;
         fn fixture_vram_word(physical: u64) -> u32;
+        fn fixture_tlb_config(fail: bool, busy: bool);
+        fn fixture_tlb_set_ack(ack: u32);
+        fn fixture_tlb_disable();
     }
 
     #[test]
@@ -1544,12 +1547,6 @@ mod runtime_hold_tests {
     #[test]
     fn runtime_bar1_mmio_refuses_rejected_invalidate_acknowledgements() {
         use crate::gpu::{GpuLease, ProbeInfo, nv_rs_gpu_prepare_owned, nv_rs_gpu_release_driver};
-
-        unsafe extern "C" {
-            fn fixture_tlb_config(fail: bool, busy: bool);
-            fn fixture_tlb_set_ack(ack: u32);
-            fn fixture_tlb_disable();
-        }
 
         unsafe extern "C" fn lock(_: *mut c_void) -> i32 {
             unsafe { fixture_fault_size_lock() }

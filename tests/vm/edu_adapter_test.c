@@ -20,6 +20,7 @@
 #include <asm/memtype.h>
 #endif
 #include "rmapi_node.h"
+#include "entry_gate.h"
 #include "pci_adapter.h"
 #include "dma_adapter.h"
 #include "irq_adapter.h"
@@ -29,6 +30,7 @@
 #include "system_memory_bridge.h"
 #include "rom_fw_test.h"
 #include "fault_word_test.h"
+#include "gp100_profile.h"
 #include "uvm_node.h"
 #include <linux/version.h>
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)
@@ -69,6 +71,7 @@ extern int vm_nano_timer(void *);
 extern int vm_os_event(void *);
 extern int vm_device_software(void *, struct nv_rs_pci *);
 extern int vm_first_open_cpu_state(void *);
+int vm_pci_power_usage(struct nv_rs_pci *pci);
 int vm_pci_power_usage(struct nv_rs_pci *pci)
 {
 #ifdef CONFIG_PM
@@ -84,6 +87,7 @@ extern int vm_nano_hold(void *,void *);
 extern int vm_nano_removed(void *);
 extern int vm_gpu_registry_probe(void *,struct nv_rs_gpu_key *,u32,u32,u32,u32,u64,u64);
 extern int vm_gpu_registry_removed(const struct nv_rs_gpu_key *);
+int vm_nano_call_irqoff(void *timer, int (*call)(void *));
 int vm_nano_call_irqoff(void *timer,int (*call)(void *))
 {
  unsigned long flags;int result;
@@ -125,13 +129,14 @@ static int remove_owner_thread(void *opaque)
  complete(&work->done);
  return 0;
 }
-static int open_fixture_node(const char *name)
+int open_fixture_node(const char *name)
 {
  struct file *file=filp_open(name,O_RDONLY,0);
  if (IS_ERR(file)) return PTR_ERR(file);
  filp_close(file,NULL);
  return 0;
 }
+int vm_verify_open_irq(struct nv_rs_pci *pci, u32 mode);
 int vm_verify_open_irq(struct nv_rs_pci *pci, u32 mode)
 {
  struct pci_dev *pdev=to_pci_dev(nv_rs_pci_device(pci));
@@ -312,6 +317,7 @@ static int probe(struct pci_dev*pdev,const struct pci_device_id*id)
  struct nv_rs_vm_fw_result fw;struct nv_rs_vm_fw_pending fw_pending;
  struct nv_rs_vm_fault_words fault_words;
  struct nv_rs_irq_ops ops={mask,unmask,top,thread};u8 data[64],result[64];u32 value;unsigned int i,mode;bool translated;struct iommu_domain *domain;(void)id;
+ if(vm_gp100){vm_gp100_profile(pdev);passed=true;return 0;}
  memset(&t,0,sizeof(t));init_completion(&t.interrupt);CHECK(!nv_rs_pci_open(pdev,&t.pci));
  CHECK(!nv_rs_pci_read32(t.pci,0,&value));CHECK((value&0xff)==0xed);
  CHECK(!nv_rs_pci_write32(t.pci,4,0x12345678));CHECK(!nv_rs_pci_read32(t.pci,4,&value));CHECK(value==~0x12345678U);
@@ -770,6 +776,18 @@ static int rmapi_pat_pool_check(u32 gpu_id)
  if(e)pr_err("NV_RS_VM_FAIL rmapi PAT pool WC reuse/scrub: %d\n",e);
  return e;
 }
+/* Writing 1 closes the entry gate and 0 opens it, so the user test sees what its calls do meanwhile. */
+static int entry_gate_set(const char *value,const struct kernel_param *kp)
+{
+ bool closed;int e=kstrtobool(value,&closed);
+ if(e)return e;
+ if(kp->mod->state!=MODULE_STATE_LIVE)return -ENODEV; /* given at load: start() has not made the gate yet */
+ if(closed)return nv_rs_gate_close(kp,1000);
+ nv_rs_gate_open(kp);
+ return 0;
+}
+static const struct kernel_param_ops entry_gate_ops={.set=entry_gate_set};
+module_param_cb(entry_gate_closed,&entry_gate_ops,NULL,0200);
 static int rmapi_start(void)
 {
  int e=nv_rs_rmapi_node_init();
@@ -793,6 +811,6 @@ static int rmapi_start(void)
  return 0;
 }
 static void rmapi_stop(void){if(!rmapi_gpu)return;nv_rs_rmapi_node_gpu_remove(rmapi_gpu);pci_dev_put(rmapi_gpu);rmapi_gpu=NULL;nv_rs_rmapi_node_exit();}
-static int __init start(void){int e=nv_rs_event_workqueue_init();if(e)return e;e=vm_software_manager_init();if(e){WARN_ON(vm_software_manager_shutdown());nv_rs_event_workqueue_destroy();return e;}e=pci_register_driver(&driver);if(e){WARN_ON(vm_software_manager_shutdown());nv_rs_event_workqueue_destroy();return e;}if(!passed){pci_unregister_driver(&driver);WARN_ON(vm_software_manager_shutdown());nv_rs_event_workqueue_destroy();return -ENODEV;}e=rmapi_start();if(e){pci_unregister_driver(&driver);WARN_ON(vm_software_manager_shutdown());nv_rs_event_workqueue_destroy();return e;}return 0;}
+static int __init start(void){int e=nv_rs_event_workqueue_init();if(e)return e;e=vm_software_manager_init();if(e){WARN_ON(vm_software_manager_shutdown());nv_rs_event_workqueue_destroy();return e;}e=pci_register_driver(&driver);if(e){WARN_ON(vm_software_manager_shutdown());nv_rs_event_workqueue_destroy();return e;}if(!passed){pci_unregister_driver(&driver);WARN_ON(vm_software_manager_shutdown());nv_rs_event_workqueue_destroy();return -ENODEV;}e=vm_gp100?0:rmapi_start();if(e){pci_unregister_driver(&driver);WARN_ON(vm_software_manager_shutdown());nv_rs_event_workqueue_destroy();return e;}return 0;}
 static void __exit stop(void){rmapi_stop();pci_unregister_driver(&driver);nv_rs_event_workqueue_destroy();WARN_ON(vm_software_manager_shutdown());}
 module_init(start);module_exit(stop);MODULE_LICENSE("Dual MIT/GPL");MODULE_DESCRIPTION("Guest-only PCI/DMA/IRQ adapter validation on QEMU EDU");

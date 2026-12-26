@@ -27,6 +27,19 @@ endif
 ifeq ($(shell grep -qs 'vma_start_write' $(NV_RS_MM_HEADERS) && echo y),y)
 ccflags-y += -DNV_RS_HAVE_VMA_START_WRITE
 endif
+# dev_pagemap_ops.page_free -> folio_free (6.19, stock conftest NV_PAGEMAP_OPS_HAS_FOLIO_FREE)
+ifeq ($(shell grep -qs 'folio_free' $(srctree)/include/linux/memremap.h && echo y),y)
+ccflags-y += -DNV_RS_PAGEMAP_OPS_HAS_FOLIO_FREE
+endif
+# page_pgmap() (6.14, stock conftest NV_PAGE_PGMAP_PRESENT; before it, page->pgmap)
+ifeq ($(shell grep -qs 'page_pgmap' $(srctree)/include/linux/mmzone.h && echo y),y)
+ccflags-y += -DNV_RS_HAVE_PAGE_PGMAP
+endif
+# zone_device_page_init(page, pgmap, order) (6.19, stock conftest NV_ZONE_DEVICE_PAGE_INIT_HAS_PGMAP_AND_ORDER_ARGS); the
+# pattern has no comma, which would end ifeq's first argument
+ifeq ($(shell grep -Eqs 'zone_device_page_init\(struct page \*page[^)]*struct dev_pagemap' $(srctree)/include/linux/memremap.h && echo y),y)
+ccflags-y += -DNV_RS_ZONE_DEVICE_PAGE_INIT_HAS_PGMAP
+endif
 # migrate_device_range() (6.1): part of stock UVM's UVM_IS_CONFIG_HMM() (conftest NV_MIGRATE_DEVICE_RANGE_PRESENT)
 ifeq ($(shell grep -qs 'migrate_device_range' $(srctree)/include/linux/migrate.h && echo y),y)
 ccflags-y += -DNV_RS_HAVE_MIGRATE_DEVICE_RANGE
@@ -34,6 +47,11 @@ endif
 # pin_user_pages() lost its `vmas` argument in 6.5 (stock conftest: NV_PIN_USER_PAGES_HAS_ARGS_VMAS)
 ifeq ($(shell grep -A2 'long pin_user_pages.unsigned long start' $(srctree)/include/linux/mm.h 2>/dev/null | grep -q 'vm_area_struct' && echo y),y)
 ccflags-y += -DNV_RS_PIN_USER_PAGES_HAS_VMAS
+endif
+
+# get_user_pages_remote() lost its `vmas` argument in 6.5 (stock conftest: get_user_pages_remote)
+ifeq ($(shell grep -A3 'long get_user_pages_remote.struct mm_struct .mm' $(srctree)/include/linux/mm.h 2>/dev/null | grep -q 'vm_area_struct' && echo y),y)
+ccflags-y += -DNV_RS_GUP_REMOTE_HAS_VMAS
 endif
 
 # pm_runtime_get_if_active() lost its ign_usage_count argument in 6.9 (Ubuntu 6.8 backports that)
@@ -105,6 +123,9 @@ ccflags-y += -DNV_RS_HAVE_DRM_CLIENTS_CLIENT_SETUP_H
 endif
 ifeq ($(shell test -f $(srctree)/include/drm/drm_client_setup.h && echo y),y)
 ccflags-y += -DNV_RS_HAVE_DRM_CLIENT_SETUP_H
+endif
+ifeq ($(shell test -f $(srctree)/include/drm/clients/drm_fbdev_helper.h && echo y),y)
+ccflags-y += -DNV_RS_HAVE_DRM_CLIENTS_FBDEV_HELPER_H
 endif
 ifeq ($(shell test -f $(srctree)/include/drm/drm_fbdev_ttm.h && echo y),y)
 ccflags-y += -DNV_RS_HAVE_DRM_FBDEV_TTM_H

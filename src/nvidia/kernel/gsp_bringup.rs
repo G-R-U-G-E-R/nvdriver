@@ -147,6 +147,10 @@ unsafe extern "C" {
     fn nv_rs_os_capable_admin() -> bool;
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_os_capable_nice() -> bool;
+    #[cfg(not(test))]
+    fn nv_rs_rmapi_node_lock();
+    #[cfg(not(test))]
+    fn nv_rs_rmapi_node_unlock();
 }
 
 /// Probes the ABI's GSP-RM releases with the configured `driver_version` tried first.
@@ -2132,6 +2136,7 @@ impl LiveGspSession {
     /// native opens cannot reuse an unvalidated firmware session.
     #[inline(never)]
     fn quarantine_skipped(&mut self) {
+        #[cfg(not(nv_rs_edu_guest))]
         let was_active = self.is_active();
         if let Some(dma) = self.dma.take() {
             dma.retire();
@@ -2187,7 +2192,7 @@ fn release_boot_dma(
 
 struct GspSessionPool {
     sessions: [LiveGspSession; MAX_GSP_SESSIONS],
-    #[cfg(not(nv_rs_edu_guest))]
+    #[cfg(all(not(test), not(nv_rs_edu_guest)))]
     access_bits_retry_cursor: usize,
 }
 
@@ -2195,7 +2200,7 @@ impl GspSessionPool {
     const fn new() -> Self {
         Self {
             sessions: [const { LiveGspSession::empty() }; MAX_GSP_SESSIONS],
-            #[cfg(not(nv_rs_edu_guest))]
+            #[cfg(all(not(test), not(nv_rs_edu_guest)))]
             access_bits_retry_cursor: 0,
         }
     }
@@ -2330,9 +2335,7 @@ pub(crate) struct NodeLockGuard;
 impl NodeLockGuard {
     #[inline]
     pub(crate) fn acquire() -> Self {
-        unsafe extern "C" {
-            fn nv_rs_rmapi_node_lock();
-        }
+        // SAFETY: `nv_rs_rmapi_node_lock` is provided by the C shim and paired with `Drop::drop`.
         unsafe { nv_rs_rmapi_node_lock() };
         Self
     }
@@ -2342,9 +2345,7 @@ impl NodeLockGuard {
 impl Drop for NodeLockGuard {
     #[inline]
     fn drop(&mut self) {
-        unsafe extern "C" {
-            fn nv_rs_rmapi_node_unlock();
-        }
+        // SAFETY: `self` was returned by `NodeLockGuard::acquire`, which holds the node lock.
         unsafe { nv_rs_rmapi_node_unlock() };
     }
 }
@@ -3203,6 +3204,11 @@ pub extern "C" fn nv_rs_gpu_pm_quarantine_state(gpu_id: u32) -> u32 {
     PM_QUARANTINE_NONE
 }
 
+/// Whether the GSP-RM of `gpu_id` ended without a confirmed stop: the GPU may still reach memory it was given.
+pub(crate) fn dma_quarantined(gpu_id: u32) -> bool {
+    nv_rs_gpu_pm_quarantine_state(gpu_id) != PM_QUARANTINE_NONE
+}
+
 /// Hook invoked on lost-GPU PM suspend after PCI Bus Master revocation when hardware teardown is
 /// skipped. Quarantines active GSP sessions and freezes in-progress GA10x boots until
 /// the boot owner reports whether it exposed DMA.
@@ -3236,7 +3242,7 @@ pub extern "C" fn nv_rs_gpu_pm_mark_suspend_teardown_skipped(gpu_id: u32) {
 #[inline(never)]
 pub extern "C" fn nv_rs_gpu_pm_retry_retained_cleanup(gpu_id: u32) -> i32 {
     nv_rs_gpu_pm_retry_dma_leases(gpu_id);
-    if nv_rs_gpu_pm_quarantine_state(gpu_id) == PM_QUARANTINE_NONE {
+    if !dma_quarantined(gpu_id) {
         0
     } else {
         -5
@@ -4134,6 +4140,7 @@ pub fn forward_escape(
                     }
                 }
             } else if cmd == 0xa06c_0103 && params.len() >= 8 {
+                #[cfg(not(nv_rs_edu_guest))]
                 let written_us =
                     u64::from(idx::u32(params, 0)) | (u64::from(idx::u32(params, 4)) << 32);
                 #[cfg(not(nv_rs_edu_guest))]
@@ -4649,13 +4656,13 @@ fn check_quarantine_and_dispatch_ga102_r620(
     level: u32,
     diagnostic_boot: impl FnOnce() -> Result<(), i32>,
 ) -> OpenPrecheck {
-    if nv_rs_gpu_pm_quarantine_state(gpu_id) != PM_QUARANTINE_NONE {
+    if dma_quarantined(gpu_id) {
         return OpenPrecheck::Done(Err(-16)); // -EBUSY
     }
     #[cfg(not(test))]
     let already_live = {
         let _node_guard = NodeLockGuard::acquire();
-        if nv_rs_gpu_pm_quarantine_state(gpu_id) != PM_QUARANTINE_NONE {
+        if dma_quarantined(gpu_id) {
             return OpenPrecheck::Done(Err(-16));
         }
         level >= 9 && has_session_for(gpu_id)
@@ -4949,7 +4956,7 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
         Ok(outcome)
             if level >= 9
                 && !invalidated
-                && nv_rs_gpu_pm_quarantine_state(gpu_id) == PM_QUARANTINE_NONE =>
+                && !dma_quarantined(gpu_id) =>
         {
             let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
             if let Err(e) = pool.install(

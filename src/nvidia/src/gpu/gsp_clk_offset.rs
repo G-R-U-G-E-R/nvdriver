@@ -45,6 +45,56 @@ const CTRL_STRIDE: usize = 48;
 pub const CLK_DOMAIN_GPCCLK: u32 = 0x0000_0001;
 pub const CLK_DOMAIN_MCLK: u32 = 0x0000_0010;
 
+// GV100 exposes the graphics and memory domains through the client VF controls.
+const GV100_CLOCK_DOMAINS: [(u32, u32); 2] = [(CLK_DOMAIN_GPCCLK, 1), (CLK_DOMAIN_MCLK, 4)];
+const GV100_PROG_MASK: u32 = (1 << GV100_CLOCK_DOMAINS.len()) - 1;
+const GV100_GROUP_TYPE: u8 = 0xff;
+const DOMAIN_PRESENT: u16 = 0x0101;
+
+/// GV100 client clock-domain info (`_nv057515rm`, `0x20809029`).
+#[inline(never)]
+pub(crate) fn gv100_clk_domains_info(params: &mut [u8]) -> nv_rs_abi::NvStatus {
+    use crate::rmapi::status;
+    if params.len() < GET_INFO_BYTES {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    params[0] = GV100_GROUP_TYPE;
+    idx::put_u32(params, 4, GV100_PROG_MASK);
+    for (index, (domain, clock)) in GV100_CLOCK_DOMAINS.into_iter().enumerate() {
+        let start = HEADER_BYTES + index * INFO_STRIDE;
+        idx::put_u16(params, start, DOMAIN_PRESENT);
+        idx::put_u32(params, start + 4, domain);
+        idx::put_u32(params, start + 8, clock);
+        idx::put_u32(params, start + 16, 0);
+        idx::put_u32(params, start + 20, 0);
+        // There are no linked client VF points (stock divergence SD-281).
+        idx::put_u16(params, start + 24, u16::MAX);
+    }
+    status::OK
+}
+
+/// GV100 client clock-domain offsets (`_nv057514rm`, `0x20809030`).
+#[inline(never)]
+pub(crate) fn gv100_clk_domains_control(params: &mut [u8]) -> nv_rs_abi::NvStatus {
+    use crate::rmapi::status;
+    if params.len() < CONTROL_BYTES {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    params[0] = GV100_GROUP_TYPE;
+    let mask = idx::u32(params, 4);
+    if mask & !GV100_PROG_MASK != 0 {
+        return status::INVALID_DATA;
+    }
+    for index in 0..GV100_CLOCK_DOMAINS.len() {
+        if mask & (1 << index) != 0 {
+            let start = HEADER_BYTES + index * CTRL_STRIDE;
+            idx::put_u16(params, start, DOMAIN_PRESENT);
+            idx::put_u64(params, start + 4, 0);
+        }
+    }
+    status::OK
+}
+
 /// One programmable clock domain entry extracted from `0x2080_9029`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DomainRange {

@@ -4,7 +4,6 @@ import contextlib
 import errno
 import io
 import json
-import os
 from pathlib import Path
 import runpy
 import subprocess
@@ -15,11 +14,13 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / 'tools/run_hardware_first_open.py'
 sys.path.insert(0, str(ROOT / 'tools'))
+import gpu_binding
 
 
 class FirstOpenVerdict(unittest.TestCase):
     def exercise(self, runtime=False, bringup=0, open_errno=None, restore_error=False, inventory=True,
-                 stock_driver=True, python_executable=None):
+                 stock_driver=True, python_executable=None, log='nvidia_rs inventory 000a00 140000a1\n',
+                 failed_release=None):
         # No real child process, device open, sysfs access or file write is allowed.
         expected_python = python_executable or sys.executable
         state = {'loaded': False, 'logs': 0, 'calls': [], 'report': None}
@@ -62,17 +63,24 @@ class FirstOpenVerdict(unittest.TestCase):
                 if marker:
                     output = marker + '\n'
                     if inventory:
-                        output += 'nvidia_rs inventory 000a00 140000a1\n'
+                        output += log
                 elif state['logs'] > 1 and inventory:
-                    output = 'nvidia_rs inventory 000a00 140000a1\n'
+                    output = log
             elif command[0] == 'insmod':
                 state['loaded'] = True
             elif command == ['rmmod', 'nvidia_rs']:
                 state['loaded'] = False
             elif command[:2] == [expected_python, str(ROOT / 'tools/gpu_binding.py')]:
                 self.assertIn(command[2], ('release', 'restore'))
-                rc = int(restore_error and command[2] == 'restore')
+                self.assertGreater(kwargs['timeout'], gpu_binding.LOCK_WAIT + 120)  # a restore can wait, then rmmod
+                rc = int(bool(restore_error) and command[2] == 'restore')
                 output = '{}'
+                if command[2] == 'restore' and isinstance(restore_error, Exception):
+                    raise restore_error
+                if command[2] == 'release' and failed_release is not None:
+                    if isinstance(failed_release, Exception):
+                        raise failed_release
+                    rc, output = 1, failed_release
             else:
                 raise AssertionError(f'unexpected command: {command}')
             return subprocess.CompletedProcess(command, rc, output, '')
@@ -100,8 +108,11 @@ class FirstOpenVerdict(unittest.TestCase):
             with self.assertRaises(SystemExit) as result:
                 runpy.run_path(str(SCRIPT), run_name='__main__')
         self.assertIsNotNone(state['report'])
-        self.assertIn(['rmmod', 'nvidia_rs'], state['calls'])
-        self.assertEqual(state['calls'][-2][2], 'restore')
+        if failed_release is None:
+            self.assertIn(['rmmod', 'nvidia_rs'], state['calls'])
+            self.assertEqual(state['calls'][-2][2], 'restore')
+        else:
+            self.assertFalse({'insmod', 'rmmod'} & {call[0] for call in state['calls']})
         self.assertEqual(result.exception.code, 0 if state['report']['passed'] else 1)
         return state['report']
 
@@ -136,6 +147,14 @@ class FirstOpenVerdict(unittest.TestCase):
     def test_runtime_success_does_not_bypass_other_gates(self):
         self.assertFalse(self.exercise(runtime=True, restore_error=True)['passed'])
         self.assertFalse(self.exercise(runtime=True, inventory=False)['passed'])
+
+    def test_restore_that_times_out_keeps_the_report_and_the_first_failure(self):
+        timeout = subprocess.TimeoutExpired(['gpu_binding.py', 'restore'], 900)
+        report = self.exercise(runtime=True, restore_error=timeout)
+        self.assertEqual((report['passed'], report['error']), (False, 'restore failed'))
+        self.assertIn('timed out after 900 seconds', report['steps'][-1]['error'])
+        report = self.exercise(runtime=True, open_errno=errno.EIO, restore_error=timeout)
+        self.assertIn('unexpected first open result', report['error'])
 
     def test_uses_sys_executable_for_gpu_binding(self):
         # Non-FHS hosts (e.g. NixOS) do not have /usr/bin/python3; the helper

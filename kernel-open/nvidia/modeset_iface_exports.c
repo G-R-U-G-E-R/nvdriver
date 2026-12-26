@@ -7,18 +7,29 @@
  * the exact C prototype and CONFIG_MODVERSIONS CRC of the release it is built for
  * (580.178.04 or a driver profile's, NV_RS_MODESET_RELEASE) to stock
  * nvidia-modeset.ko and nvidia-drm.ko. */
+#include <linux/device.h>
 #include <linux/dma-mapping.h>
 #include <linux/list.h>
 #include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/pci.h>
+#include <linux/pm_runtime.h>
 #include <linux/scatterlist.h>
 #include <linux/slab.h>
 #include <linux/string.h>
 #include <linux/types.h>
 
 #include "../nvidia-modeset/nv_rs_kms_abi.h"
+#include "modeset_iface_exports.h"
+
+#ifdef __KERNEL__
+unsigned int nv_rs_modeset_audio_dynamic_power_get(struct pci_dev *hda_pdev,
+						   struct device **devs,
+						   unsigned int max_devs);
+void nv_rs_modeset_audio_dynamic_power_put(struct device **devs,
+					   unsigned int count);
+#endif
 
 struct nv_rs_retained_dma;
 
@@ -646,7 +657,7 @@ void nv_rs_modeset_dma_release_client(u32 gpu_id, u32 h_client);
 void nv_rs_modeset_dma_drain(void);
 void nv_rs_modeset_sysmem_park(struct nv_rs_modeset_sysmem_park *p, u32 gpu_id, u32 h_client);
 
-/* Scanout sysmem backings a retained session still held when the modeset module unloaded.  The
+/* Scanout backings a retained session still held when the modeset module unloaded.  The
  * firmware may still read them through the ctxdma whose free was refused, so they follow the parked
  * buffers' rule exactly: released on a confirmed free of their client or on the stop verdict of
  * their GPU, never otherwise.  Under `nv_rs_retained_dma_lock`. */
@@ -655,13 +666,15 @@ static LIST_HEAD(nv_rs_retained_sysmem_list);
 void nv_rs_rmapi_os_release_kms_pages(u64 token);
 
 /* The release the modeset module would have run (kms_release_retained_mem_list), in its order: the
- * DMA mapping first, then the page references, then the RM page pin.  `release_pin` is false only
- * at nvidia_rs exit, where the RM node is already down and has destroyed every allocation, the one
- * the pin held included, so the token no longer names anything. */
+ * video memory and the DMA mapping first, then the page references, then the RM page pin.
+ * `release_pin` is false only at nvidia_rs exit, where the RM node is already down and has destroyed
+ * every allocation, the one the pin held included, so neither token names anything any more. */
 static void nv_rs_sysmem_park_release(struct nv_rs_modeset_sysmem_park *p, bool release_pin)
 {
 	u32 i;
 
+	if (release_pin && p->vram_token)
+		nv_rs_modeset_vram_free(p->gpu_id, p->vram_token);
 	if (p->sgt) {
 		dma_unmap_sgtable(p->dma_dev, p->sgt, DMA_TO_DEVICE, 0);
 		sg_free_table(p->sgt);
@@ -946,6 +959,83 @@ void nv_rs_modeset_dma_drain(void)
 	if (drained)
 		pr_warn("nvidia_rs: drained %u parked buffer(s) and backing(s), the GPU is gone\n", drained);
 }
+
+struct nv_rs_hda_wake_ctx {
+	struct device **devs;
+	unsigned int max_devs;
+	unsigned int count;
+};
+
+static int nv_rs_wake_hda_child(struct device *child, void *data)
+{
+	struct nv_rs_hda_wake_ctx *ctx = data;
+
+	if (!child->bus || !child->bus->name ||
+	    strcmp(child->bus->name, "hdaudio") != 0)
+		return 0;
+	if (ctx->count >= ctx->max_devs)
+		return 1;
+	get_device(child);
+	if (pm_runtime_resume_and_get(child) == 0)
+		ctx->devs[ctx->count++] = child;
+	else
+		put_device(child);
+	return 0;
+}
+
+unsigned int nv_rs_modeset_audio_dynamic_power_get(struct pci_dev *hda_pdev,
+						   struct device **devs,
+						   unsigned int max_devs)
+{
+	struct nv_rs_hda_wake_ctx ctx = {
+		.devs = devs,
+		.max_devs = max_devs,
+		.count = 0U,
+	};
+	bool hda_ready = false;
+
+	if (!hda_pdev || !devs || max_devs == 0U)
+		return 0U;
+	if ((hda_pdev->class >> 8) != PCI_CLASS_MULTIMEDIA_HD_AUDIO)
+		return 0U;
+
+	device_lock(&hda_pdev->dev);
+	if (hda_pdev->dev.driver && hda_pdev->dev.driver->name &&
+	    strcmp(hda_pdev->dev.driver->name, "snd_hda_intel") == 0) {
+#ifdef CONFIG_PM_SLEEP
+		if (!hda_pdev->dev.power.is_suspended)
+			hda_ready = true;
+#else
+		hda_ready = true;
+#endif
+	}
+	device_unlock(&hda_pdev->dev);
+
+	if (hda_ready)
+		(void)device_for_each_child(&hda_pdev->dev, &ctx,
+					    nv_rs_wake_hda_child);
+
+	return ctx.count;
+}
+
+void nv_rs_modeset_audio_dynamic_power_put(struct device **devs,
+					   unsigned int count)
+{
+	unsigned int i;
+
+	if (!devs)
+		return;
+	for (i = 0U; i < count; i++) {
+		if (devs[i] != NULL) {
+			pm_runtime_put_autosuspend(devs[i]);
+			put_device(devs[i]);
+			devs[i] = NULL;
+		}
+	}
+}
+
+EXPORT_SYMBOL(nv_rs_modeset_audio_dynamic_power_get);
+EXPORT_SYMBOL(nv_rs_modeset_audio_dynamic_power_put);
 
 EXPORT_SYMBOL(nv_rs_modeset_dma_park);
 EXPORT_SYMBOL(nv_rs_modeset_dma_reclaim);

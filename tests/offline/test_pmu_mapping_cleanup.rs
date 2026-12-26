@@ -41,6 +41,7 @@ struct Persist {
     cleanup: u32,
     pmu_vbios: Option<Box<()>>,
     status_shape: Option<()>,
+    fan: Option<()>,
 }
 
 struct Parts<'a> {
@@ -119,6 +120,7 @@ fn only_confirmed_or_unpublished_mappings_can_be_released() {
             cleanup: 0,
             pmu_vbios: Some(Box::new(())),
             status_shape: Some(()),
+            fan: Some(()),
         };
         let mut freed = Vec::new();
         let mut registers = Vec::new();
@@ -140,6 +142,7 @@ fn only_confirmed_or_unpublished_mappings_can_be_released() {
         };
         assert_eq!(registers, unmaps, "unmap order: {case}");
         assert_eq!(outcome, expected, "cleanup outcome: {case}");
+        assert_eq!(state.fan.is_none(), stopped, "fan session: {case}");
         assert_eq!(state.space.descriptors_live, expected == Retained, "{case}");
         if expected == Complete {
             assert_eq!((state.space.mapped, state.cleanup), (0, 0x3f), "{case}");
