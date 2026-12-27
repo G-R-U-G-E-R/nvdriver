@@ -1632,6 +1632,9 @@ pub struct Sxm2Memory {
     lease: super::pmu_pmgr::IdleLease,
     attempted: bool,
     trial: Option<(super::pmu_clk_groups::Sxm2HbmLayout, HbmCoeff)>,
+    /// Last completed survey, independent of an attempted write whose
+    /// rollback has not yet been verified. This is never a rollback target.
+    last_verified: u8,
     busy_before_raise: u8,
     restore_due: bool,
 }
@@ -1643,6 +1646,7 @@ pub struct Sxm2Recovery {
     factory: HbmCoeff,
     lease: super::pmu_pmgr::IdleLease,
     target: u8,
+    last_verified: u8,
     was_trial: bool,
 }
 
@@ -1669,7 +1673,9 @@ impl Sxm2Recovery {
         let observed = session.baseline?;
         if session.write_inhibited()
             || session.enabled_fbpa_mask != Some(u16::MAX)
-            || (observed != self.factory && observed != self.factory.with_ndiv(self.target))
+            || (observed != self.factory
+                && observed != self.factory.with_ndiv(self.target)
+                && observed != self.factory.with_ndiv(self.last_verified))
         {
             return None;
         }
@@ -1679,6 +1685,7 @@ impl Sxm2Recovery {
             lease: self.lease,
             attempted: true,
             trial: None,
+            last_verified: observed.ndiv(),
             busy_before_raise: 0,
             restore_due: observed != self.factory,
         })
@@ -1691,6 +1698,7 @@ impl Sxm2Memory {
             factory: self.factory()?,
             lease: self.lease,
             target,
+            last_verified: self.last_verified,
             was_trial,
         })
     }
@@ -1708,6 +1716,7 @@ impl Sxm2Memory {
             lease: super::pmu_pmgr::IdleLease::Free,
             attempted: boot.0.swap(true, core::sync::atomic::Ordering::AcqRel),
             trial: None,
+            last_verified: STOCK_V100_NDIV,
             busy_before_raise: 0,
             restore_due: false,
         })
@@ -1871,6 +1880,7 @@ impl Sxm2Memory {
             self.restore_due = true;
             return None;
         }
+        self.last_verified = target.ndiv();
         self.restore_due = target != base;
         Some(())
     }
@@ -3876,6 +3886,51 @@ pub(crate) mod tests {
             assert!(mem.change(&mut gpu, high, |_, _| true, |_| {}).is_none());
             assert_eq!(gpu.writes, 0);
         }
+    }
+
+    #[test]
+    fn sxm2_interrupted_trial_accepts_only_factory_previous_or_attempted_on_resume() {
+        use crate::gpu::pmu_clk_groups::{tests::sxm2_profile_rom, ClkTables};
+        let bios = sxm2_profile_rom();
+        let clk = ClkTables::parse(&bios, 0, u32::MAX, 0).unwrap();
+        let mut gpu = MockGv100::new(65);
+        let mut mem = Sxm2Memory::survey(&mut gpu, &Sxm2Boot::new()).unwrap();
+        let base = mem.factory().unwrap();
+        let layout = clk.sxm2_hbm_layout(base, 82).unwrap().for_tuning().unwrap();
+        mem.begin_trials(layout).unwrap();
+        mem.change(&mut gpu, base.with_ndiv(70), |_, _| true, |_| {})
+            .unwrap();
+        let target = base.with_ndiv(74);
+        gpu.fail_after = Some((HBMPLL_COEFF_MC, target.0));
+        assert!(mem
+            .change(
+                &mut gpu,
+                target,
+                |_, phase| phase == HbmWritePhase::Target,
+                |_| {},
+            )
+            .is_none());
+        assert!(!mem.verified() && mem.restore_due());
+        let saved = mem.recovery(74, true).unwrap();
+        for n in [65, 70, 74, 78, 82] {
+            let mut observed = MockGv100::new(n);
+            if n > 74 {
+                assert!(saved.resume(&mut observed).is_none());
+                continue;
+            }
+            let mut next = saved.resume(&mut observed).unwrap();
+            assert_eq!(next.restore_due(), n != 65);
+            assert!(next.begin_trials(layout).is_none());
+            if next.restore_due() {
+                next.change(&mut observed, base, |_, _| true, |_| {})
+                    .unwrap();
+            }
+            assert_eq!(observed.coeff, [base.0; FBPA_COUNT]);
+            assert_eq!(observed.writes, usize::from(n != 65));
+        }
+        let mut mixed = MockGv100::new(70);
+        mixed.coeff[15] = target.0;
+        assert!(saved.resume(&mut mixed).is_none());
     }
 
     #[test]

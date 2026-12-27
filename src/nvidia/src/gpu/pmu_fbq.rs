@@ -1262,6 +1262,18 @@ impl Transport {
                 return Err(NOT_SUPPORTED);
             }
             let taken = usize::from(message.bytes).max(4);
+            let declared = usize::from(message.length) + 4;
+            // The generic FBQ path retains the stock classification buffer.
+            // A short PERF or channel frame must fence the fixed-rail owner
+            // even if bytes 5..7 of that buffer still identify a prior reply.
+            let covered = taken.min(declared);
+            if (matches!(message.unit, 0x11 | 0x13)
+                || (covered > 5 && matches!(element[5], 0x11 | 0x13)))
+                && (covered < 7 || declared > taken || message.unit != element[5])
+            {
+                self.sxm2_blocked = true;
+                self.sxm2_vote = None;
+            }
             if message.length == 0 && taken > 4 {
                 // The original is done with the element after the header
                 // and takes the body from the element that follows.
@@ -1276,7 +1288,6 @@ impl Transport {
             for (kept, byte) in self.message[..taken].iter_mut().zip(&element[..taken]) {
                 *kept = core::hint::black_box(*byte);
             }
-            let declared = usize::from(message.length) + 4;
             if declared > taken {
                 self.store_msgq_tail(io, position, before)?;
                 return Err(NOT_SUPPORTED);
@@ -1287,21 +1298,17 @@ impl Transport {
             if !message.checksum_ok {
                 self.next_number = expected_number.wrapping_add(1);
             }
-            if !pmu_events::is_reply(&self.message) {
-                // Observe only the bytes read in this pass. An earlier longer
-                // frame must never supply a missing vote. Do not post from here.
-                if message.unit == 0x11 || (declared > 5 && element[5] == 0x11) {
+            if declared >= 7 && !pmu_events::is_reply(&element[..declared]) {
+                if message.unit == 0x11 || element[5] == 0x11 {
                     self.sxm2_blocked = true;
                 }
-                if message.unit == 0x13 || (declared > 5 && element[5] == 0x13) {
-                    if declared < 7 || message.unit != element[5] {
-                        self.sxm2_blocked = true;
-                    } else if element[6] == 0 {
-                        self.sxm2_vote = super::gv100_sxm2::PerfVotes::from_message(&element)
-                            .and_then(super::gv100_sxm2::PerfVotes::ceiling_khz);
-                        self.sxm2_blocked |= self.sxm2_vote.is_none();
-                    }
+                if message.unit == 0x13 && element[5] == 0x13 && element[6] == 0 {
+                    self.sxm2_vote = super::gv100_sxm2::PerfVotes::from_message(&element)
+                        .and_then(super::gv100_sxm2::PerfVotes::ceiling_khz);
+                    self.sxm2_blocked |= self.sxm2_vote.is_none();
                 }
+            }
+            if !pmu_events::is_reply(&self.message) {
                 let now = io.event_time()?;
                 self.statistics.record(now, &self.message);
                 let key = (self.message[5], self.message[6]);

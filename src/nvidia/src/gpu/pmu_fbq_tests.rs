@@ -2431,6 +2431,28 @@ fn enqueue_raw(model: &mut Model, raw: &[u8; MESSAGE_ELEMENT as usize]) {
 }
 
 #[test]
+fn sxm2_short_vote_after_reply_cannot_reuse_the_retained_reply_class() {
+    let (model, mut transport) = ready();
+    let mut io = EventModel::new(model);
+    let mut rpc = hshub_update();
+    io.inner.replies = vec![(1, 1, 1, 0, 0, 0, 4)];
+    assert_eq!(transport.execute(&mut io, &mut rpc), Ok(NvStatus::OK));
+    assert!(pmu_events::is_reply(&transport.message));
+    transport.sxm2_vote = Some(1_230_000);
+    assert_eq!(transport.sxm2_ceiling_khz(), Some(1_230_000));
+    let mut short = message_element(0x13, 4, 0, 0, 0, 0, 0, 2, 0);
+    // Keep checksum and sequence valid so neither can mask a missed fence.
+    short[2..4].copy_from_slice(&0x0413u16.wrapping_neg().to_le_bytes());
+    assert!(MessageElement::parse(&short).checksum_ok);
+    enqueue_raw(&mut io.inner, &short);
+    assert_eq!(transport.receive(&mut io, &mut []), Err(NOT_SUPPORTED));
+    assert!(io.events.is_empty());
+    assert!(!transport.sxm2_available());
+    assert_eq!(transport.sxm2_vote, None);
+    assert_eq!(transport.irregular_messages, 0);
+}
+
+#[test]
 fn sxm2_vote_is_queue_local_and_channel_events_fence_only_the_rail_path() {
     let (model, mut t) = ready();
     let mut io = EventModel::new(model);

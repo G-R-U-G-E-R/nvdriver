@@ -609,9 +609,10 @@ fn step(io: &mut PmuIo<'_, '_>, rail: &mut owner::Owner<'_>) -> Option<()> {
 #[inline(never)]
 fn publish_ecc(io: &mut PmuIo<'_, '_>) -> Option<()> {
     let live = field!(io, rail_live).as_ref()?;
+    let history = field!(io, hbm_ecc);
     // SAFETY: the owner seeds this field before arm, the first point that
     // can change memory. Only the current runtime worker accesses it.
-    let history = unsafe { field!(io, hbm_ecc).assume_init_mut() };
+    let history = unsafe { history.assume_init_mut() };
     report_hbm_ecc_backoff(io.registers, history, live.gpu, live.memory.ndiv());
     Some(())
 }
