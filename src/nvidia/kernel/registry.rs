@@ -9,6 +9,19 @@ use core::{
 };
 use nv_rs_abi::NvStatus;
 use nv_rs_core::mmu::init::{Key, Registry, RegistryRead};
+
+/// Borrow the prefix through the first NUL, if present.
+/// Scan in the kernel crate so the implementation gets the module's return hardening.
+pub(crate) fn cstr_prefix(bytes: &[u8]) -> Option<&CStr> {
+    for (nul, &byte) in bytes.iter().enumerate() {
+        if byte == 0 {
+            // SAFETY: This is the first NUL, so the prefix ends in NUL with none before it.
+            return Some(unsafe { CStr::from_bytes_with_nul_unchecked(&bytes[..=nul]) });
+        }
+    }
+    None
+}
+
 unsafe extern "C" {
     fn nv_rs_registry_write(
         context: *mut c_void,
@@ -136,7 +149,7 @@ impl LinuxRegistry {
             return Err(Error::Key);
         }
         nv_rs_core::le::idx::copy(&mut buffer[..name.len()], name);
-        let name = CStr::from_bytes_until_nul(&buffer).map_err(|_| Error::Key)?;
+        let name = cstr_prefix(&buffer).ok_or(Error::Key)?;
         let result = self.read_dword_base(parent, name)?;
         self.last = Some((key, result.status));
         Ok(result)
@@ -404,4 +417,13 @@ impl<'a, 'p, 'n> CompleteDwordRegistry<'a, 'p, 'n> {
             self.nbsi.read_dword_nbsi(self.parent, key)
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn cstr_prefix_requires_and_stops_at_first_nul() {
+    assert!(cstr_prefix(b"").is_none());
+    assert!(cstr_prefix(b"abc").is_none());
+    assert_eq!(cstr_prefix(b"\0abc"), Some(c""));
+    assert_eq!(cstr_prefix(b"ab\0c\0"), Some(c"ab"));
 }

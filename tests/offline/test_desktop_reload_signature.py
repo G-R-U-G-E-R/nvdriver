@@ -79,7 +79,7 @@ def run_reload(published_arguments, bridge=b"", core=b"", tools=(), hooks=HOOKS 
              "--setenv", "NV_RS_ALLOW_MISSING_FW", "1",
              "--setenv", "BASH_ENV", "/work/hooks.sh",
              "/bin/bash", "/work/tools/reload_stage1.sh"],
-            capture_output=True, text=True, timeout=30,
+            check=False, capture_output=True, text=True, timeout=30,
         )
         ops = (work / "ops").read_text().splitlines() if (work / "ops").exists() else []
         return result, ops

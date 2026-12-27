@@ -103,7 +103,7 @@ def _extract_sources() -> tuple[str, str]:
 
 class RuntimeOwnerTraceTests(unittest.TestCase):
     def _run(self, args, cwd, timeout, label):
-        run = subprocess.run(args, cwd=cwd, capture_output=True, text=True, timeout=timeout)
+        run = subprocess.run(args, check=False, cwd=cwd, capture_output=True, text=True, timeout=timeout)
         self.assertEqual(run.returncode, 0, f"{label} failed:\n{run.stdout}{run.stderr}")
         return run
 

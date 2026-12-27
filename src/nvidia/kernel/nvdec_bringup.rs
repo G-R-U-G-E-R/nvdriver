@@ -253,7 +253,7 @@ impl Registry<'_, '_, '_> {
             return Err(NvStatus(0x40));
         }
         nv_rs_core::le::idx::copy(&mut bytes[..name.len()], name);
-        let name = core::ffi::CStr::from_bytes_until_nul(&bytes).map_err(|_| NvStatus(0x40))?;
+        let name = crate::registry::cstr_prefix(&bytes).ok_or(NvStatus(0x40))?;
         let read = self.complete.read(name)?;
         Ok((read.status == NvStatus::OK).then_some(read.value))
     }

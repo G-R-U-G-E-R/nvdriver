@@ -73,7 +73,6 @@ Oracle row: name;inputs;statuses;events. Events as in the Falcon harness,
 plus P:<phase>, bind and sc:<n> (subcontext count asked).
 """
 import hashlib
-import json
 from pathlib import Path
 import sys
 
