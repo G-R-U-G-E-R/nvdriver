@@ -48,12 +48,7 @@ pub struct Pack<'a> {
 }
 
 fn word(bytes: &[u8], offset: usize) -> u32 {
-    u32::from_le_bytes([
-        bytes[offset],
-        bytes[offset + 1],
-        bytes[offset + 2],
-        bytes[offset + 3],
-    ])
+    crate::le::idx::u32(bytes, offset)
 }
 
 impl<'a> Pack<'a> {

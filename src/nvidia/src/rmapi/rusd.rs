@@ -116,9 +116,10 @@ pub fn seq_valid(seq: u64) -> bool {
 
 /// The blocks of `NV00DE_SHARED_DATA` whose type is the same in 580.178.04 and 620.73.04: `(580 offset, 620 offset,
 /// bytes)`, each starting with its `lastModifiedTimestamp`. Offsets and sizes are `offsetof`/`sizeof` of the two
-/// releases' `cl00de.h` (`[A]`; `RUSD_ECC_INFO`'s `ctrl2080ecc.h` structures are unchanged between them). Not here,
-/// so they keep timestamp 0 and readers use the controls: `clkPublicDomainInfos` (620 adds `actualClkKHz`, which 580
-/// does not provide), and the 620-only `memBankRemap` and `procUtil`. Not copied either: `bar1MemoryInfo` and
+/// releases' `cl00de.h` (`[A]`; `RUSD_ECC_INFO`'s `ctrl2080ecc.h` structures are unchanged between them). Not here:
+/// `clkPublicDomainInfos`, whose type changed and which [`refresh_shadow`] widens instead
+/// ([`CLK_PUBLIC_DOMAIN_INFOS_580`]), and the 620-only `memBankRemap` and `procUtil`, which keep timestamp 0 so
+/// readers use the controls. Not copied either: `bar1MemoryInfo` and
 /// `pmaMemoryInfo` (same offsets in both), which are the kernel side's ([`write_bar1_memory_info`]) and which
 /// GSP-RM never writes; a copy of GSP-RM's unwritten block would never be published, but it is not the shadow's
 /// source.
@@ -154,39 +155,100 @@ pub trait ShadowIo {
 /// How often a block is copied again when GSP-RM rewrote it during the copy.
 const SHADOW_COPY_ATTEMPTS: u32 = 3;
 
+/// `offsetof(NV00DE_SHARED_DATA, clkPublicDomainInfos)` in 580.178.04 and in 620.73.04 / 620.85.02 (`cl00de.h`,
+/// `[A]`), and its size: 580's `RUSD_CLK_PUBLIC_DOMAIN_INFO` is `{ targetClkMHz }`, 620's `{ targetClkMHz,
+/// actualClkKHz }`, four of each (`RUSD_CLK_PUBLIC_DOMAIN_GRAPHICS`, `_MEMORY`, `_VIDEO`, `_SM`, the same order in
+/// both) after the timestamp.
+pub const CLK_PUBLIC_DOMAIN_INFOS_580: usize = 72;
+pub const CLK_PUBLIC_DOMAIN_INFOS_620: usize = 72;
+pub const CLK_PUBLIC_DOMAIN_INFOS_BYTES_580: usize = 24;
+pub const CLK_PUBLIC_DOMAIN_INFOS_BYTES_620: usize = 40;
+/// `RUSD_CLK_PUBLIC_DOMAIN_MAX_TYPE`.
+pub const CLK_PUBLIC_DOMAINS: usize = 4;
+/// The `actualClkKHz` that makes a 620 reader leave the section for its control: `libnvidia-ml.so.620.85.02`'s
+/// RUSD clock read (`0xf8130`; the compare at `0xf8210`) answers an error for `0xffffffff`, and its caller
+/// (`0x128130`, the branch at `0x128370`) then asks `CLK_GET_INFO_V2` (`0x11efe0`).
+pub const CLK_ACTUAL_UNAVAILABLE: u32 = u32::MAX;
+
+/// The 620 `RUSD_CLK_PUBLIC_DOMAIN_INFO` word (`targetClkMHz` low, `actualClkKHz` high) for a 580 `targetClkMHz`.
+///
+/// GSP-RM 580 publishes only the target, which is what `libnvidia-ml.so.580.178.04` reports as a domain's current
+/// clock (its RUSD clock read at `0xe7b30` returns `targetClkMHz` itself); 620 userspace reports `actualClkKHz / 1000`
+/// (`libnvidia-ml.so.620.85.02` `0xf8210`-`0xf8224`). The target in kHz is the actual clock here (stock divergence
+/// SD-286). A target of 0 or `0xffffffff` is no clock: the actual is [`CLK_ACTUAL_UNAVAILABLE`], so the reader asks the
+/// control as it did before the section was served.
+pub fn clk_public_domain_620(target_mhz: u32) -> u64 {
+    let actual_khz = match target_mhz {
+        0 | u32::MAX => CLK_ACTUAL_UNAVAILABLE,
+        mhz => mhz.checked_mul(1000).unwrap_or(CLK_ACTUAL_UNAVAILABLE),
+    };
+    u64::from(target_mhz) | (u64::from(actual_khz) << 32)
+}
+
 /// Copies every block GSP-RM 580 has published since the last call from the GSP page into the 620-layout shadow,
 /// keeping RUSD's seqlock rules for the shadow's readers (`RusdReadData`): a block's timestamp reads
 /// `RUSD_TIMESTAMP_WRITE_IN_PROGRESS` while it is rewritten and its source's timestamp once the copy is known
 /// consistent (the source's timestamp did not change across the copy). A source that is unwritten, being written,
 /// or unchanged since its last copy is left alone; a block whose source kept changing stays marked in progress for
-/// the next call. Returns how many blocks were published.
+/// the next call. Returns how many blocks were published. [`SHADOW_BLOCKS`] are copied word for word,
+/// `clkPublicDomainInfos` is widened to the 620 type ([`clk_public_domain_620`]).
 pub fn refresh_shadow(io: &mut impl ShadowIo) -> u32 {
-    use core::sync::atomic::{fence, Ordering};
-    let mut published = 0;
+    let mut published = u32::from(publish_block(
+        io,
+        SHADOW_GSP_OFFSET + CLK_PUBLIC_DOMAIN_INFOS_580,
+        CLK_PUBLIC_DOMAIN_INFOS_620,
+        |io, src, dst| {
+            for i in 0..CLK_PUBLIC_DOMAINS {
+                let pair = io.load(src + 8 + 8 * (i / 2));
+                let target_mhz = (pair >> (32 * (i % 2))) as u32;
+                io.store(dst + 8 + 8 * i, clk_public_domain_620(target_mhz));
+            }
+        },
+    ));
     for &(src, dst, bytes) in SHADOW_BLOCKS.iter() {
-        let src = SHADOW_GSP_OFFSET + src;
-        for _ in 0..SHADOW_COPY_ATTEMPTS {
-            let seq = io.load(src);
-            fence(Ordering::Acquire);
-            if !seq_valid(seq) || seq == io.load(dst) {
-                break;
-            }
-            io.store(dst, TIMESTAMP_WRITE_IN_PROGRESS);
-            fence(Ordering::Release);
-            for i in (8..bytes).step_by(8) {
-                let v = io.load(src + i);
-                io.store(dst + i, v);
-            }
-            fence(Ordering::Acquire);
-            if io.load(src) == seq {
-                fence(Ordering::Release);
-                io.store(dst, seq);
-                published += 1;
-                break;
-            }
-        }
+        published += u32::from(publish_block(
+            io,
+            SHADOW_GSP_OFFSET + src,
+            dst,
+            |io, src, dst| {
+                for i in (8..bytes).step_by(8) {
+                    let v = io.load(src + i);
+                    io.store(dst + i, v);
+                }
+            },
+        ));
     }
     published
+}
+
+/// One block of [`refresh_shadow`]: when the source at `src` (its timestamp) holds a published value the shadow at
+/// `dst` does not have yet, marks `dst` in progress, has `copy` write the data words after the timestamp, and
+/// publishes the source's timestamp if it did not change across the copy, retrying up to [`SHADOW_COPY_ATTEMPTS`]
+/// times. Returns whether it published.
+fn publish_block<I: ShadowIo>(
+    io: &mut I,
+    src: usize,
+    dst: usize,
+    copy: impl Fn(&mut I, usize, usize),
+) -> bool {
+    use core::sync::atomic::{fence, Ordering};
+    for _ in 0..SHADOW_COPY_ATTEMPTS {
+        let seq = io.load(src);
+        fence(Ordering::Acquire);
+        if !seq_valid(seq) || seq == io.load(dst) {
+            return false;
+        }
+        io.store(dst, TIMESTAMP_WRITE_IN_PROGRESS);
+        fence(Ordering::Release);
+        copy(io, src, dst);
+        fence(Ordering::Acquire);
+        if io.load(src) == seq {
+            fence(Ordering::Release);
+            io.store(dst, seq);
+            return true;
+        }
+    }
+    false
 }
 
 /// `offsetof(NV00DE_SHARED_DATA, bar1MemoryInfo)` and `offsetof(NV00DE_SHARED_DATA, pmaMemoryInfo)`: the first two
@@ -282,15 +344,15 @@ pub const INTERNAL_PARAMS_BYTES: usize = 16;
 pub fn init_params(init: bool, phys_addr: u64) -> [u8; INTERNAL_PARAMS_BYTES] {
     let mut p = [0u8; INTERNAL_PARAMS_BYTES];
     p[0] = u8::from(init);
-    p[8..16].copy_from_slice(&phys_addr.to_le_bytes());
+    crate::le::idx::put_u64(&mut p, 8, phys_addr);
     p
 }
 
 /// `NV2080_CTRL_INTERNAL_USER_SHARED_DATA_SET_DATA_POLL_PARAMS`: `polledDataMask` at 0, `pollIntervalMs` at 8.
 pub fn set_data_poll_params(req: PollRequest) -> [u8; INTERNAL_PARAMS_BYTES] {
     let mut p = [0u8; INTERNAL_PARAMS_BYTES];
-    p[0..8].copy_from_slice(&req.mask.to_le_bytes());
-    p[8..12].copy_from_slice(&req.interval_ms.to_le_bytes());
+    crate::le::idx::put_u64(&mut p, 0, req.mask);
+    crate::le::idx::put_u32(&mut p, 8, req.interval_ms);
     p
 }
 

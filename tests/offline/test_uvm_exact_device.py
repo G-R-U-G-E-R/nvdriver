@@ -81,6 +81,9 @@ int cuLaunchKernel(
 """
 
 
+COMPILE_TIMEOUT = 60
+
+
 class UvmExactDeviceTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
@@ -94,6 +97,7 @@ class UvmExactDeviceTests(unittest.TestCase):
             subprocess.run(
                 [cc, "-O2", "-Wall", "-Wextra", "-Werror", str(src), "-ldl", "-o", str(out)],
                 check=True,
+                timeout=COMPILE_TIMEOUT,
             )
             cls.bins[name] = out
         stub_src = cls.root / "mock_libcuda.c"
@@ -106,6 +110,7 @@ class UvmExactDeviceTests(unittest.TestCase):
                 str(stub_src), "-o", str(cls.libdir / "libcuda.so.1"),
             ],
             check=True,
+            timeout=COMPILE_TIMEOUT,
         )
 
     def _run_tool(self, name: str, *args: str) -> subprocess.CompletedProcess[str]:
@@ -116,6 +121,7 @@ class UvmExactDeviceTests(unittest.TestCase):
             env=env,
             capture_output=True,
             text=True,
+            check=False,
             timeout=5,
         )
 

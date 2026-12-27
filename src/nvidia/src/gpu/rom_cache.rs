@@ -69,7 +69,7 @@ impl<B: Storage> Cache<B> {
             self.storage.free(candidate);
             return fail(0x40);
         }
-        candidate.as_mut().copy_from_slice(image);
+        crate::le::idx::copy(candidate.as_mut(), image);
         let existing = self.entries[..self.count].iter().position(|entry| {
             entry
                 .as_ref()
@@ -78,7 +78,7 @@ impl<B: Storage> Cache<B> {
         let index = if let Some(index) = existing {
             let entry = self.entries[index].as_mut().unwrap();
             entry.references = entry.references.wrapping_add(1);
-            entry.buffer.as_mut().copy_from_slice(image);
+            crate::le::idx::copy(entry.buffer.as_mut(), image);
             self.storage.free(candidate);
             index
         } else {

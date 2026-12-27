@@ -56,7 +56,7 @@ pub fn gpu_atomics_on_bus(bus_type: u32, atomics: &Atomics, params: &mut [u8]) -
     }
     for (index, (flag, word)) in atomics.records.iter().enumerate() {
         params[8 + 8 * index] = *flag;
-        params[12 + 8 * index..16 + 8 * index].copy_from_slice(&word.to_le_bytes());
+        crate::le::idx::put_u32(params, 12 + 8 * index, *word);
     }
     status::OK
 }

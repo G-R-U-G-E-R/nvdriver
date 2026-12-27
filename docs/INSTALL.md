@@ -218,6 +218,36 @@ What `./install.sh` does automatically:
 
 Concurrent installs serialize their configuration writes through `/run/lock/nvdriver-policy.lock`; if an install was killed mid-way, remove that directory before the next run.
 
+#### Side-by-side installation (experimental)
+
+For a dedicated test GPU while retaining stock NVIDIA on another GPU, use
+`BIND_DEV_NODES=0 CONFIGURE_MODPROBE=0 UNLOAD_STOCK=0` and select only the
+test GPU with `MODPROBE_ARGS="runtime_engines=1 pci_target=<PCI-BDF>"`.
+Use a real PCI BDF in place of the placeholder. `pci_target` only selects a
+probe candidate; it does not transfer a device already owned by stock NVIDIA.
+Before proceeding, use a dedicated idle test GPU whose ownership has been
+safely prepared independently, preferably in an isolated VFIO guest. Do not
+unbind the active desktop GPU or a GPU with live clients. Check the target's
+`/sys/bus/pci/devices/<PCI-BDF>/driver` link before installation; after installation,
+verify that it points to `nvidia_rs`. A single explicit BDF in coexistence mode
+is now checked after module loading; module `srcversion` alone is not evidence
+of target binding. The namespace launcher does not transfer ownership.
+Shared stock device-node
+aliases are not published by default in this mode (`PUBLISH_CHAR_ALIASES=0`),
+but nvdriver node permissions are still configured. Permission-only udev
+rules must reload successfully before teardown; stale rules are not accepted. A refused reload restores the prior managed file (or removes the newly created file) and reports any rollback failure. Module loading and exact-target verification share the same literal whitespace-separated arguments; the last explicit single-BDF assignment is checked, including double-quoted values. An explicit
+`PUBLISH_CHAR_ALIASES=1` retains the legacy alias behavior if appropriate.
+The installer does not stop stock persistence or detach unrelated standard
+NVIDIA device-node mounts in this mode. It can still reload the nvdriver
+module and detach its own live mounts. If nvdriver is already loaded and
+the systemd persistence service is active, coexistence installation stops
+before teardown because daemon ownership is not established by the installer.
+Prepare an independently idle test environment and resolve that ownership
+first; the installer does not stop a stock-owned daemon automatically. This does not guarantee simultaneous
+stock and nvdriver CUDA userspace compatibility; use the existing isolated
+device-node/userspace approach (`tools/rmapi_namespace_launcher.py`) for testing, and check for stale configuration
+from a previous full-replacement installation before proceeding.
+
 ### Option B: Build-only / Safe Offline Verification (Does Not Touch Your Running GPU)
 
 If you want to verify the build first without loading anything on your host:
@@ -407,6 +437,52 @@ done
 
 ---
 
+## Tesla P100 (GP100)
+
+**State:** `nvidia-smi` works. CUDA does not run yet: a program hangs or fails when it creates its CUDA context, because the driver does not start the card's context controllers (FECS and GPCCS). After such a program the card can stay blocked until a reboot. This was seen on the PCIe 16 GB board (`10de:15f8`). The work on it is in [issue 1649](https://github.com/nvdriver/nvdriver/issues/1649).
+
+Install the driver as in Step 4 and run `nvidia-smi` as in [Step 5](#verify-the-running-driver). At this first open the kernel log (`dmesg | grep nvidia_rs`) can have these lines:
+
+| Kernel log | Meaning | What to do |
+| :--- | :--- | :--- |
+| `GPU not started: its memory size cannot be measured` | The card looks as if nothing has initialized it since power-on. | See [Starting a Tesla P100 that no firmware initialized](#starting-a-tesla-p100-that-no-firmware-initialized). |
+| `pre-gsp firmware: nvidia-rs/580.178.04/gp100.fw failed; extract with ...` | The driver goes on without the firmware pack. The number at the end is `-2` when there is no such file, and `-22` when the file is not a usable pack. | Nothing for `nvidia-smi`. The next part has the commands for the pack. |
+| `CUDA does not run on GP100 yet: ...` | Every P100 logs this. It is not a fault of your installation. | Nothing. |
+
+**The firmware pack `gp100.fw`** is made from one file of NVIDIA's driver 580.178.04, `nv-kernel.o_binary`. `./install.sh` makes and installs it when it finds that version under `/usr/src`. With another version there it prints `WARN: pre-GSP firmware extraction (gp100) ... failed` or the same with `(all)`, and with none it prints nothing about it. By hand, from the root of this repository:
+
+```sh
+python3 tools/extract_gv100_firmware.py --family gp100
+sudo install -D -m 0644 target/firmware/nvidia-rs/580.178.04/gp100.fw \
+  /lib/firmware/nvidia-rs/580.178.04/gp100.fw
+```
+
+With another driver version installed, or none, get the file first and name it in the first command. The script downloads NVIDIA's installer, does not run it, and checks the file:
+
+```sh
+sh tools/fetch_580_kernel_object.sh
+python3 tools/extract_gv100_firmware.py --family gp100 \
+  --rm-object target/stock-580.178.04/nv-kernel.o_binary
+```
+
+If `target/firmware` or `target/stock-580.178.04` belongs to root, because an earlier command ran with `sudo`, these commands end with `Permission denied`. Put `sudo` before them.
+
+The extractor prints `gp100.fw: 24 records` and the file's SHA-256. To compare the installed pack with what this version of the extractor makes, add `--check --out /lib/firmware/nvidia-rs/580.178.04/gp100.fw` to the same command. It writes nothing, and says `missing or stale` when they differ.
+
+The driver asks for the pack when it starts the card. If it had already started the card when you installed the pack, close all programs that use the card and reboot.
+
+With the pack installed, the first open also loads NVIDIA's signed ACR firmware into the card's PMU and starts it, and the driver does not reset the PMU afterwards. CUDA does not run with it either. Reboot before you load NVIDIA's driver again: that worked, and going back without a reboot was not tried.
+
+**To unload the module**, unbind first every card that the driver enabled DMA for. The kernel log has `DMA ownership pins nvidia_rs` for each of them. Before that, close all programs that use any of these cards: unbinding does not wait for them and ends their work. While one of them is bound, `rmmod` fails with `Module nvidia_rs is in use`:
+
+```sh
+echo 0000:01:00.0 | sudo tee /sys/bus/pci/drivers/nvidia_rs/unbind   # repeat with the address of each such card
+lsmod | grep '^nvidia_rs_'   # unload these first, if there are any
+sudo rmmod nvidia_rs
+```
+
+---
+
 ## Troubleshooting
 
 ### `Failed to initialize NVML: GPU access blocked by the operating system`
@@ -478,12 +554,13 @@ Some custom kernels (such as CachyOS or custom Gentoo kernels) disable `CONFIG_M
 
 ### Firmware file not found (`gv100.fw` / `gp10x.fw` / `gsp_*.bin`)
 
-- **Pre-GSP cards (Maxwell / Pascal / Volta):** Extract the signed firmware packs from your installed 580.178.04 driver package:
+- **Pre-GSP cards (Maxwell / Pascal / Volta):** Extract the signed firmware packs from your installed 580.178.04 driver package. With another version installed, or none, run `sh tools/fetch_580_kernel_object.sh` first and add `--rm-object target/stock-580.178.04/nv-kernel.o_binary` to the first command:
   ```sh
   sudo python3 tools/extract_gv100_firmware.py --family all
   sudo cp -r target/firmware/nvidia-rs /lib/firmware/
   ```
   Run both commands again after an update that adds records to a pack. `install.sh` extracts only the packs that are missing, so it keeps an older file. `gp100.fw` has 24 records; the older one had 10 and no graphics firmware.
+  With `gp100_signed_gr=1` a Tesla P100 PCIe 16 GB also needs `nvidia/gp100/acr/bl.bin` and `nvidia/gp100/acr/ucode_unload.bin` of your distribution's `linux-firmware`. When one of the three files is missing or its structure is wrong, the GPU does not open and the kernel log names the file. Only the records of `gp100.fw` are compared with checksums: a changed byte in one of the two `linux-firmware` files is not noticed as long as the structure is intact. This version only checks the files; it does not put the protected region together from them, so a later version that does can still refuse a file.
 - **GSP-RM cards (Turing / Ampere / Ada / Hopper / Blackwell):** Ensure `/lib/firmware/nvidia/<version>/gsp_tu10x.bin` or `gsp_ga10x.bin` is installed (provided by your distro's `linux-firmware` or NVIDIA driver package). Turing (TU10x/TU11x) release matching, module options and verification are covered in [TURING_GUIDE.md](TURING_GUIDE.md).
   Minimal cloud images (Debian/Fedora/Arch `cloud` images) ship none of it; on Ada the `nvidia/ad102/gsp/*-580.bin` boot files can be extracted from the NVIDIA `.run` with `tools/extract_gsp_boot_ucode.py` (see [the multi-distro field report](FIELD-REPORT-ad107-multi-distro.md)).
 
@@ -628,3 +705,5 @@ If you installed `nvdriver` via `configuration.nix`:
    sudo nixos-rebuild boot
    sudo reboot
    ```
+
+The installer refuses existing administrator udev symlinks (including `/dev/null` masks). Publication validates the actual displaced entry against its snapshot and uses a no-clobber hard link; a concurrent mask or replacement is never silently overwritten. If an unexpected entry was displaced, it is restored without clobbering where possible, or retained in the reported private snapshot. Publication as well as rollback can briefly leave the live path absent. Cooperating invocations serialize on the existing policy-directory inode. Early permission-only adoption retains the prior file until old nvdriver removal is confirmed; ordinary failure or INT/TERM before that point restores it if the new policy is still the expected file. Rollback moves the displaced entry into a private snapshot before checking it, and restores with a no-clobber link. A replacement detected before or during rollback is preserved at the live path when possible, otherwise in the reported snapshot for explicit recovery. A non-cooperating administrator can still change the live path; the directory lock does not serialize arbitrary external writers, and rollback may briefly leave the path absent. SIGKILL/power loss is not a transactional rollback guarantee.

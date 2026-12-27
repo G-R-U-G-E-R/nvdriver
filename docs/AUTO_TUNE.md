@@ -153,9 +153,17 @@ request only the next step (2), confirm (4), or cancel (6). A write alone
 does not certify a clock. The driver rechecks VF, voltage, clocks, temperature
 and ECC; the tuner requires matching live telemetry, continuous kmsg and clean
 NVML ECC. An unconfirmed step expires after 20 seconds on the runtime worker.
-Cancellation or failure requests factory restoration at the next safe idle
-window. Busy hardware, a stuck worker or a lost transport can prevent recovery.
-Stop on timeout and check recovery before reusing the machine.
+Before confirmation, cancellation or failure requests factory restoration at
+the next safe idle window. Busy hardware, a stuck worker or a lost transport
+can prevent recovery. A timeout does not establish whether COMMIT arrived.
+Stop and check recovery before reusing the machine.
+
+**DONE is terminal.** A subsequent telemetry, fault-log or profile error still
+returns failure, with the confirmed divider and a warning that no factory
+restore was requested. The card can remain at that divider even with an
+unfinished testing marker on disk. Check the live clock, ECC, kernel log and
+profile before reuse. Do not retry COMMIT or delete a recovery marker. A batch
+failure does not cancel earlier confirmed selections.
 
 The profile keeps the last passed NDIV and bandwidth and a durable marker for
 an interrupted candidate. `--force` never clears that marker or a blacklist.

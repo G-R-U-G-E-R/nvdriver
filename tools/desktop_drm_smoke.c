@@ -1182,7 +1182,8 @@ static int64_t monotonic_ms(void)
 	return (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
 }
 
-static int wait_drm_flip_event(int fd, int timeout_ms, uint64_t expected_cookie)
+static int wait_drm_flip_event(int fd, int timeout_ms, uint64_t expected_cookie,
+			       uint32_t expected_crtc)
 {
 	struct pollfd pfd = { .fd = fd, .events = POLLIN };
 	uint8_t evbuf[4096]; /* DRM's per-file event space. */
@@ -1220,7 +1221,9 @@ static int wait_drm_flip_event(int fd, int timeout_ms, uint64_t expected_cookie)
 				struct drm_event_vblank flip;
 
 				memcpy(&flip, evbuf + offset, sizeof(flip));
-				if (flip.user_data == expected_cookie)
+				/* DRM_CAP_CRTC_IN_VBLANK_EVENT is always set since Linux 4.12.
+				 * An atomic request can report the same cookie on several CRTCs. */
+				if (flip.user_data == expected_cookie && flip.crtc_id == expected_crtc)
 					return 1;
 			}
 			offset += ev.length;
@@ -1343,12 +1346,12 @@ static int check_atomic_modeset_vblank(int fd, const struct smoke_result *r)
 	if (ioctl(fd, DRM_IOCTL_MODE_ATOMIC, &req) != 0)
 		goto out_blob;
 
-	/* 2. Live atomic modeset + PAGE_FLIP_EVENT -> wait for matching cookie. */
+	/* 2. Live atomic modeset + PAGE_FLIP_EVENT -> wait for this CRTC and cookie. */
 	req.flags = DRM_MODE_ATOMIC_ALLOW_MODESET | DRM_MODE_PAGE_FLIP_EVENT;
 	req.user_data = 0x11223344ULL;
 	if (ioctl(fd, DRM_IOCTL_MODE_ATOMIC, &req) != 0)
 		goto out_blob;
-	if (!wait_drm_flip_event(fd, 1000, 0x11223344ULL))
+	if (!wait_drm_flip_event(fd, 1000, req.user_data, r->first_crtc_id))
 		goto out_blob;
 
 	/* 3. Live non-modeset atomic page flip switching to fb_id2 + PAGE_FLIP_EVENT. */
@@ -1357,7 +1360,7 @@ static int check_atomic_modeset_vblank(int fd, const struct smoke_result *r)
 	req.user_data = 0x55667788ULL;
 	if (ioctl(fd, DRM_IOCTL_MODE_ATOMIC, &req) != 0)
 		goto out_blob;
-	if (!wait_drm_flip_event(fd, 1000, 0x55667788ULL))
+	if (!wait_drm_flip_event(fd, 1000, req.user_data, r->first_crtc_id))
 		goto out_blob;
 
 	/* 4. Atomic CRTC disable with PAGE_FLIP_EVENT (tests atomic_disable event delivery). */
@@ -1370,7 +1373,7 @@ static int check_atomic_modeset_vblank(int fd, const struct smoke_result *r)
 	req.user_data = 0x99aabbccULL;
 	if (ioctl(fd, DRM_IOCTL_MODE_ATOMIC, &req) != 0)
 		goto out_blob;
-	if (!wait_drm_flip_event(fd, 1000, 0x99aabbccULL))
+	if (!wait_drm_flip_event(fd, 1000, req.user_data, r->first_crtc_id))
 		goto out_blob;
 
 	ok = 1;
@@ -1497,6 +1500,14 @@ static uint32_t nvkms_first_connected_conn(int ms_fd, uint32_t dev_h, uint32_t d
 /* PCI devices root; a variable only so a test can point it at a temporary tree */
 static const char *pci_devices_root = "/sys/bus/pci/devices";
 
+static int format_sysfs_attr_path(char *path, size_t path_size, const char *root,
+				  const char *dev, const char *attr)
+{
+	int n = snprintf(path, path_size, "%s/%s/%s", root, dev, attr);
+
+	return (n < 0 || (size_t)n >= path_size) ? -1 : 0;
+}
+
 /* NVIDIA display-class PCI functions (vendor 0x10de, class 0x03xxxx); -1 when anything could not be read */
 static int count_nvidia_display_functions(const char *root)
 {
@@ -1518,7 +1529,8 @@ static int count_nvidia_display_functions(const char *root)
 			break;
 		if (e->d_name[0] == '.')
 			continue;
-		snprintf(path, sizeof(path), "%s/%s/vendor", root, e->d_name);
+		if (format_sysfs_attr_path(path, sizeof(path), root, e->d_name, "vendor") < 0)
+			goto bad;
 		f = fopen(path, "r");
 		if (!f || !fgets(vendor, sizeof(vendor), f)) {
 			if (f)
@@ -1531,7 +1543,8 @@ static int count_nvidia_display_functions(const char *root)
 			goto bad;
 		if (v != 0x10de)
 			continue;
-		snprintf(path, sizeof(path), "%s/%s/class", root, e->d_name);
+		if (format_sysfs_attr_path(path, sizeof(path), root, e->d_name, "class") < 0)
+			goto bad;
 		f = fopen(path, "r");
 		if (!f || !fgets(cls, sizeof(cls), f)) {
 			if (f)
@@ -2009,12 +2022,12 @@ static int check_modeset_ioctl(const char *override_path, int drm_fd,
 				MS_FAIL(41);
 		}
 		{
-			uint32_t stop[4], i;
+			uint32_t stop[4], j;
 
 			memcpy(stop, idle + 20, sizeof(stop));
 			/* Nothing is queued here, so a head still busy after 2 s is a wedged channel. */
-			for (i = 0; i < 4; i++)
-				if (stop[i] != 0)
+			for (j = 0; j < 4; j++)
+				if (stop[j] != 0)
 					MS_FAIL(41);
 		}
 

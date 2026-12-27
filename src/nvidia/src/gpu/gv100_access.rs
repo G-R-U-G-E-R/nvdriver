@@ -1,6 +1,6 @@
 //! Exact selected GV100 _nv031156 access validator; GPU+0x2c8 binds
 //! _nv031157 (return0), proven by the original HAL binder at chip index0x23 / PF monolithic RMindex2 (reaffirmed from prior RM0).
-use super::{byte, bytes, LoadIo};
+use super::{byte, LoadIo};
 use nv_rs_abi::NvStatus;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PciAddress {
@@ -26,18 +26,18 @@ impl AccessInputs {
     /// Decode bounded original-layout snapshots; a non-null original peer slot
     /// requires its provided snapshot, never a fabricated false property.
     pub fn decode_original_layout(gpu: &[u8], peer_2430: Option<&[u8]>) -> Result<Self, NvStatus> {
-        let address = u64::from_le_bytes(bytes(gpu, 0xd70)?);
-        let peer = u64::from_le_bytes(bytes(gpu, 0x2430)?);
+        let address = crate::le::get::u64(gpu, 0xd70).ok_or(NvStatus::INVALID_ARGUMENT)?;
+        let peer = crate::le::get::u64(gpu, 0x2430).ok_or(NvStatus::INVALID_ARGUMENT)?;
         Ok(Self {
-            gpu_908: u32::from_le_bytes(bytes(gpu, 0x908)?),
+            gpu_908: crate::le::get::u32(gpu, 0x908).ok_or(NvStatus::INVALID_ARGUMENT)?,
             gpu_90c: byte(gpu, 0x90c)? != 0,
             gpu_915: byte(gpu, 0x915)? != 0,
             gpu_917: byte(gpu, 0x917)? != 0,
-            gpu_918: u16::from_le_bytes(bytes(gpu, 0x918)?),
+            gpu_918: crate::le::get::u16(gpu, 0x918).ok_or(NvStatus::INVALID_ARGUMENT)?,
             gpu_926: byte(gpu, 0x926)? != 0,
             gpu_949: byte(gpu, 0x949)? != 0,
             gpu_963: byte(gpu, 0x963)? != 0,
-            gpu_69e4: u32::from_le_bytes(bytes(gpu, 0x69e4)?),
+            gpu_69e4: crate::le::get::u32(gpu, 0x69e4).ok_or(NvStatus::INVALID_ARGUMENT)?,
             peer_2430_100: if peer == 0 {
                 false
             } else {

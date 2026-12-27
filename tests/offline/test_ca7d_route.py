@@ -37,7 +37,7 @@ class RouteTests(unittest.TestCase):
             exe = Path(tmp) / 'test'
             subprocess.run([*cc_cmd(), '-std=gnu11', '-Wall', '-Werror',
                             '-x', 'c', '-', '-o', str(exe)], check=True, text=True,
-                           input=FIXTURE.replace('HELPERS', functions))
+                           input=FIXTURE.replace('HELPERS', functions), timeout=60)
             run_probe(exe, 'ca7d_route')
 
 

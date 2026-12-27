@@ -1014,7 +1014,7 @@ pub(crate) fn abandon(g: &mut Ga10xGpu) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// `svc` published for `g` as `link` does, without a registration (no GSP-RM) and without the pageable-fault
@@ -1036,6 +1036,22 @@ mod tests {
         let svc = retire(&FaultService::lock(), slot);
         // SAFETY: `svc` came from `Heap::into_raw` and its slot is retired, so nothing uses it after the drop.
         drop(unsafe { Heap::from_raw(svc) });
+    }
+
+    /// Runs `body` while `g` has its fault buffer published without the pageable-fault service, as after its UVM
+    /// kernel channel broke.
+    pub(crate) fn with_published_buffer(g: &Ga10xGpu, body: impl FnOnce()) {
+        // SAFETY: ServiceState, Work and InstanceTable are valid all-zero (as in `link`).
+        let svc = Heap::into_raw(unsafe { Heap::<Service>::zeroed() }.unwrap());
+        let slot = publish(g, svc);
+        body();
+        withdraw(slot);
+    }
+
+    /// The pageable-fault service of `gpu_id`, whose buffer is published, on until [`kchan_broken`] or the buffer's
+    /// withdrawal.
+    pub(crate) fn serve_pageable_faults(gpu_id: u32) {
+        hmm_on(slot_of(gpu_id).unwrap());
     }
 
     /// A channel that reuses the handles of a GR channel UVM still retains replaces its entry: the flush that the old

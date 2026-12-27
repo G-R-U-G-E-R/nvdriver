@@ -134,25 +134,14 @@ impl Pool {
         mut resolve: impl FnMut(u64) -> Result<NodeId, NvStatus>,
     ) -> Result<Self, NvStatus> {
         fn qword(raw: &[u8], offset: usize) -> Result<u64, NvStatus> {
-            Ok(u64::from_le_bytes(
-                raw.get(offset..offset + 8)
-                    .ok_or(NvStatus::INVALID_ARGUMENT)?
-                    .try_into()
-                    .map_err(|_| NvStatus::INVALID_ARGUMENT)?,
-            ))
+            crate::le::get::u64(raw, offset).ok_or(NvStatus::INVALID_ARGUMENT)
         }
         let depth = *raw.get(0x2a490).ok_or(NvStatus::INVALID_ARGUMENT)?;
         if usize::from(depth) > LEVELS {
             return Err(NvStatus::INVALID_ARGUMENT);
         }
         let records = core::array::from_fn(|i| {
-            let word = |j| {
-                u32::from_le_bytes(
-                    raw[i * 16 + j..i * 16 + j + 4]
-                        .try_into()
-                        .expect("validated original pool extent"),
-                )
-            };
+            let word = |j| crate::le::idx::u32(raw, i * 16 + j);
             Record {
                 valid: word(0),
                 word_4: word(4),
@@ -184,11 +173,7 @@ impl Node {
         mut resolve: impl FnMut(u64) -> Result<ObjectId, NvStatus>,
     ) -> Result<Self, NvStatus> {
         let flags_28 = *raw.get(0x28).ok_or(NvStatus::INVALID_ARGUMENT)?;
-        let pointer = u64::from_le_bytes(
-            raw[8..16]
-                .try_into()
-                .map_err(|_| NvStatus::INVALID_ARGUMENT)?,
-        );
+        let pointer = crate::le::get::u64(raw, 8).ok_or(NvStatus::INVALID_ARGUMENT)?;
         Ok(Self {
             object: if pointer == 0 {
                 None
@@ -206,12 +191,7 @@ impl Object {
         raw: &[u8],
         mut resolve: impl FnMut(u64) -> Result<MethodId, NvStatus>,
     ) -> Result<Self, NvStatus> {
-        let pointer = u64::from_le_bytes(
-            raw.get(8..16)
-                .ok_or(NvStatus::INVALID_ARGUMENT)?
-                .try_into()
-                .map_err(|_| NvStatus::INVALID_ARGUMENT)?,
-        );
+        let pointer = crate::le::get::u64(raw, 8).ok_or(NvStatus::INVALID_ARGUMENT)?;
         Ok(Self {
             method_8: if pointer == 0 {
                 None

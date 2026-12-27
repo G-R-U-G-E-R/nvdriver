@@ -6,7 +6,8 @@
 #
 # Supported releases; any other is refused:
 # - 580.x: nvidia_rs presents the 580 RM API (gsp_abi=580 driver_version=<release>); the stock modules come from
-#   Ubuntu's kernel/nvidia-580{,srv}{-open,} (unchanged). Stage 2 (own nvidia_rs_modeset.ko, 580's nvkms-api.h) too.
+#   Ubuntu's kernel/nvidia-580{,srv}{-open,} or, failing that, a 580 DKMS build in updates/dkms (unchanged).
+#   Stage 2 (own nvidia_rs_modeset.ko, 580's nvkms-api.h) too.
 # - the release of a compiled-in driver profile (src/nvidia/src/profile/v<major>_<minor>_<patch>.rs, e.g. 615.71.09):
 #   nvidia_rs boots that release's GSP-RM through its profile (ga10x_gsp_rm=<release>, as
 #   `GSP_RM=615 tools/ada_single_gpu_trial.sh run`); the bridge must be built for it
@@ -27,9 +28,29 @@ NV_RS_PROFILE_RS="${NV_RS_PROFILE_RS:-${NV_RS_PROFILE_DIR}.rs}"
 # Used when no stock nvidia-modeset.ko is installed, as the 580 scripts always did (Stage 2 needs none).
 NV_RS_RELEASE_DEFAULT=580.178.04
 
+# A 580 stock module that DKMS built (updates/dkms: Debian, Linux Mint, Ubuntu's nvidia-dkms-580* packages and NVIDIA's
+# own installer), in whatever compression form is installed. Prints nothing and fails when it is not there or is not
+# a 580 release: this tree's name does not state the release, as Ubuntu's kernel/nvidia-580* trees do.
+nv_rs_stock_580_dkms_ko() { # nv_rs_stock_580_dkms_ko KVER MODULE [RELEASE]
+    local path version
+    for path in "/lib/modules/$1/updates/dkms/$2.ko"{,.zst,.xz,.gz}; do
+        if [ -f "$path" ]; then
+            version="$(modinfo -F version "$path" 2>/dev/null)" || continue
+            case "$version" in
+                580.*)
+                    [ -z "${3:-}" ] || [ "$version" = "$3" ] || continue
+                    printf '%s\n' "$path"
+                    return 0
+                    ;;
+            esac # another release's leftover in this form does not hide a 580 build in the next
+        fi
+    done
+    return 1
+}
+
 # A 580 stock module at its canonical path, in whatever compression form is installed (the canonical .ko path when
 # none is, so diagnostics name it). Checks Ubuntu's desktop (`nvidia-580-open`), server (`nvidia-580srv-open`),
-# and proprietary (`nvidia-580`, `nvidia-580srv`) 580 module trees in order.
+# and proprietary (`nvidia-580`, `nvidia-580srv`) 580 module trees in order, then the DKMS tree.
 nv_rs_stock_580_ko() { # nv_rs_stock_580_ko KVER MODULE
     local dir base path
     for dir in nvidia-580-open nvidia-580srv-open nvidia-580 nvidia-580srv; do
@@ -41,6 +62,7 @@ nv_rs_stock_580_ko() { # nv_rs_stock_580_ko KVER MODULE
             fi
         done
     done
+    nv_rs_stock_580_dkms_ko "$1" "$2" && return
     printf '/lib/modules/%s/kernel/nvidia-580-open/%s.ko\n' "$1" "$2"
 }
 
@@ -66,6 +88,18 @@ nv_rs_stock_580_pair_ko() { # nv_rs_stock_580_pair_ko KVER MODULE
                 fi
             done
         fi
+    done
+    # Try every modeset file: the first 580 build in DKMS may have no matching DRM module.
+    local modeset drm version
+    for modeset in "/lib/modules/$1/updates/dkms/nvidia-modeset.ko"{,.zst,.xz,.gz}; do
+        [ -f "$modeset" ] || continue
+        version="$(modinfo -F version "$modeset" 2>/dev/null)" || continue
+        [ -n "$version" ] || continue
+        drm="$(nv_rs_stock_580_dkms_ko "$1" nvidia-drm "$version")" || continue
+        case "$2" in
+            nvidia-modeset) printf '%s\n' "$modeset"; return ;;
+            nvidia-drm) printf '%s\n' "$drm"; return ;;
+        esac
     done
     printf '/lib/modules/%s/kernel/nvidia-580-open/%s.ko\n' "$1" "$2"
 }

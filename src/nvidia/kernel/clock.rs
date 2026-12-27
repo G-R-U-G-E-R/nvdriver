@@ -12,13 +12,19 @@ impl LinuxClock {
             seconds: 0,
             microseconds: 0,
         };
+        // SAFETY: Both output pointers point to valid, aligned stack `u32` fields in `result`,
+        // and `nv_rs_clock_system_time` writes them via `ktime_get_real_ts64` before returning.
         unsafe { nv_rs_clock_system_time(&mut result.seconds, &mut result.microseconds) };
         result
     }
     pub fn monotonic_ns(&mut self) -> u64 {
+        // SAFETY: `nv_rs_clock_monotonic_ns` calls `ktime_get_ns()` with no pointer arguments or
+        // lock preconditions.
         unsafe { nv_rs_clock_monotonic_ns() }
     }
     pub fn tick_resolution_ns(&mut self) -> u64 {
+        // SAFETY: `nv_rs_clock_tick_resolution_ns` computes jiffy tick resolution from kernel
+        // constants with no pointer arguments or lock preconditions.
         unsafe { nv_rs_clock_tick_resolution_ns() }
     }
 }

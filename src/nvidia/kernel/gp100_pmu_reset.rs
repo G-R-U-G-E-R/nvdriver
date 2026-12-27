@@ -66,6 +66,8 @@ pub(crate) fn reset_pmu(guard: &mut LockedGpuRegisters) -> Result<(), i32> {
             scrubbed = true;
             break;
         }
+        // SAFETY: `nv_rs_os_busy_us` invokes Linux `udelay(10)` with a bounded microsecond delay
+        // and no pointer arguments.
         unsafe { nv_rs_os_busy_us(10) };
     }
     if !scrubbed {

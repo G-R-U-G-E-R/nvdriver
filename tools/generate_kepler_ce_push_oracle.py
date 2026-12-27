@@ -1047,7 +1047,6 @@ def _fmt_hex_words(words: list[int]) -> list[str]:
 
 
 def render_rust(cases: list[dict], results: list[dict], ranges: dict[str, tuple[int, int]], uvm_dir: Path) -> str:
-    kernel_root = uvm_dir.parent
     out: list[str] = [
         HEADER_LINE,
         "//",

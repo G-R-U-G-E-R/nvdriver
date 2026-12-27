@@ -14,6 +14,12 @@ ROOT = Path(__file__).resolve().parents[2]
 SUBPROCESS_TIMEOUT = 30
 
 
+def _write_noop_tool(path):
+    """A tool that does nothing. No link to `true`: uutils coreutils (Ubuntu 26.10) refuses to run under another name."""
+    path.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    path.chmod(0o755)
+
+
 class GuestModuleBuildTests(unittest.TestCase):
     def _setup_checkout(self, scratch, with_src=False):
         checkout = scratch / "checkout"
@@ -88,7 +94,7 @@ class GuestModuleBuildTests(unittest.TestCase):
             bin_dir = scratch / "bin"
             bin_dir.mkdir()
             for name in ("gcc", "ld", "objcopy", "python3"):
-                (bin_dir / name).symlink_to(shutil.which("true"))
+                _write_noop_tool(bin_dir / name)
             # Keep failures inside the fixture even if a selector is ignored.
             make = bin_dir / "make"
             make.write_text(
@@ -107,7 +113,7 @@ class GuestModuleBuildTests(unittest.TestCase):
                 encoding="utf-8",
             )
             make.chmod(0o755)
-            (bin_dir / "rustc").symlink_to(shutil.which("true"))
+            _write_noop_tool(bin_dir / "rustc")
             for selector in ("KERNEL_OUTPUT", "SYSOUT", "KERNEL_SOURCES", "KDIR", "SYSSRC"):
                 with self.subTest(selector=selector):
                     make_log = scratch / "make-calls.txt"
@@ -251,7 +257,7 @@ class GuestModuleBuildTests(unittest.TestCase):
             bin_dir = scratch / "bin"
             bin_dir.mkdir()
             for name in ("gcc", "ld", "objcopy", "python3"):
-                (bin_dir / name).symlink_to(shutil.which("true"))
+                _write_noop_tool(bin_dir / name)
             make_args_log = scratch / "make_args.log"
             make = bin_dir / "make"
             make.write_text(
@@ -469,7 +475,7 @@ class GuestModuleBuildTests(unittest.TestCase):
             bin_dir = scratch / "bin"
             bin_dir.mkdir()
             for name in ("gcc", "ld", "objcopy", "python3"):
-                (bin_dir / name).symlink_to(shutil.which("true"))
+                _write_noop_tool(bin_dir / name)
             env = dict(os.environ, RUSTC="true", KERNEL_OUTPUT=str(kernel),
                        PATH=f"{bin_dir}:{os.environ['PATH']}")
             env.pop("NV_RS_KBUILD_JOBS", None)

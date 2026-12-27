@@ -158,7 +158,7 @@ class GspPcieTests(unittest.TestCase):
             exe = Path(tmp) / "ports"
             subprocess.run(
                 [*cc_cmd(), "-std=c11", "-Wall", "-Wextra", "-Werror", "-x", "c", "-", "-o", exe],
-                input=MOCK + struct + "\n" + helpers + CASES, text=True, check=True,
+                input=MOCK + struct + "\n" + helpers + CASES, text=True, check=True, timeout=60,
             )
             run_probe(exe, "ga10x_pcie")
 

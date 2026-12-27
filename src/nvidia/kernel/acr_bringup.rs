@@ -366,15 +366,13 @@ fn extra(lease: &GpuLease, guard: &mut LockedGpuRegisters) -> Result<Extra, i32>
     unsafe {
         device_software::with(lease, guard, |view| {
             let mut extra = view.parent.with_image(|image| {
-                let dword = |at: usize| {
-                    u32::from_le_bytes([image[at], image[at + 1], image[at + 2], image[at + 3]])
-                };
+                let dword = |at: usize| nv_rs_core::le::idx::u32(image, at);
                 Extra {
                     // The GPU+2430 object is not constructed in this graph.
                     check: inputs::GpuCheck {
                         byte_915: image[0x915] != 0,
                         byte_917: image[0x917] != 0,
-                        word_918: u16::from_le_bytes([image[0x918], image[0x919]]),
+                        word_918: nv_rs_core::le::idx::u16(image, 0x918),
                         byte_926: image[0x926] != 0,
                         word_908: dword(0x908),
                         word_69e4: dword(0x69e4),
@@ -388,7 +386,7 @@ fn extra(lease: &GpuLease, guard: &mut LockedGpuRegisters) -> Result<Extra, i32>
                     gpu_91d: image[0x91d] != 0,
                     gpu_97c: image[0x97c] != 0,
                     gpu_997: image[0x997] != 0,
-                    gpu_e00: u16::from_le_bytes([image[0xe00], image[0xe01]]),
+                    gpu_e00: nv_rs_core::le::idx::u16(image, 0xe00),
                     gpu_252c: dword(0x252c),
                     location_override: Err(NvStatus::NOT_SUPPORTED),
                 }

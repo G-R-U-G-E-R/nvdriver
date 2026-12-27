@@ -9,6 +9,11 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  # As in build.yml: one group per PR and one for master.
+  group: generation-docs-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   generation-docs:
     runs-on: ubuntu-24.04

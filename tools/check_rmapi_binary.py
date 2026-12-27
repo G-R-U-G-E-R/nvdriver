@@ -208,7 +208,7 @@ def initialize_emulator():
 
 try:
     initialize_emulator()
-except (FileNotFoundError, RuntimeError, ValueError) as error:
+except (FileNotFoundError, RuntimeError, ValueError):
     if (_UNICORN_IMPORT_ERROR is None and __name__ != "__main__"
             and (os.environ.get("NV_KERNEL_O_BINARY") or os.environ.get("NV_RS_RM_OBJECT"))):
         raise

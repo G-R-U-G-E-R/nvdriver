@@ -829,10 +829,11 @@ def compare_artifacts(
     if odd:  # a numeric channel that reads as text or N/A in one arm is a difference, not telemetry
         hwmon_strict.append({"field": "hwmon.value_class", "channels": odd})
 
-    if len(stock_report.get("bdfs") or []) > 1:  # several GPUs: an untagged reading cannot be tied to one of them
+    if len(stock_report.get("bdfs") or []) > 1:  # several GPUs: every reading must carry a PCI BDF tag (not bare or @hwmon0)
+        bdf_re = _rvg()._BDF_RE
         for arm, gh in (("stock", stock_gpu_hw), ("rust", rust_gpu_hw)):
-            if any("@" not in k for k in gh):
-                hwmon_strict.append({"field": f"hwmon.identity.{arm}", "problem": "hwmon readings carry no GPU id with several GPUs selected"})
+            if any("@" not in k or bdf_re.fullmatch(k.split("@", 1)[1]) is None for k in gh):
+                hwmon_strict.append({"field": f"hwmon.identity.{arm}", "problem": "hwmon readings carry no PCI BDF GPU id with several GPUs selected"})
 
     same_first_gpu = stock_metrics["gpu_id"] == rust_metrics["gpu_id"]
     verdict_strict = [{"field": f"report.{arm}", "problem": why} for arm, rep in (("stock", stock_report), ("rust", rust_report))
@@ -1236,6 +1237,9 @@ def _main(argv: list[str] | None, flag: Any) -> int:
         if args.cmd is None and _rvg().USERSPACE_DIR in workload_cmd and not (ROOT / _rvg().USERSPACE_DIR).is_dir():
             ap.error(f"the default workload needs {ROOT / _rvg().USERSPACE_DIR} (the stock 580.178.04 userspace libraries), "
                      "which is missing; install it there or pass --cmd")
+        rust_ko = ROOT / _rvg().LIVE_RUST_MODULE
+        if not rust_ko.is_file():
+            ap.error(f"missing Rust driver module {rust_ko}; build it (`make modules`) before running live parity")
 
         def do_run() -> dict[str, Any]:
             arms = {}
@@ -1251,6 +1255,7 @@ def _main(argv: list[str] | None, flag: Any) -> int:
             return {**compare_artifacts(s_rep, s_log, r_rep, r_log, same_invocation=True), **stock_fields(s_rep)}
 
     tag = "-".join(b.replace(":", "_").replace(".", "_") for b in bdfs)
+    flag.check()  # before any directory exists: an early signal leaves nothing on disk
     try:
         run_dir = _rvg().make_out_dir(args.out_dir, f"parity-{tag}")
     except ValueError as exc:
@@ -1258,12 +1263,16 @@ def _main(argv: list[str] | None, flag: Any) -> int:
     print(f"run directory: {run_dir}", flush=True)
     out_path = run_dir / "parity.json"
     run_id = uuid.uuid4().hex
-    flag.check()
     phase_name = "compare_only" if args.compare_only else "hardware"  # a comparison of recorded runs touches no hardware
     _rvg().publish_json(out_path, {"run_id": run_id, "bdfs": bdfs, "phase": phase_name, "state": "started",
                                    "passed": False, "live_children": []})
+
+    def _run_checked() -> dict[str, Any]:
+        flag.check()
+        return {**do_run(), "bdfs": bdfs}
+
     diff_report = _rvg().run_lifecycle(
-        out_path, run_id, {"bdfs": bdfs}, lambda: {**do_run(), "bdfs": bdfs},
+        out_path, run_id, {"bdfs": bdfs}, _run_checked,
         flag=flag, phase=phase, tool="vfio_parity_diff", phase_name=phase_name)
     print(json.dumps(diff_report, indent=2, allow_nan=False))
     return 0 if diff_report["passed"] else 1

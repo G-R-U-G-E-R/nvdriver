@@ -132,10 +132,10 @@ fn quad(params: &[u8], offset: usize) -> u64 {
     u64::from_le_bytes(params[offset..offset + 8].try_into().unwrap())
 }
 fn put(params: &mut [u8], offset: usize, value: u32) {
-    params[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    crate::le::idx::put_u32(params, offset, value);
 }
 fn put_quad(params: &mut [u8], offset: usize, value: u64) {
-    params[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+    crate::le::idx::put_u64(params, offset, value);
 }
 
 /// One address space (OBJGVASPACE): the range the client may use and how it is managed.

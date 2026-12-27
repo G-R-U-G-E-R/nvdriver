@@ -100,11 +100,11 @@ impl Parsed {
     /// unspecified; deterministic zeros here are not full byte-parity claims.
     pub fn defined_bytes(self) -> [u8; 64] {
         let mut out = [0; 64];
-        out[0..8].copy_from_slice(&self.instance_address.to_le_bytes());
-        out[8..12].copy_from_slice(&self.instance_aperture.to_le_bytes());
-        out[12..16].copy_from_slice(&self.gfid.to_le_bytes());
-        out[16..24].copy_from_slice(&self.address.to_le_bytes());
-        out[24..32].copy_from_slice(&self.timestamp.to_le_bytes());
+        crate::le::idx::put_u64(&mut out, 0, self.instance_address);
+        crate::le::idx::put_u32(&mut out, 8, self.instance_aperture);
+        crate::le::idx::put_u32(&mut out, 12, self.gfid);
+        crate::le::idx::put_u64(&mut out, 16, self.address);
+        crate::le::idx::put_u64(&mut out, 24, self.timestamp);
         for (i, value) in [
             self.fault_type,
             self.access_type,
@@ -116,7 +116,7 @@ impl Parsed {
         .iter()
         .enumerate()
         {
-            out[32 + i * 4..36 + i * 4].copy_from_slice(&value.to_le_bytes());
+            crate::le::idx::put_u32(&mut out, 32 + i * 4, *value);
         }
         out[56] = self.flags;
         out

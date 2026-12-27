@@ -71,6 +71,8 @@ pub const CMD_GET_ACCOUNTING_STATE: u32 = 0xb02;
 pub const CMD_GET_ACCOUNTING_PIDS: u32 = 0xb04;
 /// `NV0000_CTRL_CMD_GPUACCT_GET_PROC_ACCOUNTING_INFO` (48 bytes).
 pub const CMD_GET_PROC_ACCOUNTING_INFO: u32 = 0x0b03;
+/// `NV0000_CTRL_CMD_GPUACCT_GET_PROC_ACCOUNTING_INFO_V2` (64 bytes, 615/620 interfaces).
+pub const CMD_GET_PROC_ACCOUNTING_INFO_V2: u32 = 0x0b06;
 pub const CMD_SET_INHERITED_SHARE_POLICY: u32 = 0xd04;
 /// `NV0000_CTRL_CMD_SYSTEM_GET_CLASSLIST` (132 bytes).
 pub const CMD_SYSTEM_CLASSLIST: u32 = 0x108;
@@ -260,19 +262,11 @@ impl VersionStore {
                 if len == 0 {
                     // nothing configured: the version of the interface presented (580.178.04 / 615.71.09)
                     let version = abi::identity(abi::current()).driver_version;
-                    let mut j = 0usize;
-                    while j < version.len() {
-                        out[j] = core::hint::black_box(version[j]);
-                        j += 1;
-                    }
+                    crate::le::idx::copy(&mut out[..version.len()], version);
                     out[version.len()] = 0;
                     return version.len();
                 }
-                let mut j = 0usize;
-                while j < len {
-                    out[j] = core::hint::black_box(tmp[j]);
-                    j += 1;
-                }
+                crate::le::idx::copy(&mut out[..len], &tmp[..len]);
                 out[len] = 0;
                 return len;
             }
@@ -314,22 +308,8 @@ impl VersionStore {
         let cur_len = self.copy_version(&mut cur);
         let mut cfg = [0u8; 64];
         let cfg_len = self.copy_configured(&mut cfg);
-        // Byte loops, not slice `==`: the kernel module may not call `memcmp`.
-        let same = |a: &[u8], b: &[u8]| -> bool {
-            if a.len() != b.len() {
-                return false;
-            }
-            let mut i = 0usize;
-            while i < a.len() {
-                if core::hint::black_box(a[i]) != b[i] {
-                    return false;
-                }
-                i += 1;
-            }
-            true
-        };
-        if !same(&cur[..cur_len], &cfg[..cfg_len])
-            || same(&cur[..cur_len], PRE_GSP_AUTO_DRIVER_VERSION)
+        if !crate::le::idx::eq(&cur[..cur_len], &cfg[..cfg_len])
+            || crate::le::idx::eq(&cur[..cur_len], PRE_GSP_AUTO_DRIVER_VERSION)
         {
             return false;
         }
@@ -377,11 +357,7 @@ impl VersionStore {
                     .unwrap_or(neg.len())
                     .min(MAX_DRIVER_VERSION_LEN);
                 if len > 0 {
-                    let mut i = 0usize;
-                    while i < len {
-                        out[i] = core::hint::black_box(neg[i]);
-                        i += 1;
-                    }
+                    crate::le::idx::copy(&mut out[..len], &neg[..len]);
                     out[len] = 0;
                     return len;
                 }
@@ -406,11 +382,7 @@ impl VersionStore {
                 *byte = b'?';
             }
         }
-        let mut i = 0usize;
-        while i < active_ver.len() {
-            version_string[i] = core::hint::black_box(active_ver[i]);
-            i += 1;
-        }
+        crate::le::idx::copy(&mut version_string[..active_ver.len()], active_ver);
         version_string[active_ver.len()] = 0;
     }
 
@@ -439,11 +411,7 @@ impl VersionStore {
         let active_ver = &ver_buf[..ver_len];
 
         if query {
-            let mut i = 0usize;
-            while i < ver_len {
-                request.version_string[i] = core::hint::black_box(active_ver[i]);
-                i += 1;
-            }
+            crate::le::idx::copy(&mut request.version_string[..ver_len], active_ver);
             request.version_string[ver_len] = 0;
             if nv_rs_abi::Wire::encode(&request, bytes).is_err() {
                 return -22;
@@ -454,11 +422,7 @@ impl VersionStore {
         if !strict && (exact || relaxed) {
             if let Some(in_len) = parse_cstr_version(&request.version_string) {
                 let mut neg = [0u8; 64];
-                let mut i = 0usize;
-                while i < in_len {
-                    neg[i] = core::hint::black_box(request.version_string[i]);
-                    i += 1;
-                }
+                crate::le::idx::copy(&mut neg[..in_len], &request.version_string[..in_len]);
                 let neg_slice = &neg[..in_len];
                 if !record_negotiated(neg_slice) {
                     return -12; // ENOMEM
@@ -821,6 +785,12 @@ pub trait SystemView {
     fn force_p2p(&self) -> u32 {
         FORCE_P2P_DEFAULT
     }
+    /// Whether the stock RM in this GPU table's place is the open kernel module's: every probed GPU is one it
+    /// drives (Turing and later; it refuses the pre-GSP families, which only the closed driver runs). A table without
+    /// facts for a GPU, or without GPUs, does not count as one.
+    fn open_kernel_rm(&self) -> bool {
+        false
+    }
     /// Whether the GPU's chip has no PCIe P2P mailbox; a GPU whose chip is not known has one.
     fn lacks_p2p_mailbox(&self, _gpu_id: u32) -> bool {
         false
@@ -897,8 +867,8 @@ pub fn get_pci_info<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus {
         return status::OBJECT_NOT_FOUND;
     };
     put(params, 4, domain);
-    params[8..10].copy_from_slice(&bus.to_le_bytes());
-    params[10..12].copy_from_slice(&slot.to_le_bytes());
+    crate::le::idx::put_u16(params, 8, bus);
+    crate::le::idx::put_u16(params, 10, slot);
     status::OK
 }
 
@@ -1022,7 +992,7 @@ pub fn detach_ids<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus {
 }
 
 fn put(params: &mut [u8], offset: usize, value: u32) {
-    params[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    crate::le::idx::put_u32(params, offset, value);
 }
 
 fn get(params: &[u8], offset: usize) -> u32 {
@@ -1038,11 +1008,11 @@ pub fn imex_channel_count_gmc() -> u32 {
 /// 0x1f0 `NV0000_CTRL_CMD_SYSTEM_GET_FEATURES` (4 bytes). Bit 0 is always set by the closed 580
 /// handler; bit 3 needs IMEX channels; bit 4 the test-only-code property.
 ///
-/// Under 615 the open-kernel `cliresCtrlCmdSystemGetFeatures_IMPL` (client_resource.c) starts from 0
-/// (no SLI bit) and sets bit 3 when `osImexChannelIsSupported()` (always true in the open kernel
-/// interface, os-interface.c) and `osImexChannelCount()` (= `NVreg_ImexChannelCount`, default 2048)
-/// is not 0; the stock reply on the RTX 4090 is 8 [O]. nvidia_rs has no `ImexChannelCount` parameter,
-/// so the default applies.
+/// The open-kernel `cliresCtrlCmdSystemGetFeatures_IMPL` starts from 0 (no SLI bit: 580.178.04 and 620.85.02
+/// `client_resource.c:806-835`) and sets bit 3 when `osImexChannelIsSupported()` (always true in the open kernel
+/// interface, os-interface.c) and `osImexChannelCount()` is not 0. Under 615 (`NVreg_ImexChannelCount`, default 2048,
+/// as nvidia_rs has no `ImexChannelCount` parameter) the stock reply on the RTX 4090 is 8 [O]; under 580 with the
+/// open module in place ([`SystemView::open_kernel_rm`]) stock 620.85.02 answers 8 on the RTX 3090 [O].
 pub fn features<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus {
     if params.len() < 4 {
         return status::INVALID_PARAM_STRUCT;
@@ -1053,7 +1023,11 @@ pub fn features<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus {
     } else {
         system.imex_channel_count()
     };
-    let mut mask = if r615 { 0 } else { 1 };
+    let mut mask = if r615 || system.open_kernel_rm() {
+        0
+    } else {
+        1
+    };
     if imex != 0 {
         mask |= 8;
     }
@@ -1145,9 +1119,7 @@ pub fn p2p_get_caps_v2<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus
         // Observed on stock Tesla V100 (`0000:1a:00.0`): caps=0x67, status[2,3,7,8]=5.
         put(params, 0x84, 0x67);
         const SINGLE_STATUS: [u8; 12] = [0, 0, 5, 5, 0, 0, 0, 5, 5, 0, 0, 0];
-        for (i, &b) in SINGLE_STATUS.iter().enumerate() {
-            params[0x90 + i] = core::hint::black_box(b);
-        }
+        crate::le::idx::copy(&mut params[0x90..0x9c], &SINGLE_STATUS);
     } else {
         let mut all_nvlink = true;
         let mut all_p2p_allowed = true;
@@ -1173,9 +1145,7 @@ pub fn p2p_get_caps_v2<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus
             put(params, 0x88, 0x30); // p2pOptimalReadCEs
             put(params, 0x8c, 0x30); // p2pOptimalWriteCEs
             const NVLINK_STATUS: [u8; 12] = [0, 0, 0, 0, 0, 5, 0, 5, 5, 0, 0, 0];
-            for (i, &b) in NVLINK_STATUS.iter().enumerate() {
-                params[0x90 + i] = core::hint::black_box(b);
-            }
+            crate::le::idx::copy(&mut params[0x90..0x9c], &NVLINK_STATUS);
         } else if all_p2p_allowed {
             // Exact `_nv000117rm` PCIe BAR1 P2P path (`p2p_type == 1`):
             // READ (0x1) | WRITE (0x2) | PCI (0x4) | BAR1 (0x40) = 0x47; no LOOPBACK (0x20).
@@ -1189,9 +1159,7 @@ pub fn p2p_get_caps_v2<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus
                 };
             put(params, 0x84, peer_caps);
             const PEER_STATUS: [u8; 12] = [0, 0, 5, 5, 0, 5, 0, 5, 5, 0, 0, 0];
-            for (i, &b) in PEER_STATUS.iter().enumerate() {
-                params[0x90 + i] = core::hint::black_box(b);
-            }
+            crate::le::idx::copy(&mut params[0x90..0x9c], &PEER_STATUS);
         } else {
             // PCIe P2P disabled (`force_p2p=0`) or blocked by a translating IOMMU where
             // raw physical BAR0/BAR1 peer DMA would fault: report P2P unsupported so CUDA
@@ -1281,6 +1249,22 @@ pub fn video_links<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus {
     for word in 0..WORDS {
         crate::le::idx::put_u32_opaque(params, 4 * word, INVALID_ID);
     }
+    status::OK
+}
+
+/// `NV0000_CTRL_CMD_GPU_GET_SVM_SIZE` (8 bytes: `gpuId`, `svmSize`).
+pub const CMD_GPU_GET_SVM_SIZE: u32 = 0x240;
+
+/// 0x240 `NV0000_CTRL_CMD_GPU_GET_SVM_SIZE`. `cliresCtrlCmdGpuGetSvmSize_IMPL` (580.178.04 `client_resource.c`) gives 0
+/// for every GPU that `gpumgrGetGpuFromId` finds. Another id is an invalid argument and leaves the block untouched.
+pub fn svm_size<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus {
+    if params.len() < 8 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    if find_attached(system, get(params, 0)).is_none() {
+        return status::INVALID_ARGUMENT;
+    }
+    put(params, 4, 0);
     status::OK
 }
 
@@ -1405,9 +1389,7 @@ pub fn system_cpu_info<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus
     let Some(info) = system.cpu_info() else {
         return status::NOT_SUPPORTED;
     };
-    for byte in &mut params[..108] {
-        *byte = core::hint::black_box(0);
-    }
+    crate::le::idx::zero(&mut params[..108]);
     put(params, 0x00, info.cpu_type);
     put(params, 0x04, info.capabilities);
     put(params, 0x08, info.clock_mhz);
@@ -1416,11 +1398,7 @@ pub fn system_cpu_info<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus
     put(params, 0x14, info.data_cache_line_bytes);
     put(params, 0x18, info.num_logical_cpus);
     put(params, 0x1c, info.num_physical_cpus);
-    let mut i = 0usize;
-    while i < 52 {
-        params[0x20 + i] = core::hint::black_box(info.name[i]);
-        i += 1;
-    }
+    crate::le::idx::copy(&mut params[0x20..0x54], &info.name);
     put(params, 0x54, info.family);
     put(params, 0x58, info.model);
     params[0x5c] = info.stepping;
@@ -1631,9 +1609,7 @@ pub fn p2p_caps_matrix(system: &dyn SystemView, params: &mut [u8]) -> NvStatus {
             return status::INVALID_ARGUMENT;
         }
     }
-    for byte in &mut params[72..1352] {
-        *byte = core::hint::black_box(0);
-    }
+    crate::le::idx::zero(&mut params[72..1352]);
     let effective_b = if count_b == 0 { count_a } else { count_b };
     for a in 0..count_a {
         let id_a = get(params, 8 + 4 * a);
@@ -1718,6 +1694,26 @@ pub fn get_proc_accounting_info(system: &dyn SystemView, params: &[u8]) -> NvSta
     status::OBJECT_NOT_FOUND
 }
 
+/// 0x0b06 (`NV0000_CTRL_CMD_GPUACCT_GET_PROC_ACCOUNTING_INFO_V2`, 64 bytes, 615/620 interfaces): `gpuId` (+0),
+/// `pid` (+4), `subPid` (+8), then the V1 fields with `sampleCount`, `sumGpuUtil` and `sumFbUtil` added.
+/// `cliresCtrlCmdGpuAcctGetProcAccountingInfo_v2_IMPL` and `_gpuacctGetProcAcctInfo` (620.85.02 open RM
+/// `client_resource.c`, `gpu_acct.c:1239-`) answer an unknown `gpuId` with INVALID_ARGUMENT and a process without an
+/// entry with OBJECT_NOT_FOUND. Accounting is always disabled here, so no process has one: OBJECT_NOT_FOUND,
+/// parameters untouched, as stock 620.85.02 answers on an RTX 3090 with accounting disabled [O].
+pub fn get_proc_accounting_info_v2(system: &dyn SystemView, params: &[u8]) -> NvStatus {
+    if params.len() != 64 {
+        return status::INVALID_ARGUMENT;
+    }
+    let gpu_id = get(params, 0);
+    let attached = (0..MAX_GPUS)
+        .filter_map(|i| system.attached(i))
+        .any(|g| g.gpu_id == gpu_id);
+    if !attached {
+        return status::INVALID_ARGUMENT;
+    }
+    status::OBJECT_NOT_FOUND
+}
+
 /// 0x0b04 `_nv019612rm` (`NV0000_CTRL_CMD_GPU_GET_ACCOUNTING_PIDS`, 16012 bytes):
 /// `gpuId` (+0), caller-owned payload through +16004, and the PID count at +16008. The
 /// original requires this exact size; an attached GPU returns OK and writes only the
@@ -1739,9 +1735,9 @@ pub fn get_accounting_pids(system: &dyn SystemView, params: &mut [u8]) -> NvStat
 
 /// The destination is already zero, which terminates the string.
 fn put_string(params: &mut [u8], offset: usize, text: &[u8]) {
-    for (target, byte) in params[offset..].iter_mut().zip(text) {
-        *target = core::hint::black_box(*byte);
-    }
+    let dst = &mut params[offset..];
+    let len = dst.len().min(text.len());
+    crate::le::idx::copy(&mut dst[..len], &text[..len]);
 }
 
 /// 0x13e `NV0000_CTRL_CMD_SYSTEM_GET_BUILD_VERSION_V2` (1032 bytes). The original clears
@@ -1760,9 +1756,7 @@ pub fn build_version_v2_with_version(
     if params.len() < 1032 {
         return status::INVALID_PARAM_STRUCT;
     }
-    for byte in params.iter_mut() {
-        *byte = core::hint::black_box(0);
-    }
+    crate::le::idx::zero(params);
     let mut ver = [0u8; 64];
     let ver_len = store.copy_effective(&mut ver, negotiated);
     let id = abi::identity(abi::current());
@@ -1902,11 +1896,7 @@ pub fn build_version_with_version(
     }
     let mut ver = [0u8; 64];
     let ver_len = store.copy_effective(&mut ver, negotiated);
-    let mut i = 0usize;
-    while i < ver_len {
-        writes.driver_version[i] = core::hint::black_box(ver[i]);
-        i += 1;
-    }
+    crate::le::idx::copy(&mut writes.driver_version[..ver_len], &ver[..ver_len]);
     writes.driver_version[ver_len] = 0;
     writes.driver_version_len = ver_len;
     let id = abi::identity(abi::current());
@@ -2024,7 +2014,7 @@ impl SharePolicy {
         Self {
             target: get(params, 0),
             access_mask: get(params, 4),
-            kind: u16::from_le_bytes([params[8], params[9]]),
+            kind: crate::le::idx::u16(params, 8),
             action: params[10],
             retired: 0,
         }
@@ -2298,6 +2288,31 @@ pub(crate) mod tests {
         let mut mask = [0u8; 4];
         assert_eq!(features(&ONE, &mut mask), status::OK);
         assert_eq!(mask, [1, 0, 0, 0]);
+    }
+    #[test]
+    fn features_of_the_580_open_kernel_rm() {
+        // stock 620.85.02 (open kernel module) on the RTX 3090 answers 8: no SLI bit, IMEX channels [O]
+        struct Open;
+        impl SystemView for Open {
+            fn probed(&self, index: usize) -> Option<ProbedGpu> {
+                ONE.probed(index)
+            }
+            fn attached(&self, index: usize) -> Option<AttachedGpu> {
+                ONE.attached(index)
+            }
+            fn imex_channel_count(&self) -> u32 {
+                2048
+            }
+            fn open_kernel_rm(&self) -> bool {
+                true
+            }
+        }
+        crate::rmapi::abi::set_thread_override(Some(crate::rmapi::abi::Abi::R580));
+        let mut mask = [0xa5u8; 4];
+        let st = features(&Open, &mut mask);
+        crate::rmapi::abi::set_thread_override(None);
+        assert_eq!(st, status::OK);
+        assert_eq!(mask, [8, 0, 0, 0]);
     }
     #[test]
     fn features_of_the_615_open_kernel_rm() {

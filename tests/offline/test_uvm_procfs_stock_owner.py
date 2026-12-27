@@ -184,6 +184,7 @@ class StockUvmOwnerTest(unittest.TestCase):
             subprocess.run(
                 [os.environ.get("CC", "cc"), "-std=c11", "-Wall", "-Wextra", "-Werror", src, "-o", binary],
                 check=True,
+                timeout=60,
             )
             subprocess.run([binary], check=True, timeout=5)
 

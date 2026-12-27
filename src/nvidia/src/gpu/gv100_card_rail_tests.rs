@@ -233,3 +233,50 @@ fn tables_with_too_much_work_are_refused() {
         assert_eq!(card_of(&rom, Some(1949)).is_some(), used, "{first}");
     }
 }
+
+/// Both `ClkTables::parse` and `parse_clk_prog_master_ratio` must select the same last valid BIT 'C' v2 token.
+#[test]
+fn card_rail_uses_last_valid_bit_c_v2_token() {
+    use clocks::{DOMAIN, PROG};
+    const C2: usize = 0xa00;
+    const DOMAIN2: usize = 0xa40;
+    const PROG2: usize = 0xac0;
+    let good = card(1949);
+    let mut rom = rom();
+    // Build a second complete BIT 'C' v2 table set whose GPC program is index 1 (equation 3),
+    // while row 0 in both tables carries the wrong equation (4 = flat 405 MHz).
+    rom.copy_within(0x20..0x3c, C2);
+    rom[C2 + 8..C2 + 12].copy_from_slice(&(DOMAIN2 as u32).to_le_bytes());
+    rom[C2 + 12..C2 + 16].copy_from_slice(&(PROG2 as u32).to_le_bytes());
+    rom.copy_within(DOMAIN..DOMAIN + 7 + 9 * 10, DOMAIN2);
+    for domain in [0, 2, 7] {
+        let row = DOMAIN2 + 7 + 9 * domain;
+        rom[row + 1] += 1;
+        rom[row + 2] += 1;
+    }
+    rom.copy_within(PROG..PROG + 8 + 5 * 27, PROG2);
+    rom.copy_within(PROG2 + 8..PROG2 + 8 + 5 * 27, PROG2 + 8 + 27);
+    rom[PROG2 + 8 + 25] = 4;
+    rom[PROG + 8 + 25] = 4;
+    let c1_tok = [b'C', 2, 0x1c, 0, 0x20, 0];
+    let c2_tok = [b'C', 2, 0x1c, 0, C2 as u8, (C2 >> 8) as u8];
+    let p_tok = [b'P', 2, 0x74, 0, 0x60, 6];
+    let set_dir = |rom: &mut [u8], t0: [u8; 6], t1: [u8; 6]| {
+        rom[10] = 3;
+        rom[11] = rom[..11].iter().fold(0u8, |sum, b| sum.wrapping_sub(*b));
+        rom[12..18].copy_from_slice(&t0);
+        rom[18..24].copy_from_slice(&t1);
+        rom[24..30].copy_from_slice(&p_tok);
+    };
+    // Two complete BIT 'C' v2 tokens: first has GPC program 0, last has GPC program 1.
+    set_dir(&mut rom, c1_tok, c2_tok);
+    assert_eq!(card_of(&rom, Some(1949)), Some(good));
+    // A BIT 'C' v1 token before the valid v2 token must not drop the curve.
+    set_dir(&mut rom, [b'C', 1, 0x10, 0, 0x20, 0], c2_tok);
+    assert_eq!(card_of(&rom, Some(1949)), Some(good));
+    // Trailing v1 or short v2 (< 0x18 bytes) tokens after the valid v2 token are ignored.
+    for trailing in [[b'C', 1, 0x10, 0, 0x20, 0], [b'C', 2, 0x17, 0, 0x20, 0]] {
+        set_dir(&mut rom, c2_tok, trailing);
+        assert_eq!(card_of(&rom, Some(1949)), Some(good));
+    }
+}

@@ -196,6 +196,8 @@ struct Software {
 #[inline(never)]
 fn software(lease: &GpuLease, guard: &mut LockedGpuRegisters) -> Result<Software, i32> {
     let pci = guard.pci_token();
+    // SAFETY: caller holds `guard` (the GPU operation mutex) and the callback only reads
+    // retained software/registry views without re-acquiring the GPU operation mutex.
     unsafe {
         device_software::with(lease, guard, |mut view| {
             let default_us = view
@@ -203,13 +205,9 @@ fn software(lease: &GpuLease, guard: &mut LockedGpuRegisters) -> Result<Software
                 .map_err(|_| -95)?;
             let gpu = view.timeout_key();
             let mut software = view.parent.with_image(|image| {
-                let dword = |at: usize| {
-                    image
-                        .get(at..at + 4)
-                        .map(|bytes| u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
-                };
+                let dword = |at: usize| nv_rs_core::le::get::u32(image, at);
                 let byte = |at: usize| image.get(at).is_some_and(|value| *value != 0);
-                let word_918 = u16::from_le_bytes([image[0x918], image[0x919]]);
+                let word_918 = nv_rs_core::le::idx::u16(image, 0x918);
                 Software {
                     default_us,
                     gpu,
@@ -534,9 +532,9 @@ fn engine_table<'a>(
     if !storage.aligned_for::<Cache>() || !topology.aligned_for::<Topology>() {
         return None;
     }
-    // Both allocations are exclusively owned, large enough and live for 'a.
-    // The allocator's zeroes are a valid topology and a valid empty cache
-    // (the contract stated at `EngineCache`).
+    // SAFETY: `storage` and `topology` are distinct, exclusively owned zeroed allocations sized
+    // for `Cache` and `Topology` and aligned (checked above) for lifetime `'a`; all-zeroes is a
+    // valid `Topology` and empty `EngineCache`.
     let (cache, scratch) = unsafe {
         (
             &mut *storage.pointer.cast::<Cache>().as_ptr(),
@@ -566,8 +564,9 @@ fn build_owners(
     for owner in owners.iter_mut() {
         owner.write(None);
     }
-    // Initialized by the loop above.
     let owners =
+        // SAFETY: every element of `owners` (`[MaybeUninit<Option<load::Owner>>; MAX_RUNLISTS]`)
+        // was initialized to `None` in the loop above, and `MaybeUninit<T>` is `#[repr(transparent)]`.
         unsafe { &mut *(owners as *mut Owners as *mut [Option<load::Owner>; MAX_RUNLISTS]) };
     let engines = hardware_engine_count(records).map_err(|_| MISSING_ENGINE_TABLE)?;
     let mut runlists = 0;
@@ -709,8 +708,9 @@ fn level(
         notes.note(NOTE_STAGE, STAGE_REFUSED);
         return Err(-95);
     };
-    // Exclusively owned, large enough and aligned (checked above) until the
-    // end of this function; `build_owners` writes every element.
+    // SAFETY: `owners` is an exclusively owned allocation sized and aligned for `Owners`
+    // (checked above) that lives until the end of this function; `MaybeUninit` elements require
+    // no prior initialization and `build_owners` initializes every element.
     let owners = unsafe { &mut *owners.pointer.cast::<Owners>().as_ptr() };
     let runlists = match build_owners(records, &mut heap, channels, owners, notes) {
         Ok(runlists) => runlists,
@@ -720,8 +720,9 @@ fn level(
             return Err(-95);
         }
     };
-    // `build_owners` initialized every element.
     let owners =
+        // SAFETY: `build_owners` succeeded and initialized every `MaybeUninit` element of `owners`
+        // before returning, and `MaybeUninit<T>` is `#[repr(transparent)]`.
         unsafe { &mut *(owners as *mut Owners as *mut [Option<load::Owner>; MAX_RUNLISTS]) };
     let engines = records.len().saturating_sub(1);
     notes.note(

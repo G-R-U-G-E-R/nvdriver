@@ -1970,9 +1970,11 @@ class TestRmapiAmdv1Nl7Guard(unittest.TestCase):
                 [cc, "-std=c11", "-Wall", "-Wextra", "-Werror", *extra_cflags, str(src_path), "-o", str(bin_path)],
                 capture_output=True,
                 text=True,
+                check=False,
+                timeout=60,
             )
             self.assertEqual(compile_proc.returncode, 0, compile_proc.stderr)
-            run_proc = subprocess.run([str(bin_path)], capture_output=True, text=True, timeout=10)
+            run_proc = subprocess.run([str(bin_path)], capture_output=True, text=True, check=False, timeout=10)
             self.assertEqual(run_proc.returncode, 0, run_proc.stderr)
 
     def test_with_iommu_api(self) -> None:

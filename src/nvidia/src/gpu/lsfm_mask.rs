@@ -478,7 +478,7 @@ pub fn signature_prepared(record: &[u8]) -> Option<Prepared> {
     }
     let zero = |start: usize| record[start..start + 32].iter().all(|byte| *byte == 0);
     Some(Prepared::Signature {
-        word_608: u32::from_le_bytes([record[72], record[73], record[74], record[75]]),
+        word_608: crate::le::idx::u32(record, 72),
         production_zero: zero(0),
         debug_zero: zero(32),
     })

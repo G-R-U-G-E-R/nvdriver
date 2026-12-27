@@ -5,15 +5,13 @@ use nv_rs_abi::NvStatus;
 pub const BYTES: usize = 0x384;
 pub const MAX_GPUS: usize = 32;
 pub fn initialize(image: &mut [u8; BYTES]) {
-    for byte in image.iter_mut() {
-        *byte = core::hint::black_box(0);
-    }
+    crate::le::idx::zero(image);
     image[0] = 1;
     for offset in [4, 8, 12] {
-        image[offset..offset + 4].copy_from_slice(&0x811c9dc5u32.to_le_bytes());
+        crate::le::idx::put_u32(image, offset, 0x811c9dc5);
     }
     for slot in 0..MAX_GPUS {
-        image[0x40 + slot * 2..0x42 + slot * 2].copy_from_slice(&0x3bu16.to_le_bytes());
+        crate::le::idx::put_u16(image, 0x40 + slot * 2, 0x3b);
     }
 }
 /// Original028861 case-folded, alternating-high-bit FNV variant, not ordinary

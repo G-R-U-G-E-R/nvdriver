@@ -157,8 +157,11 @@ predecessor and would replace a report made against another base.
 
 A report compares a release with its base only. What is still open in the base's report (and, in turn, its base's)
 is open in the release as well: `open_items` adds those items, each id once, and they are closed in the
-`reviewed.json` of the release whose report raised them (for 621.73.03's inherited items, 620.85.02's), not in the
-release's own. 621.73.03 against 620.85.02 lists no item of its own, but carries the 24 still open in 620.85.02.
+`reviewed.json` of the release whose report raised them (for 621.73.03's inherited items, 620.85.02's or 615.71.09's), not in the
+release's own. For example, 621.73.03 against 620.85.02 lists no blocking item of its own (4 data and 1
+informational hardware line). All four compiled-in profiles (`615.71.09`, `620.73.04`, `620.85.02`, `621.73.03`)
+currently have `open_items: 0` offline, while bare-`master` silicon trial runs are to be recorded in
+[docs/PARITY_AND_UNLOCKS.md](PARITY_AND_UNLOCKS.md).
 
 Then: `python3 tools/driver_profile.py generate --check` (also run by `make check`; it reports a profile whose
 Rust files do not match its data and report, e.g. after a `report` or `add` that stopped before `generate` ended),

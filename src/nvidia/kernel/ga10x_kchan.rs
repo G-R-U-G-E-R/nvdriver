@@ -178,6 +178,9 @@ impl KernelCeChannel {
     /// (`nv_rs_rmapi_abandon_pages_locked`). The coherence pin goes first; nothing maps them again.
     pub(crate) fn abandon_pages(&mut self) {
         if self.pb_token != 0 {
+            // SAFETY: Called under `nv_rs_rmapi_node_lock` (module doc); `self.pb_token` is
+            // the live OS page allocation owned by this channel, unpinned before transferring
+            // ownership to the abandoned-page list, and forgotten immediately below.
             unsafe {
                 nv_rs_rmapi_os_mem_unpin_atomic(self.pb_token);
                 nv_rs_rmapi_os_abandon_pages(self.pb_token);
@@ -193,6 +196,9 @@ impl KernelCeChannel {
     /// them.
     pub(crate) fn free_pages_after_gsp_stop(&mut self) {
         if self.pb_token != 0 {
+            // SAFETY: Called under `nv_rs_rmapi_node_lock` only after `gsp.fini()` confirmed
+            // GSP-RM and falcons stopped; `self.pb_token` is owned by this channel and cleared
+            // immediately below so it is freed at most once.
             unsafe { nv_rs_rmapi_os_free_pages(self.pb_token) };
             self.pb_forget();
         }
@@ -417,6 +423,8 @@ fn channel(
             mthd: s.mthd,
             mthd_size: s.mthd_size,
             notifier: s.notifier,
+            // SAFETY: `nv_rs_os_tgid` reads the current task's thread-group ID with no pointer
+            // arguments or memory-safety preconditions.
             process_id: unsafe { nv_rs_os_tgid() },
             userd_sysmem: s.userd_sysmem,
         };
@@ -557,11 +565,15 @@ fn alloc_memory(g: &mut Ga10xGpu, cfg: &KchanConfig) -> Result<(), Fail> {
     let pages = u64::from(geo.channel_pages);
     let mut token = 0u64;
     let st =
+        // SAFETY: Called under `nv_rs_rmapi_node_lock` (module doc); `&mut token` is a valid
+        // aligned out-pointer receiving the newly allocated OS page token on status 0.
         unsafe { nv_rs_rmapi_os_alloc_pages(pages, 0x1000, false, geo.channel_cache, &mut token) };
     if st != 0 {
         return Err(Fail::status(Step::ChannelBuffer, st));
     }
     ch(g, cfg).pb_token = token;
+    // SAFETY: Called under `nv_rs_rmapi_node_lock`; `token` is the live `pages`-page
+    // allocation just created above, and `pages << 12` matches its byte length.
     let st = unsafe { nv_rs_rmapi_os_kernel_map(token, pages << 12) };
     if st != 0 {
         return Err(Fail::status(Step::ChannelBuffer, st));
@@ -570,10 +582,14 @@ fn alloc_memory(g: &mut Ga10xGpu, cfg: &KchanConfig) -> Result<(), Fail> {
     // DMA sync between CPU and GPU, so the pages must stay coherent with every GPU mapping of them: pinned before the
     // first DMA mapping (the PTEs and USERD below), a bounced or non-coherent mapping is refused
     // (`NV_ERR_NOT_SUPPORTED`) and the build fails. The pin goes with the pages (`nv_rs_rmapi_alloc_destroy`).
+    // SAFETY: Called under `nv_rs_rmapi_node_lock`; `g.gpu_id` identifies this GPU and
+    // `token` is the live `pages`-page allocation mapped above.
     let st = unsafe { nv_rs_rmapi_os_mem_pin_atomic(g.gpu_id, token, 0, pages << 12) };
     if st != 0 {
         return Err(Fail::status(Step::ChannelBuffer, st));
     }
+    // SAFETY: Called under `nv_rs_rmapi_node_lock`; `token` was kernel-mapped above and
+    // returns its kernel virtual address (or 0 on failure, checked for null below).
     let cpu = unsafe { nv_rs_rmapi_os_kernel_address(token) } as *mut u32;
     if cpu.is_null() {
         return Err(Fail::errno(Step::ChannelBuffer, ENOMEM));
@@ -587,6 +603,8 @@ fn alloc_memory(g: &mut Ga10xGpu, cfg: &KchanConfig) -> Result<(), Fail> {
 
     if let (true, Some(page)) = (s.userd_sysmem, geo.userd_page) {
         let mut dma = 0u64;
+        // SAFETY: Called under `nv_rs_rmapi_node_lock`; `token` is the live pinned allocation,
+        // `page` is its configured USERD page index, and `&mut dma` is a valid out-pointer.
         let st = unsafe { nv_rs_rmapi_os_page_dma(g.gpu_id, token, u64::from(page), &mut dma) };
         if st != 0 {
             return Err(Fail::status(Step::ChannelBuffer, st));
@@ -693,6 +711,9 @@ fn map(g: &mut Ga10xGpu, cfg: &KchanConfig) -> Result<(), Fail> {
     let (mut first, mut count) = (0u64, 0u64);
     for i in 0..u64::from(geo.channel_pages) {
         let mut dma = 0u64;
+        // SAFETY: Called under `nv_rs_rmapi_node_lock` (module doc); `token` is the live
+        // `geo.channel_pages`-page allocation for `g.gpu_id`, `i < geo.channel_pages`, and
+        // `&mut dma` is a valid out-pointer.
         let st = unsafe { nv_rs_rmapi_os_page_dma(g.gpu_id, token, i, &mut dma) };
         if st != 0 {
             return Err(Fail::status(Step::Map, st));
@@ -866,6 +887,9 @@ fn release_with(g: &mut Ga10xGpu, cfg: &KchanConfig, idle: bool, drain: Option<f
         s.userd_sysmem,
     );
     if pb_token != 0 {
+        // SAFETY: Under `nv_rs_rmapi_node_lock`, either setup failed before client creation
+        // or the required client free, FB flush and TLB invalidation succeeded. This channel
+        // owns `pb_token` and `pb_forget()` clears it immediately after the free.
         unsafe { nv_rs_rmapi_os_free_pages(pb_token) };
         ch(g, cfg).pb_forget();
     }

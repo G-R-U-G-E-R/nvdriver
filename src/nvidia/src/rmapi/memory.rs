@@ -70,6 +70,11 @@ pub const CMD_P2P_UNREGISTER_VIDMEM: u32 = 0x503c_0105;
 pub const CMD_MEM_SURFACE_INFO: u32 = 0x0041_0110;
 /// 0x410118 `NV0041_CTRL_CMD_GET_MEM_PAGE_SIZE` (8 bytes; `_nv043651rm`).
 pub const CMD_MEM_PAGE_SIZE: u32 = 0x0041_0118;
+/// 0x410103 `NV0041_CTRL_CMD_GET_SURFACE_PHYS_ATTR` (48 bytes; `memCtrlCmdGetSurfacePhysAttrLvm`). Exported by the
+/// GMCAPI releases' tables, not by 580.178.04's; nvidia-modeset's EVO4 (Blackwell display) surface descriptors use it.
+pub const CMD_MEM_SURFACE_PHYS_ATTR: u32 = 0x0041_0103;
+/// Its parameter block's size (`NV0041_CTRL_GET_SURFACE_PHYS_ATTR_PARAMS`).
+pub const SURFACE_PHYS_ATTR_PARAMS: u32 = 48;
 pub const ADDR_SPACE_SYSMEM: u32 = 1;
 pub const ADDR_SPACE_FBMEM: u32 = 2;
 pub const ADDR_SPACE_REGMEM: u32 = 3;
@@ -149,10 +154,10 @@ fn quad(bytes: &[u8], offset: usize) -> u64 {
     u64::from_le_bytes(bytes[offset..offset + 8].try_into().unwrap())
 }
 fn put(bytes: &mut [u8], offset: usize, value: u32) {
-    bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    crate::le::idx::put_u32(bytes, offset, value);
 }
 fn put_quad(bytes: &mut [u8], offset: usize, value: u64) {
-    bytes[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+    crate::le::idx::put_u64(bytes, offset, value);
 }
 
 /// The fields of `NV_MEMORY_ALLOCATION_PARAMS` the constructors read or write. The other
@@ -2908,6 +2913,15 @@ const _: () = {
     assert!(offset_of!(OsDescPin, created_id) == 32);
 };
 
+/// [`os_desc_prepin`] for a user ioctl: a request the dispatcher refuses (wrong node or
+/// size) never pins, as stock's `rm_ioctl` refuses it before `RmAllocOsDescriptor`.
+pub fn os_desc_prepin_ioctl(escape: u32, top: &[u8], control_node: bool) -> Option<OsDescriptor> {
+    match super::escape::route(escape, top.len(), control_node, 0) {
+        super::escape::Route::Fail(_) => None,
+        super::escape::Route::Accept { .. } => os_desc_prepin(escape, top),
+    }
+}
+
 /// Decodes the user range from the copied ioctl packet before the node mutex is acquired.
 pub fn os_desc_prepin(escape: u32, top: &[u8]) -> Option<OsDescriptor> {
     // NVOS32 AllocOsDesc carries an application VA, not an OS page token.
@@ -3114,6 +3128,11 @@ pub trait OsMemory {
     /// sees it (`os_find_ns_pid`: `pid_vnr`), or 0 when that namespace cannot see it.
     fn caller_ns_pid(&self, pid: u32) -> u32 {
         pid
+    }
+    /// The calling task is in the init PID namespace (`os_is_init_ns`: `task_active_pid_ns(current) ==
+    /// &init_pid_ns`).
+    fn caller_in_init_pid_ns(&self) -> bool {
+        true
     }
     /// Validates and retains a `/dev/nvidia-caps` file descriptor for `minor`
     /// (`osRmCapAcquire` / `nv_cap_validate_and_dup_fd`, `os.c:4992-5073`, `nv-caps.c:506-559`).
@@ -3728,7 +3747,8 @@ pub struct Object {
     /// Bytes of the object (`Memory::Length`).
     pub size: u64,
     pub backing: Backing,
-    /// The ThirdPartyP2P object the video memory is registered with (0x503c0104).
+    /// The ThirdPartyP2P object the video memory is registered with (0x503c0104), 0 for none. A copy of the object
+    /// starts without a registration. The registered address is not kept (stock divergence SD-273).
     pub p2p: u32,
     /// True when allocated with `NVOS32_ATTR2_PROTECTION_DEVICE_READ_ONLY`.
     pub device_read_only: bool,
@@ -8279,6 +8299,15 @@ impl<A: RmAlloc> Table<A> {
     pub fn find_mut(&mut self, client: u32, handle: u32) -> Option<&mut Object> {
         let slot = self.obj_slot(client, handle)?;
         self.objects[slot].as_mut()
+    }
+    /// Ends every registration with the ThirdPartyP2P object `p2p` of `client`, which is being freed
+    /// (`thirdpartyp2pDestruct_IMPL`, 580.178.04 `third_party_p2p.c`).
+    pub(super) fn end_p2p_registrations(&mut self, client: u32, p2p: u32) {
+        for object in self.objects.iter_mut().flatten() {
+            if object.client == client && object.p2p == p2p {
+                object.p2p = 0;
+            }
+        }
     }
     pub(super) fn object_id(&self, client: u32, handle: u32) -> Option<u64> {
         self.obj_slot(client, handle)

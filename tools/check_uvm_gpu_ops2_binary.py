@@ -1364,8 +1364,8 @@ def channel_cases(world):
             E.wd(retained + offset, handle)
             if handle:
                 API.canned_handles.add(handle)
-        status = world.call("rm_gpu_ops_release_channel", retained, canned={},
-                            lock_fail=lock_fail)
+        world.call("rm_gpu_ops_release_channel", retained, canned={},
+                   lock_fail=lock_fail)
         run.op(f"release_channel 0 {count:x} {tsg:x} {share:x} {retainer:x}", 0)
 
     device, space = start("chan-release")

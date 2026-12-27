@@ -1,9 +1,15 @@
 """run_gl_egl_gbm_probe of tools/verify_desktop_acceptance.sh: the probe must name the expected renderer."""
+import os
 from pathlib import Path
 import re
 import subprocess
 import tempfile
 import unittest
+
+if __package__:
+    from ._process_group import run_process_group
+else:
+    from _process_group import run_process_group
 
 SCRIPT = Path(__file__).resolve().parents[2] / "tools/verify_desktop_acceptance.sh"
 TEXT = SCRIPT.read_text(encoding="utf-8")
@@ -11,6 +17,11 @@ FUNC = re.search(r"^run_gl_egl_gbm_probe\(\) \{.*?^\}\n", TEXT, re.S | re.M).gro
 VEND = re.search(r"^nvidia_egl_vendor_json\(\) \{.*?^\}\n", TEXT, re.S | re.M).group(0)
 FIND = re.search(r"^find_nvidia_drm_card\(\) \{.*?^\}\n\n.*?^find_nvidia_render_node\(\) \{.*?^\}\n", TEXT, re.S | re.M)
 OK_PIXEL = "gl_pixel=64,128,191,255"
+SUBPROCESS_TIMEOUT = 30
+
+
+def _run_bash(script: str, *, timeout: float = SUBPROCESS_TIMEOUT) -> subprocess.CompletedProcess[str]:
+    return run_process_group(["bash", "-c", script], timeout=timeout, capture_output=True, text=True)
 
 
 class GlProbeTests(unittest.TestCase):
@@ -27,7 +38,7 @@ class GlProbeTests(unittest.TestCase):
                 rnode.touch()
             script = (f'set -euo pipefail\nEXPECTED_GPU_PATTERN=\'{pattern}\'\nEXPECTED_RENDER_NODE="{rnode}"\n'
                       f'PROBE="{probe}"\n{FIND.group(0)}\n{VEND}\n{FUNC}\nrun_gl_egl_gbm_probe\n')
-            return subprocess.run(["bash", "-c", script], capture_output=True, text=True).returncode
+            return _run_bash(script).returncode
 
     def test_discovery_picks_the_nvidia_render_node(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -36,10 +47,10 @@ class GlProbeTests(unittest.TestCase):
                 (dev / "drm" / render).mkdir(parents=True)
                 (dev / "vendor").write_text(vendor + "\n")
             script = f'set -euo pipefail\nunset EXPECTED_RENDER_NODE EXPECTED_DRM_CARD\nDRM_SYSFS_ROOT="{tmp}"\n{FIND.group(0)}\nfind_nvidia_render_node\n'
-            out = subprocess.run(["bash", "-c", script], capture_output=True, text=True)
+            out = _run_bash(script)
             self.assertEqual((out.returncode, out.stdout), (0, "/dev/dri/renderD129\n"))
             (Path(tmp) / "card1" / "device" / "vendor").write_text("0x1002\n")   # no NVIDIA card: nothing is guessed
-            out = subprocess.run(["bash", "-c", script], capture_output=True, text=True)
+            out = _run_bash(script)
             self.assertNotEqual(out.returncode, 0)
 
     def test_expected_renderer_passes(self):

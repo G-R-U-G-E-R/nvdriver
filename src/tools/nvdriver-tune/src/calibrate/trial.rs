@@ -184,6 +184,7 @@ struct Session<'a> {
     path: PathBuf,
     token: u64,
     armed: bool,
+    confirmed: Option<u16>,
     gpu: &'a DiscoveredGpu,
 }
 
@@ -220,10 +221,21 @@ impl Session<'_> {
         let start = Instant::now();
         while start.elapsed() < Duration::from_secs(4) {
             let v = read(&self.path)?;
+            // DONE is terminal even if hwmon, the fault stream or the final
+            // profile write subsequently fails. Never send ABORT from here.
+            if commit && v == expected {
+                self.armed = false;
+                self.confirmed = Some(next);
+            }
             if v == expected
                 && rail_clocks(self.gpu, b.read_hwmon(&self.gpu.bdf)).map(|p| p.0) == Some(next)
             {
                 quiet(b, self.gpu, next)?;
+                if read(&self.path)? != expected {
+                    return Err(io::Error::other(
+                        "HBM acknowledgment changed during verification",
+                    ));
+                }
                 return Ok(v);
             }
             if v != command && v != expected {
@@ -296,7 +308,10 @@ fn run_ladder(
         if !bw.is_finite() || bw <= 0.0 {
             return Err(io::Error::other("invalid bandwidth"));
         }
-        let p = store
+        // Keep the durable in-flight marker and the last verified selection
+        // in memory until the replacement has been made durable as well.
+        let mut completed = store.clone();
+        let p = completed
             .profiles
             .get_mut(&g.id)
             .expect("inserted hardware profile");
@@ -306,7 +321,20 @@ fn run_ladder(
         p.testing_ndiv = 0;
         p.updated_epoch = now_epoch();
         // Keep the independent GPC calibration state and manual ceiling intact.
-        store.save_atomic(path)?;
+        if let Err(failure) = completed.save_atomic_classified(path) {
+            if failure.committed_rename {
+                // The new file is visible but the directory sync failed.
+                // Restore only the marker, never repeat a hardware command.
+                if let Err(marker) = store.save_atomic(path) {
+                    return Err(io::Error::other(format!(
+                        "profile sync failed: {}; recovery marker persistence uncertain: {marker}",
+                        failure.io_error
+                    )));
+                }
+            }
+            return Err(failure.io_error);
+        }
+        *store = completed;
         println!("{} verified_hbm_ndiv={n} hbm_gbps={bw:.1}", g.bdf);
         previous = n;
     }
@@ -422,6 +450,7 @@ fn calibrate_with_probe(
         token,
         gpu: &g,
         armed: false,
+        confirmed: None,
     };
     run_ladder(&g, store, path, &points, |previous, n, last| {
         let status = if n == 65 {
@@ -436,9 +465,18 @@ fn calibrate_with_probe(
         }
         if last {
             session.exchange(b, n, n)?;
-            session.armed = false;
         }
         Ok(bw)
+    })
+    .map_err(|error| match session.confirmed {
+        Some(ndiv) => io::Error::new(
+            error.kind(),
+            format!(
+                "{}: driver confirmed HBM NDIV {ndiv} (DONE); no factory restore requested; check live clocks and profile before reuse: {error}",
+                g.bdf
+            ),
+        ),
+        None => error,
     })
 }
 
@@ -584,7 +622,13 @@ mod tests {
 
     #[test]
     fn sxm2_linux_backend_and_driver_agree_on_steps_commit_and_abort() {
-        for (device, abort) in [(0x1db1, false), (0x1db5, false), (0x1db1, true)] {
+        for (device, abort, fail_save, hot_after_done) in [
+            (0x1db1, false, false, false),
+            (0x1db5, false, false, false),
+            (0x1db1, true, false, false),
+            (0x1db5, false, true, false),
+            (0x1db1, false, false, true),
+        ] {
             let dir = std::env::temp_dir()
                 .join(format!("sxm2-link-{}-{device}-{abort}", sys::current_pid()));
             let (mut b, _tx) = backend(&dir);
@@ -641,6 +685,13 @@ mod tests {
                             current = target as u8;
                             fs::write(hw.join("mem_clock_mhz"), format!("{}", target * 27 / 2))
                                 .unwrap();
+                        } else if hot_after_done {
+                            fs::write(hw.join("temp1_input"), "70000").unwrap();
+                        } else if fail_save {
+                            // Block just the final temporary file, after the
+                            // breadcrumb and COMMIT were both observed.
+                            fs::create_dir(dir.join(format!("profile.tmp.{}", sys::current_pid())))
+                                .unwrap();
                         }
                         publish();
                     }
@@ -664,11 +715,30 @@ mod tests {
                     },
                 );
                 assert_eq!(owner.join().unwrap(), abort);
-                assert_eq!(result.is_err(), abort, "{result:?}");
+                assert_eq!(
+                    result.is_err(),
+                    abort || fail_save || hot_after_done,
+                    "{result:?}"
+                );
+                if fail_save || hot_after_done {
+                    let message = result.unwrap_err().to_string();
+                    assert!(
+                        message.contains("confirmed HBM NDIV 82 (DONE)"),
+                        "{message}"
+                    );
+                    assert!(message.contains("no factory restore requested"));
+                    assert_eq!(read(&path).unwrap(), slot.status());
+                    assert_eq!((slot.status() >> 8) & 255, DONE);
+                }
             });
             let saved = ProfileStore::load(&state).unwrap();
             let p = &saved.profiles[&g.id];
-            if abort {
+            if fail_save || hot_after_done {
+                assert_eq!(p, &store.profiles[&g.id]);
+                assert_eq!((p.hbm_ndiv, p.testing_ndiv), (80, 82));
+                assert_eq!(p.testing_domain, ClockDomain::Hbm);
+                assert!(candidates(&g, &saved, true).is_err());
+            } else if abort {
                 assert_eq!(seen, [65, 70]);
                 assert_eq!((p.hbm_ndiv, p.testing_ndiv), (65, 70));
             } else {

@@ -14,7 +14,8 @@
 //!
 //! GV100: the engines' non-stall interrupts are the PMC non-stall tree (`NV_PMC_INTR(1)` 0x104, enables set 0x164 /
 //! clear 0x184), one bit per engine as `NV_PTOP_DEVICE_INFO` gives it (nouveau `gk104_top_parse`). Sources: GR
-//! 0x400120 bit 1, each copy engine's `CE_INTR_STATUS` 0x104410 + 0x80 i bit 1 (write 1 to clear). The MSI re-arms by
+//! 0x400120 bit 1, each copy engine's `CE_INTR_STATUS` 0x104410 + 0x80 i bit 1 (write 1 to clear), and PFIFO 0x2100
+//! bit 31, a channel's own interrupt method (stock 580.178.04's GV100 code `_nv028247rm`, run offline). The MSI re-arms by
 //! `NV_XVE` 0x88704 = 0 (nouveau `gp100_pci_msi_rearm`). The callbacks wrap nvdriver's own (`LIVE_IRQ_OPS`) on the
 //! GPU's one MSI when `live_pci_irq` is on, or run alone on its cold IRQ owner when it is off.
 //!
@@ -29,6 +30,10 @@ use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 use crate::ga10x::Ga10xGpu;
 use crate::ga10x_gsp::{self, EINVAL, ENODEV};
 use crate::irq::{IrqCallbacks, HANDLED, INTX, MSI, MSIX, NONE, WAKE_THREAD};
+use nv_rs_core::fifo::load::INTERRUPT as PFIFO_INTR_0;
+use nv_rs_core::gpu::bar0_poll::is_pri_fault_word;
+use nv_rs_core::gpu::gp102_nonstall::rate_tick;
+use nv_rs_core::gpu::gv100_irq_service::{PFIFO_INTR_0_CHANNEL_INTR, PMC_BIT_PFIFO};
 use nv_rs_core::gpu::chip_arch::{
     execute_ga10x_top, BootId, Ga10xTopBus, Ga10xTopConfig, GspSingleMsiPolicy, Leaf0Masks,
     PDISP_FE_INTR_RETRIGGER_LOW,
@@ -47,12 +52,20 @@ unsafe extern "C" {
     ) -> i32;
     fn nv_rs_irq_bind(irq: *mut c_void, ops: *const IrqCallbacks, ctx: *mut c_void) -> i32;
     fn nv_rs_irq_arm(irq: *mut c_void) -> i32;
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_irq_arm_with(
+        irq: *mut c_void,
+        bound: unsafe extern "C" fn(*mut c_void) -> i32,
+        unmask: unsafe extern "C" fn(*mut c_void) -> i32,
+    ) -> i32;
     fn nv_rs_irq_quiesce(irq: *mut c_void) -> i32;
     fn nv_rs_irq_close(irq: *mut c_void) -> i32;
     fn nv_rs_irq_close_lost(irq: *mut c_void) -> i32;
     fn nv_rs_irq_mode(irq: *const c_void) -> u32;
     fn nv_rs_pci_read32_irq(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
     fn nv_rs_pci_write32_irq(pci: *mut c_void, offset: u64, value: u32) -> i32;
+    fn nv_rs_pci_disp_irq_lock(pci: *mut c_void) -> usize;
+    fn nv_rs_pci_disp_irq_unlock(pci: *mut c_void, flags: usize);
     fn nv_rs_rmapi_engine_events(gpu: u32, mask: u32) -> i32;
     fn nv_rs_rmapi_engine_events_later();
     fn nv_rs_ga10x_events_enabled() -> bool;
@@ -62,6 +75,36 @@ unsafe extern "C" {
     fn nv_rs_kcb_lock_acquire() -> c_ulong;
     #[cfg(not(any(test, feature = "host")))]
     fn nv_rs_kcb_lock_release(flags: c_ulong);
+}
+
+struct DispIrqGuard {
+    pci: *mut c_void,
+    flags: usize,
+}
+
+impl DispIrqGuard {
+    #[inline]
+    fn acquire(pci: *mut c_void) -> Self {
+        if pci.is_null() {
+            return Self { pci, flags: 0 };
+        }
+        // SAFETY: `pci` is a live `nv_rs_pci` lease retained by the owning `Events`
+        // until IRQs are closed and readers drained; `disp_irq` is an innermost raw
+        // spinlock (`raw_spin_lock_irqsave`) safe in hard-IRQ and process contexts.
+        let flags = unsafe { nv_rs_pci_disp_irq_lock(pci) };
+        Self { pci, flags }
+    }
+}
+
+impl Drop for DispIrqGuard {
+    #[inline]
+    fn drop(&mut self) {
+        if !self.pci.is_null() {
+            // SAFETY: `self.flags` was returned by the matching `nv_rs_pci_disp_irq_lock`
+            // on this still-live `pci` lease, and `DispIrqGuard` drops before release.
+            unsafe { nv_rs_pci_disp_irq_unlock(self.pci, self.flags) };
+        }
+    }
 }
 
 #[inline]
@@ -152,8 +195,13 @@ fn rd(pci: *mut c_void, a: u32) -> u32 {
     v
 }
 
+fn wr_rc(pci: *mut c_void, a: u32, v: u32) -> i32 {
+    // SAFETY: `pci` is the live adapter pointer supplied by the caller under its IRQ/events lifetime.
+    unsafe { nv_rs_pci_write32_irq(pci, u64::from(a), v) }
+}
+
 fn wr(pci: *mut c_void, a: u32, v: u32) {
-    unsafe { nv_rs_pci_write32_irq(pci, u64::from(a), v) };
+    let _ = wr_rc(pci, a, v);
 }
 
 /// Posts the event slots in `pending` of nvdriver's GPU `gpu` from the IRQ thread: the RM API node's lock is only
@@ -265,6 +313,14 @@ pub(crate) struct Events {
     unhandled_disp: AtomicU32,
     /// Times the hard IRQ masked `SLOT_DISP` after unacknowledged fires (diagnostic, read by `set_vblank_intr`).
     disp_masked: AtomicU32,
+    /// Latched when `ack_disp` storm-masks `SLOT_DISP`; cleared on unmask in `set_vblank_intr` or `rearm_vblank_intr_with`.
+    disp_storm_masked: AtomicBool,
+    /// Latched after `rearm_vblank_intr_with` recovers a storm-masked or leaf-disabled display vector;
+    /// cleared on `setup`, `arm`, `ack_disp` (`handled_disp`), `ga10x_unmask`, and fresh RM `set_vblank_intr`.
+    disp_storm_rearm_used: AtomicBool,
+    /// Set while system-sleep IRQ quiesce is active or after a failed/unpowered sleep restore;
+    /// blocks lockless BAR0 VBLANK re-arm until resume re-arms IRQs.
+    sleep_quiesced: AtomicBool,
 }
 
 const INTR: u32 = 0xb8_0000;
@@ -737,14 +793,6 @@ impl Events {
         let v = self.vec[slot];
         if v != u32::MAX {
             wr(self.pci, INTR + 0x1400 + 4 * (v / 32), 1 << (v % 32));
-        }
-    }
-
-    fn unmask_slot(&self, slot: usize) {
-        let v = self.vec[slot];
-        if v != u32::MAX {
-            wr(self.pci, INTR + 0x1000 + 4 * (v / 32), 1 << (v % 32));
-            wr(self.pci, INTR + 0x1200 + 4 * (v / 32), 1 << (v % 32));
         }
     }
 
@@ -1316,7 +1364,7 @@ pub(crate) fn dispatch_one_modeset(pm: PendingModeset) {
         true
     });
     if let Some(g) = crate::ga10x::get(pm.gpu_id) {
-        g.ev.dispatch_kernel_cbs();
+        g.events().dispatch_kernel_cbs();
     }
     if SEMSURF_KCB.has_pending() {
         SEMSURF_KCB.dispatch();
@@ -1457,20 +1505,26 @@ impl Ga10xTopBus for EventsTopBus<'_> {
         if vblank_heads != 0 {
             self.e.vblank_pending.fetch_or(vblank_heads, Ordering::AcqRel);
         }
-        let mut masked_storm = false;
-        if handled_disp {
-            self.e.unhandled_disp.store(0, Ordering::Relaxed);
-        } else if self.e.unhandled_disp.fetch_add(1, Ordering::Relaxed) >= 7 {
-            // Unacknowledged display vector: mask its leaf bit so it cannot storm.
-            self.e.mask_slot(SLOT_DISP);
-            self.e.disp_masked.fetch_add(1, Ordering::Relaxed);
-            masked_storm = true;
-        }
-        if !masked_storm && self.e.msi_policy.should_retrigger_disp() {
-            // Blackwell NVDisplay v05_01+ requires pulsing `NV_PDISP_FE_INTR_RETRIGGER(1)`
-            // (`DISP_INTERRUPT_VECTOR_LOW_LATENCY`, `kern_disp_0501.c:420-431`, `kern_disp.c:1309, 1882`)
-            // after servicing `DISP_LOW` so subsequent VBLANK/AWAKEN/WIN_SEM edges fire.
-            wr(self.e.pci, PDISP_FE_INTR_RETRIGGER_LOW, 1);
+        {
+            let _disp_guard = DispIrqGuard::acquire(self.e.pci);
+            let mut masked_storm = false;
+            if handled_disp {
+                self.e.unhandled_disp.store(0, Ordering::Relaxed);
+                self.e.disp_storm_masked.store(false, Ordering::Release);
+                self.e.disp_storm_rearm_used.store(false, Ordering::Release);
+            } else if self.e.unhandled_disp.fetch_add(1, Ordering::Relaxed) >= 7 {
+                // Unacknowledged display vector: mask its leaf bit so it cannot storm.
+                self.e.mask_slot(SLOT_DISP);
+                self.e.disp_masked.fetch_add(1, Ordering::Relaxed);
+                self.e.disp_storm_masked.store(true, Ordering::Release);
+                masked_storm = true;
+            }
+            if !masked_storm && self.e.msi_policy.should_retrigger_disp() {
+                // Blackwell NVDisplay v05_01+ requires pulsing `NV_PDISP_FE_INTR_RETRIGGER(1)`
+                // (`DISP_INTERRUPT_VECTOR_LOW_LATENCY`, `kern_disp_0501.c:420-431`, `kern_disp.c:1309, 1882`)
+                // after servicing `DISP_LOW` so subsequent VBLANK/AWAKEN/WIN_SEM edges fire.
+                wr(self.e.pci, PDISP_FE_INTR_RETRIGGER_LOW, 1);
+            }
         }
         (vblank_heads != 0, disp_rm_events)
     }
@@ -1534,10 +1588,16 @@ unsafe extern "C" fn ga10x_mask(ctx: *mut c_void) -> i32 {
 unsafe extern "C" fn ga10x_unmask(ctx: *mut c_void) -> i32 {
     unsafe {
         let e = &*ctx.cast::<Events>();
+        let _disp_guard = DispIrqGuard::acquire(e.pci);
         for &leaf in e.leaf[..e.nleaf].iter() {
             let en = e.leaf_bits(leaf);
             wr(e.pci, INTR + 0x1000 + 4 * leaf, en); // stale ones cleared
             wr(e.pci, INTR + 0x1200 + 4 * leaf, en); // LEAF_EN_SET
+        }
+        if e.vec[SLOT_DISP] != u32::MAX {
+            e.unhandled_disp.store(0, Ordering::Relaxed);
+            e.disp_storm_masked.store(false, Ordering::Release);
+            e.disp_storm_rearm_used.store(false, Ordering::Release);
         }
         wr(e.pci, INTR + 0x1608, e.top); // TOP_EN_SET
         if e.msi_policy.should_retrigger_disp() && e.vec[SLOT_DISP] != u32::MAX {
@@ -1564,11 +1624,16 @@ static GA10X_OPS: IrqCallbacks = IrqCallbacks {
 #[inline(never)]
 pub(crate) fn setup(g: &mut Ga10xGpu) -> Result<(), i32> {
     let msi_policy = GspSingleMsiPolicy::for_boot_id(&g.boot_id());
-    let e = &mut g.ev;
-    e.pci = g.pci;
+    let (pci, gpu_id) = (g.pci, g.gpu_id);
+    let e = g.events_mut();
+    e.pci = pci;
     e.msi_policy = GspSingleMsiPolicy::default();
-    e.gpu.store(g.gpu_id, Ordering::Relaxed);
+    e.gpu.store(gpu_id, Ordering::Relaxed);
     e.pending.store(0, Ordering::Release);
+    e.sleep_quiesced.store(false, Ordering::Release);
+    e.unhandled_disp.store(0, Ordering::Relaxed);
+    e.disp_storm_masked.store(false, Ordering::Release);
+    e.disp_storm_rearm_used.store(false, Ordering::Release);
     for v in e.vec.iter_mut() {
         *v = u32::MAX;
     }
@@ -1589,7 +1654,7 @@ pub(crate) fn setup(g: &mut Ga10xGpu) -> Result<(), i32> {
         return Err(crate::ga10x::status_to_errno(st));
     }
     let b = &p.get()[..table_bytes];
-    let e = &mut g.ev;
+    let e = g.events_mut();
     let n = fw::rd32(b, 0).unwrap_or(0).min(128) as usize;
     for i in 0..n {
         let r = 4 + 16 * i;
@@ -1655,7 +1720,7 @@ pub(crate) fn setup(g: &mut Ga10xGpu) -> Result<(), i32> {
     e.vec[SLOT_DISP] = fw::resolve_disp_stall_vector(b, gmc);
     e.recompute_leaves();
     ga10x_gsp::note(
-        g.pci,
+        pci,
         b"events: GR0, CE2, CE3 non-stall vectors, leaf registers\0",
         u64::from(e.vec[0]),
         u64::from(e.vec[3]),
@@ -1663,7 +1728,7 @@ pub(crate) fn setup(g: &mut Ga10xGpu) -> Result<(), i32> {
         e.nleaf as u64,
     );
     ga10x_gsp::note(
-        g.pci,
+        pci,
         b"events: GSP, DISP_LOW stall vectors\0",
         u64::from(e.vec[SLOT_GSP]),
         u64::from(e.vec[SLOT_DISP]),
@@ -1674,13 +1739,25 @@ pub(crate) fn setup(g: &mut Ga10xGpu) -> Result<(), i32> {
         return Err(ENODEV);
     }
     let mut irq = core::ptr::null_mut();
-    let ctx = (e as *mut Events).cast::<c_void>();
+    // Derive IRQ callback context from the root `Heap<Events>::into_raw()` pointer,
+    // not `&mut Events`, and store `msi_policy` / `irq` via that same raw pointer so
+    // Stacked Borrows provenance for `ctx` stays valid across IRQ callbacks.
+    let ev_raw = g.events_raw();
+    let ctx = ev_raw.cast::<c_void>();
+    // SAFETY: `ev_raw` points to the live out-of-line `Heap<Events>` allocation kept valid
+    // until `Ga10xGpu::drop` (which checks `!has_live_irq()` after `Slot::drain_irq_readers()`).
     let rc = unsafe { nv_rs_irq_prepare(g.pci, MSIX | MSI | INTX, 8, &GA10X_OPS, ctx, &mut irq) };
     if rc != 0 {
         return Err(rc);
     }
-    e.msi_policy = msi_policy.with_single_msi(unsafe { nv_rs_irq_mode(irq) } == MSI);
-    e.irq.store(irq, Ordering::Release);
+    // SAFETY: `nv_rs_irq_prepare` succeeded and returned an initialized, unarmed IRQ handle.
+    let mode = unsafe { nv_rs_irq_mode(irq) };
+    // SAFETY: The IRQ handle is not armed yet during pre-`ACTIVE` setup; writing through
+    // `ev_raw` preserves `ctx`'s Stacked Borrows tag instead of creating a new `&mut Events`.
+    unsafe {
+        (*ev_raw).msi_policy = msi_policy.with_single_msi(mode == MSI);
+        (*ev_raw).irq.store(irq, Ordering::Release);
+    }
     Ok(())
 }
 
@@ -1688,7 +1765,7 @@ pub(crate) fn setup(g: &mut Ga10xGpu) -> Result<(), i32> {
 /// Returns whether they are on: false without an interrupt vector or when arming it failed.
 #[inline(never)]
 pub(crate) fn arm(g: &mut Ga10xGpu) -> bool {
-    let e = &g.ev;
+    let e = g.events();
     let irq = e.irq.load(Ordering::Acquire);
     if irq.is_null() {
         return false;
@@ -1701,6 +1778,7 @@ pub(crate) fn arm(g: &mut Ga10xGpu) -> bool {
     e.on.store(true, Ordering::Release);
     let rc = unsafe { nv_rs_irq_arm(irq) };
     if rc == 0 {
+        e.disp_storm_rearm_used.store(false, Ordering::Release);
         e.armed.store(true, Ordering::Release);
         // The interrupts go on at the first event, long after GSP-RM booted, and by then the Falcon's SWGEN0
         // is already set (seen as IRQSTAT 0x40 on GA106). The source is edge triggered
@@ -1732,8 +1810,15 @@ pub(crate) fn arm(g: &mut Ga10xGpu) -> bool {
 /// Masks the interrupts for a system sleep, or enables them again, if they were on. What is registered stays.
 #[inline(never)]
 pub(crate) fn sleep(g: &mut Ga10xGpu, stop: bool) -> Result<(), i32> {
-    let irq = g.ev.irq.load(Ordering::Acquire);
-    if irq.is_null() || !g.ev.armed.load(Ordering::Acquire) {
+    let e = g.events();
+    if stop {
+        e.set_sleep_quiesced(true);
+    }
+    let irq = e.irq.load(Ordering::Acquire);
+    if irq.is_null() || !e.armed.load(Ordering::Acquire) {
+        if !stop {
+            e.set_sleep_quiesced(false);
+        }
         return Ok(());
     }
     // SAFETY: a live interrupt owner; the RM API lock keeps it so.
@@ -1741,6 +1826,7 @@ pub(crate) fn sleep(g: &mut Ga10xGpu, stop: bool) -> Result<(), i32> {
         0 => {
             if !stop {
                 wr(g.pci, GSP_INTR_RETRIGGER, 1); // as in `arm`
+                e.set_sleep_quiesced(false);
             }
             Ok(())
         }
@@ -1751,7 +1837,7 @@ pub(crate) fn sleep(g: &mut Ga10xGpu, stop: bool) -> Result<(), i32> {
 /// At teardown: the enables off, the handler and the vector freed.
 #[inline(never)]
 pub(crate) fn stop(g: &mut Ga10xGpu, hardware_live: bool) {
-    let e = &g.ev;
+    let e = g.events();
     e.on.store(false, Ordering::Release);
     e.kcb.stop_begin();
     e.pending.store(0, Ordering::Release);
@@ -1816,53 +1902,246 @@ pub(crate) fn stop(g: &mut Ga10xGpu, hardware_live: bool) {
 /// Returns false when the head has no such interrupt or the register could not be read (nothing written).
 #[inline(never)]
 pub(crate) fn set_vblank_intr(g: &mut Ga10xGpu, head: u32, enable: bool) -> bool {
-    if head >= MAX_DISP_HEADS || g.ev.pci.is_null() {
+    let e = g.events();
+    if head >= MAX_DISP_HEADS || e.pci.is_null() {
         return false;
     }
     // Without a display stall vector (`fw::resolve_disp_stall_vector`) no VBLANK reaches the IRQ path: enabling one
     // would accept a registration that is never notified. Only the enable is refused; the other vectors are unaffected.
-    if enable && g.ev.vec[SLOT_DISP] == u32::MAX {
+    if enable && e.vec[SLOT_DISP] == u32::MAX {
         return false;
     }
-    let en_reg = g.ev.msi_policy.vblank_intr_en_reg(head);
-    let cur = rd(g.ev.pci, en_reg);
-    if cur == u32::MAX {
+    let en_reg = e.msi_policy.vblank_intr_en_reg(head);
+    let Some(cur) = ({
+        let _disp_guard = DispIrqGuard::acquire(e.pci);
+        set_vblank_intr_locked(
+            e,
+            head,
+            enable,
+            |off| rd(e.pci, off),
+            |off, val| wr_rc(e.pci, off, val),
+        )
+    }) else {
         return false;
-    }
-    if enable {
-        // Clear stale VBLANK status in W1C `NV_PDISP_FE_EVT_STAT_HEAD_TIMING(head)` (`0x611800 + 4*head`,
-        // matching `kheadWriteVblankIntrEnable_KERNEL_{v04_00,v05_02}` -> `kheadResetPendingLastData_v03_00`).
-        wr(
-            g.ev.pci,
-            PDISP_HEAD_TIMING_EVT_STAT_BASE + 4 * head,
-            PDISP_HEAD_TIMING_VBLANK_BIT,
-        );
-        wr(g.ev.pci, en_reg, cur | PDISP_HEAD_TIMING_VBLANK_BIT);
-        g.ev.unhandled_disp.store(0, Ordering::Relaxed);
-        if g.ev.armed.load(Ordering::Acquire) {
-            g.ev.unmask_slot(SLOT_DISP);
-            if g.ev.msi_policy.should_retrigger_disp() && g.ev.vec[SLOT_DISP] != u32::MAX {
-                wr(g.ev.pci, PDISP_FE_INTR_RETRIGGER_LOW, 1);
-            }
-        }
-    } else {
-        wr(g.ev.pci, en_reg, cur & !PDISP_HEAD_TIMING_VBLANK_BIT);
-    }
+    };
     crate::gsp_route::trace(
         b"vblank intr (head, enable, EN before, EN after)\0",
         head,
         u32::from(enable),
         cur,
-        rd(g.ev.pci, en_reg),
+        rd(e.pci, en_reg),
     );
     crate::gsp_route::trace(
         b"vblank intr state (DISP seen, unhandled DISP, DISP masked, armed)\0",
-        g.ev.seen[SLOT_DISP].load(Ordering::Relaxed) as u32,
-        g.ev.unhandled_disp.load(Ordering::Relaxed),
-        g.ev.disp_masked.load(Ordering::Relaxed),
-        u32::from(g.ev.armed.load(Ordering::Acquire)),
+        e.seen[SLOT_DISP].load(Ordering::Relaxed) as u32,
+        e.unhandled_disp.load(Ordering::Relaxed),
+        e.disp_masked.load(Ordering::Relaxed),
+        u32::from(e.armed.load(Ordering::Acquire)),
     );
     true
+}
+
+fn set_vblank_intr_locked(
+    e: &Events,
+    head: u32,
+    enable: bool,
+    rd32: impl Fn(u32) -> u32,
+    mut wr32: impl FnMut(u32, u32) -> i32,
+) -> Option<u32> {
+    let en_reg = e.msi_policy.vblank_intr_en_reg(head);
+    let cur = rd32(en_reg);
+    if cur == u32::MAX {
+        return None;
+    }
+    if enable {
+        let v = e.vec[SLOT_DISP];
+        if v == u32::MAX {
+            return None;
+        }
+        let armed = e.armed.load(Ordering::Acquire);
+        let leaf_masked = e.disp_leaf_masked_checked(v, armed, &rd32)?;
+        // Clear stale VBLANK status in W1C `NV_PDISP_FE_EVT_STAT_HEAD_TIMING(head)` (`0x611800 + 4*head`,
+        // matching `kheadWriteVblankIntrEnable_KERNEL_{v04_00,v05_02}` -> `kheadResetPendingLastData_v03_00`).
+        if wr32(
+            PDISP_HEAD_TIMING_EVT_STAT_BASE + 4 * head,
+            PDISP_HEAD_TIMING_VBLANK_BIT,
+        ) != 0
+        {
+            return None;
+        }
+        if wr32(en_reg, cur | PDISP_HEAD_TIMING_VBLANK_BIT) != 0 {
+            return None;
+        }
+        let head_was_disabled = (cur & PDISP_HEAD_TIMING_VBLANK_BIT) == 0;
+        let was_storm_masked = armed && e.disp_storm_masked.load(Ordering::Acquire);
+        if e.finish_vblank_enable(
+            v,
+            armed,
+            leaf_masked,
+            was_storm_masked,
+            head_was_disabled,
+            false,
+            &mut wr32,
+        ) != 0
+        {
+            return None;
+        }
+    } else if wr32(en_reg, cur & !PDISP_HEAD_TIMING_VBLANK_BIT) != 0 {
+        return None;
+    }
+    Some(cur)
+}
+
+impl Events {
+    #[inline]
+    fn disp_leaf_masked_checked(
+        &self,
+        v: u32,
+        armed: bool,
+        rd32: &impl Fn(u32) -> u32,
+    ) -> Option<bool> {
+        if !armed {
+            return Some(false);
+        }
+        let leaf_en = rd32(INTR + 0x1200 + 4 * (v / 32));
+        if leaf_en == u32::MAX {
+            return None;
+        }
+        Some((leaf_en & (1 << (v % 32))) == 0)
+    }
+
+    #[inline]
+    fn finish_vblank_enable(
+        &self,
+        v: u32,
+        armed: bool,
+        leaf_masked: bool,
+        was_storm_masked: bool,
+        head_was_disabled: bool,
+        from_kms_rearm: bool,
+        wr32: &mut impl FnMut(u32, u32) -> i32,
+    ) -> i32 {
+        if armed && (leaf_masked || was_storm_masked) {
+            let clear_off = INTR + 0x1000 + 4 * (v / 32);
+            let en_off = INTR + 0x1200 + 4 * (v / 32);
+            let bit = 1 << (v % 32);
+            let rc = wr32(clear_off, bit);
+            if rc != 0 {
+                return rc;
+            }
+            let rc = wr32(en_off, bit);
+            if rc != 0 {
+                return rc;
+            }
+            if self.msi_policy.should_retrigger_disp() {
+                let rc = wr32(PDISP_FE_INTR_RETRIGGER_LOW, 1);
+                if rc != 0 {
+                    return rc;
+                }
+            }
+            if self.msi_policy.should_rearm_msi_on_unmask() {
+                let rc = wr32(MSI_REARM, 0);
+                if rc != 0 {
+                    return rc;
+                }
+            }
+            self.disp_storm_masked.store(false, Ordering::Release);
+            self.unhandled_disp.store(0, Ordering::Relaxed);
+            self.disp_storm_rearm_used
+                .store(from_kms_rearm, Ordering::Release);
+        } else {
+            if head_was_disabled && armed && self.msi_policy.should_retrigger_disp() {
+                let rc = wr32(PDISP_FE_INTR_RETRIGGER_LOW, 1);
+                if rc != 0 {
+                    return rc;
+                }
+            }
+            if !from_kms_rearm && armed {
+                self.disp_storm_rearm_used.store(false, Ordering::Release);
+            }
+        }
+        0
+    }
+
+    pub(crate) fn has_live_irq(&self) -> bool {
+        !self.irq.load(Ordering::Acquire).is_null()
+    }
+
+    pub(crate) fn set_sleep_quiesced(&self, quiesced: bool) {
+        self.sleep_quiesced.store(quiesced, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_sleep_quiesced(&self) -> bool {
+        self.sleep_quiesced.load(Ordering::Acquire)
+    }
+}
+
+/// Strictly spinlock/IRQ-safe per-head VBLANK interrupt verification and re-arm:
+/// ensures `NV_PDISP_FE_RM_INTR_EN*_HEAD_TIMING(head)` bit 1 is set and unmasks
+/// `SLOT_DISP` (plus NVDisplay retrigger + single-MSI XVE rearm) if storm-masked or leaf-disabled.
+#[inline(never)]
+pub(crate) fn rearm_vblank_intr_irqsafe(e: &Events, head: u32) -> i32 {
+    if head >= MAX_DISP_HEADS {
+        return EINVAL;
+    }
+    if e.pci.is_null() {
+        return ENODEV;
+    }
+    rearm_vblank_intr_with(
+        e,
+        head,
+        |off| rd(e.pci, off),
+        |off, val| wr_rc(e.pci, off, val),
+    )
+}
+
+fn rearm_vblank_intr_with(
+    e: &Events,
+    head: u32,
+    rd32: impl Fn(u32) -> u32,
+    mut wr32: impl FnMut(u32, u32) -> i32,
+) -> i32 {
+    if head >= MAX_DISP_HEADS {
+        return EINVAL;
+    }
+    let v = e.vec[SLOT_DISP];
+    if v == u32::MAX || e.sleep_quiesced.load(Ordering::Acquire) {
+        return ENODEV;
+    }
+    let armed = e.armed.load(Ordering::Acquire);
+    if !armed {
+        return ENODEV;
+    }
+    let _disp_guard = DispIrqGuard::acquire(e.pci);
+    let en_reg = e.msi_policy.vblank_intr_en_reg(head);
+    let cur_en = rd32(en_reg);
+    if cur_en == u32::MAX {
+        return -5; // -EIO: PCI read fault / lost device
+    }
+    let Some(leaf_masked) = e.disp_leaf_masked_checked(v, armed, &rd32) else {
+        return -5; // -EIO: PCI read fault / lost device
+    };
+    let was_storm_masked = e.disp_storm_masked.load(Ordering::Acquire);
+    if (leaf_masked || was_storm_masked) && e.disp_storm_rearm_used.load(Ordering::Acquire) {
+        return -16; // -EBUSY: shared display leaf already storm-recovered once without a handled IRQ
+    }
+    let was_disabled = (cur_en & PDISP_HEAD_TIMING_VBLANK_BIT) == 0;
+    if was_disabled {
+        let rc = wr32(en_reg, cur_en | PDISP_HEAD_TIMING_VBLANK_BIT);
+        if rc != 0 {
+            return rc;
+        }
+    }
+    e.finish_vblank_enable(
+        v,
+        armed,
+        leaf_masked,
+        was_storm_masked,
+        was_disabled,
+        true,
+        &mut wr32,
+    )
 }
 
 /// The deferred retry (rmapi_node.c's work item, under the RM API node's lock): every slot still pending on a GA10x
@@ -1874,7 +2153,7 @@ pub(crate) fn retry(
 ) -> usize {
     let mut modeset_n = 0usize;
     crate::ga10x::each_active(|g| {
-        let e = &g.ev;
+        let e = g.events();
         if e.on.load(Ordering::Acquire) {
             let mut p = e.pending.swap(0, Ordering::AcqRel);
             if g.has_posted_events()
@@ -1981,6 +2260,7 @@ pub(crate) fn retry(
             e.posts.fetch_add(1, Ordering::Relaxed);
         }
     }
+    crate::gp102_events::retry(&mut post_now);
     modeset_n
 }
 
@@ -2022,6 +2302,9 @@ const GSP_EVENT_EMPTY: core::cell::UnsafeCell<Events> = core::cell::UnsafeCell::
     unhandled_gsp: AtomicU32::new(0),
     unhandled_disp: AtomicU32::new(0),
     disp_masked: AtomicU32::new(0),
+    disp_storm_masked: AtomicBool::new(false),
+    disp_storm_rearm_used: AtomicBool::new(false),
+    sleep_quiesced: AtomicBool::new(false),
 });
 const GSP_SLOT_FREE: u32 = 0;
 const GSP_SLOT_INIT: u32 = 1;
@@ -2046,6 +2329,9 @@ static GSP_EVENT_STATE: [AtomicU32; MAX_GSP_EVENT_SLOTS] =
 unsafe fn clear_gsp_slot_storage(slot_idx: usize) {
     let e = unsafe { &mut *GSP_EVENTS.0[slot_idx].get() };
     e.armed.store(false, Ordering::Release);
+    e.sleep_quiesced.store(false, Ordering::Release);
+    e.disp_storm_masked.store(false, Ordering::Release);
+    e.disp_storm_rearm_used.store(false, Ordering::Release);
     e.msi_policy = GspSingleMsiPolicy::default();
     e.pci = core::ptr::null_mut();
 }
@@ -2341,6 +2627,9 @@ struct Gv100 {
     pending: AtomicU32,
     on: AtomicBool,
     stuck: AtomicU32,
+    /// Interrupts that left PFIFO pending: start of the window (ns) and their number in it.
+    fifo_left_start: AtomicU64,
+    fifo_left: AtomicU32,
     irqs: AtomicU64,
     posts: AtomicU64,
     busy: AtomicU64,
@@ -2363,6 +2652,8 @@ const GV100_EMPTY: core::cell::UnsafeCell<Gv100> = core::cell::UnsafeCell::new(G
     pending: AtomicU32::new(0),
     on: AtomicBool::new(false),
     stuck: AtomicU32::new(0),
+    fifo_left_start: AtomicU64::new(0),
+    fifo_left: AtomicU32::new(0),
     irqs: AtomicU64::new(0),
     posts: AtomicU64::new(0),
     busy: AtomicU64::new(0),
@@ -2372,9 +2663,12 @@ static GV100: Gv100Table = Gv100Table([GV100_EMPTY; MAX_GV100]);
 const PMC_INTR_NONSTALL: u32 = 0x104;
 const PMC_INTR_EN_SET_NONSTALL: u32 = 0x164;
 const PMC_INTR_EN_CLEAR_NONSTALL: u32 = 0x184;
+/// More interrupts than this in a row, within a second, that leave PFIFO pending mask it until an owner reopen (stock
+/// divergence SD-221).
+const FIFO_LEFT_LIMIT: u32 = 10_000;
 
 impl Gv100 {
-    /// `NV_PTOP_DEVICE_INFO`: the PMC non-stall bits of GR and the copy engines (LCE).
+    /// The PMC non-stall bits: GR and the copy engines (LCE) from `NV_PTOP_DEVICE_INFO`, which does not list PFIFO.
     fn ptop(&mut self) {
         let pci = self.pci.load(Ordering::Relaxed);
         self.gr_bit = u32::MAX;
@@ -2414,6 +2708,9 @@ impl Gv100 {
                 m |= 1 << b;
             }
         }
+        if m != 0 {
+            m |= PMC_BIT_PFIFO;
+        }
         self.mask
             .store(m & !self.stuck.load(Ordering::Relaxed), Ordering::Release);
     }
@@ -2430,6 +2727,7 @@ impl Gv100 {
             return false;
         }
         let (mut got, mut stuck) = (0u32, 0u32);
+        let mut fifo = (0, 0);
         if self.gr_bit < 32 && p & (1 << self.gr_bit) != 0 {
             let s = rd(pci, 0x40_0120);
             // Acknowledge every pending W1C bit in `NV_PGRAPH_INTR_NONSTALL` (`NOTIFY` bit 0,
@@ -2455,10 +2753,38 @@ impl Gv100 {
                 stuck |= 1 << b;
             }
         }
-        if stuck != 0 {
-            wr(pci, PMC_INTR_EN_CLEAR_NONSTALL, stuck);
+        if p & PMC_BIT_PFIFO != 0 {
+            // Acknowledged before the post, as stock does: a method that runs after this write sends a new interrupt.
+            let shown = |s| !is_pri_fault_word(s) && s & PFIFO_INTR_0_CHANNEL_INTR != 0;
+            let s = rd(pci, PFIFO_INTR_0);
+            let mut after = s;
+            if shown(s) {
+                wr(pci, PFIFO_INTR_0, PFIFO_INTR_0_CHANNEL_INTR);
+                got |= 1 << SLOT_FIFO;
+                after = rd(pci, PFIFO_INTR_0);
+            }
+            if !shown(after) && !is_pri_fault_word(after) {
+                // Bit 31 is clear, before or after the acknowledge: only interrupts in a row that leave it count.
+                self.fifo_left.store(0, Ordering::Relaxed);
+            } else if self.fifo_left_too_often() {
+                stuck |= PMC_BIT_PFIFO;
+                fifo = (s, after);
+            }
+        }
+        // A write that fails masks nothing: the bits stay ours, and the next interrupt tries again.
+        if stuck != 0 && wr_rc(pci, PMC_INTR_EN_CLEAR_NONSTALL, stuck) == 0 {
             self.mask.fetch_and(!stuck, Ordering::AcqRel);
             self.stuck.fetch_or(stuck, Ordering::AcqRel);
+            if stuck & PMC_BIT_PFIFO != 0 {
+                ga10x_gsp::error(
+                    pci,
+                    b"gv100 events: PFIFO non-stall interrupt stays pending, masked (GPU, 0x2100, after the acknowledge, limit)\0",
+                    u64::from(self.gpu.load(Ordering::Relaxed)),
+                    u64::from(fifo.0),
+                    u64::from(fifo.1),
+                    u64::from(FIFO_LEFT_LIMIT),
+                );
+            }
         }
         if got != 0 {
             let rem = fast_post_nonstall(self.gpu.load(Ordering::Acquire), got);
@@ -2472,6 +2798,20 @@ impl Gv100 {
         true
     }
 
+    /// Counts an interrupt that left PFIFO pending; true above [`FIFO_LEFT_LIMIT`] in a row, within a second.
+    fn fifo_left_too_often(&self) -> bool {
+        let (start, count, trip) = rate_tick(
+            self.fifo_left_start.load(Ordering::Relaxed),
+            self.fifo_left.load(Ordering::Relaxed),
+            ga10x_gsp::now_ns(),
+            1_000_000_000,
+            FIFO_LEFT_LIMIT,
+        );
+        self.fifo_left_start.store(start, Ordering::Relaxed);
+        self.fifo_left.store(count, Ordering::Relaxed);
+        trip
+    }
+
     fn mask_hw(&self) {
         self.on.store(false, Ordering::Release);
         let pci = self.pci.load(Ordering::Relaxed);
@@ -2482,16 +2822,39 @@ impl Gv100 {
         );
     }
 
-    fn unmask_hw(&self) -> i32 {
-        let m = self.mask.load(Ordering::Acquire);
-        if m == 0 {
+    fn unmask_hw(&self, owner_arm: bool) -> i32 {
+        let retry = if owner_arm {
+            self.stuck.fetch_and(!PMC_BIT_PFIFO, Ordering::AcqRel) & PMC_BIT_PFIFO
+        } else {
+            0
+        };
+        let m = self.mask.fetch_or(retry, Ordering::AcqRel) | retry;
+        if owner_arm {
+            self.fifo_left.store(0, Ordering::Relaxed);
+        }
+        if m == 0 && owner_arm {
             return ENODEV;
         }
         self.on.store(true, Ordering::Release);
         let pci = self.pci.load(Ordering::Relaxed);
-        wr(pci, MSI_REARM, 0);
-        wr(pci, PMC_INTR_EN_SET_NONSTALL, m);
-        0
+        let mut rc = if m == 0 { 0 } else { wr_rc(pci, MSI_REARM, 0) };
+        if rc == 0 && m != 0 {
+            rc = wr_rc(pci, PMC_INTR_EN_SET_NONSTALL, m);
+        }
+        if rc != 0 {
+            // Nothing was enabled: a masked PFIFO stays masked for the next arm.
+            self.on.store(false, Ordering::Release);
+            self.mask.fetch_and(!retry, Ordering::AcqRel);
+            self.stuck.fetch_or(retry, Ordering::AcqRel);
+        }
+        core::sync::atomic::fence(Ordering::SeqCst); // `on` is visible before `pending` is read
+        if rc == 0 && self.pending.load(Ordering::Relaxed) != 0 {
+            // The interrupt thread gave up on this event because a recovery held the RM API lock and turned the interrupt
+            // off. Its bit in the GPU is acknowledged, so it would wait for another interrupt or another run of the work.
+            // SAFETY: only schedules a work item.
+            unsafe { nv_rs_rmapi_engine_events_later() };
+        }
+        rc
     }
 
     /// Enabled stall interrupts still pending (`NV_PMC_INTR(0)` & `NV_PMC_INTR_EN(0)`); 0 when the GPU is gone.
@@ -2544,10 +2907,6 @@ unsafe extern "C" fn gv100_mask(ctx: *mut c_void) -> i32 {
     }
 }
 
-unsafe extern "C" fn gv100_unmask(ctx: *mut c_void) -> i32 {
-    unsafe { (*ctx.cast::<Gv100>()).unmask_hw() }
-}
-
 static GV100_OPS: IrqCallbacks = IrqCallbacks {
     mask: gv100_mask,
     unmask: gv100_unmask,
@@ -2575,20 +2934,41 @@ unsafe extern "C" fn chain_mask(ctx: *mut c_void) -> i32 {
     }
 }
 
-unsafe extern "C" fn chain_unmask(ctx: *mut c_void) -> i32 {
+unsafe extern "C" fn gv100_unmask(ctx: *mut c_void) -> i32 {
+    // SAFETY: both GV100 owners bind this callback with a live Gv100 context.
+    unsafe { gv100_unmask_mode(ctx, true) }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+unsafe extern "C" fn gv100_unmask_preserving_pfifo(ctx: *mut c_void) -> i32 {
+    // SAFETY: the adapter verified the bound GV100 callback.
+    unsafe { gv100_unmask_mode(ctx, false) }
+}
+
+/// # Safety
+/// The caller must hold the live IRQ owner through this arm.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn rearm_preserving_gv100_nonstall(irq: *mut c_void) -> i32 {
+    // SAFETY: the caller holds the owner and the adapter verifies its bound callback.
+    unsafe { nv_rs_irq_arm_with(irq, gv100_unmask, gv100_unmask_preserving_pfifo) }
+}
+
+unsafe fn gv100_unmask_mode(ctx: *mut c_void, owner_arm: bool) -> i32 {
+    // SAFETY: both GV100 owners bind a static Gv100. The chained stall context stays live for the binding.
     unsafe {
         let e = &*ctx.cast::<Gv100>();
-        let r = match e.inner {
+        let mut rc = match e.inner {
             Some(inner) => (inner.unmask)(e.inner_ctx),
             None => 0,
         };
-        if e.mask.load(Ordering::Acquire) != 0 {
-            // Even when the inner stall servicer refuses unmask (e.g. PGRAPH is
-            // quarantined by the storm breaker), restore and keep the shared Linux IRQ
-            // line armed so healthy GV100 non-stall RM completion events keep firing.
-            return e.unmask_hw();
+        let retry_pfifo = owner_arm && e.stuck.load(Ordering::Acquire) & PMC_BIT_PFIFO != 0;
+        if e.mask.load(Ordering::Acquire) != 0 || retry_pfifo
+            || (owner_arm && e.inner.is_none()) || (!owner_arm && rc == 0)
+        {
+            // Arm healthy non-stall sources or publish delivery after a successful stall-only arm.
+            rc = e.unmask_hw(owner_arm);
         }
-        r
+        rc
     }
 }
 
@@ -2647,7 +3027,7 @@ unsafe extern "C" fn chain_thread(ctx: *mut c_void, vector: u32) {
 
 static CHAIN_OPS: IrqCallbacks = IrqCallbacks {
     mask: chain_mask,
-    unmask: chain_unmask,
+    unmask: gv100_unmask,
     top: chain_top,
     thread: chain_thread,
 };
@@ -2853,5 +3233,683 @@ mod tests {
         });
         assert_eq!(accepted.into_inner(), CALLERS * ROUNDS);
         assert_eq!(exactly_one.into_inner(), ROUNDS);
+    }
+
+    #[test]
+    fn rearm_vblank_intr_restores_enable_bit_and_unmasks_storm_masked_disp() {
+        let cell = GSP_EVENT_EMPTY;
+        // SAFETY: `cell` is a local test value with no concurrent accessors.
+        let e = unsafe { &mut *cell.get() };
+        e.vec[SLOT_DISP] = 35; // leaf 1 bit 3
+        e.armed.store(true, Ordering::Release);
+        e.disp_storm_masked.store(true, Ordering::Release);
+        e.unhandled_disp.store(8, Ordering::Relaxed);
+        e.msi_policy = GspSingleMsiPolicy {
+            rearm_msi: true,
+            gsp_retrigger: false,
+            disp_retrigger: true,
+            disp_vblank_en1: true,
+        };
+
+        let en_reg = e.msi_policy.vblank_intr_en_reg(1);
+        let leaf_en_reg = INTR + 0x1200 + 4 * (35 / 32);
+        let writes: RefCell<std::vec::Vec<(u32, u32)>> = RefCell::new(std::vec::Vec::new());
+
+        let rc = rearm_vblank_intr_with(
+            e,
+            1,
+            |off| {
+                if off == en_reg {
+                    0x0000_0000 // VBLANK_BIT cleared
+                } else if off == leaf_en_reg {
+                    0x0000_0000 // bit 3 masked
+                } else {
+                    u32::MAX
+                }
+            },
+            |off, val| {
+                writes.borrow_mut().push((off, val));
+                0
+            },
+        );
+        assert_eq!(rc, 0);
+        assert_eq!(e.unhandled_disp.load(Ordering::Relaxed), 0);
+        assert!(!e.disp_storm_masked.load(Ordering::Acquire));
+        assert!(e.disp_storm_rearm_used.load(Ordering::Acquire));
+
+        let w = writes.borrow();
+        assert!(w.contains(&(en_reg, PDISP_HEAD_TIMING_VBLANK_BIT)));
+        assert!(w.contains(&(INTR + 0x1000 + 4, 1 << 3)));
+        assert!(w.contains(&(leaf_en_reg, 1 << 3)));
+        assert!(w.contains(&(PDISP_FE_INTR_RETRIGGER_LOW, 1)));
+        assert!(w.contains(&(MSI_REARM, 0)));
+
+        // Already enabled + leaf unmasked + not storm-masked: no-op verification writes
+        // nothing and preserves the shared display storm budget (`unhandled_disp`).
+        let writes2: RefCell<std::vec::Vec<(u32, u32)>> = RefCell::new(std::vec::Vec::new());
+        e.unhandled_disp.store(3, Ordering::Relaxed);
+        let rc2 = rearm_vblank_intr_with(
+            e,
+            1,
+            |off| {
+                if off == en_reg {
+                    PDISP_HEAD_TIMING_VBLANK_BIT
+                } else if off == leaf_en_reg {
+                    1 << 3
+                } else {
+                    u32::MAX
+                }
+            },
+            |off, val| {
+                writes2.borrow_mut().push((off, val));
+                0
+            },
+        );
+        assert_eq!(rc2, 0);
+        assert_eq!(e.unhandled_disp.load(Ordering::Relaxed), 3);
+        assert!(writes2.borrow().is_empty());
+
+        // PCI read fault (-EIO = -5) and invalid head (EINVAL = -22) + null pci (ENODEV = -19).
+        assert_eq!(
+            rearm_vblank_intr_with(e, 1, |_| u32::MAX, |_, _| 0),
+            -5
+        );
+        assert_eq!(
+            rearm_vblank_intr_with(e, MAX_DISP_HEADS, |_| 0, |_, _| 0),
+            -22
+        );
+        assert_eq!(rearm_vblank_intr_irqsafe(e, 1), -19);
+        assert_eq!(rearm_vblank_intr_irqsafe(e, MAX_DISP_HEADS), -22);
+    }
+
+    #[test]
+    fn rearm_vblank_intr_rejects_missing_disp_vector_without_mmio() {
+        let cell = GSP_EVENT_EMPTY;
+        // SAFETY: `cell` is a local test value with no concurrent accessors.
+        let e = unsafe { &mut *cell.get() };
+        e.vec[SLOT_DISP] = u32::MAX;
+        e.unhandled_disp.store(5, Ordering::Relaxed);
+        e.disp_storm_masked.store(true, Ordering::Release);
+
+        let reads = AtomicU32::new(0);
+        let writes: RefCell<std::vec::Vec<(u32, u32)>> = RefCell::new(std::vec::Vec::new());
+        let rc = rearm_vblank_intr_with(
+            e,
+            0,
+            |_| {
+                reads.fetch_add(1, Ordering::Relaxed);
+                0
+            },
+            |off, val| {
+                writes.borrow_mut().push((off, val));
+                0
+            },
+        );
+        assert_eq!(rc, ENODEV);
+        assert_eq!(reads.load(Ordering::Relaxed), 0);
+        assert!(writes.borrow().is_empty());
+        assert_eq!(e.unhandled_disp.load(Ordering::Relaxed), 5);
+        assert!(e.disp_storm_masked.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn rearm_vblank_intr_rejects_sleep_quiesced_without_mmio() {
+        let cell = GSP_EVENT_EMPTY;
+        // SAFETY: `cell` is a local test value with no concurrent accessors.
+        let e = unsafe { &mut *cell.get() };
+        e.vec[SLOT_DISP] = 35;
+        e.armed.store(true, Ordering::Release);
+        e.set_sleep_quiesced(true);
+
+        let reads = AtomicU32::new(0);
+        let writes: RefCell<std::vec::Vec<(u32, u32)>> = RefCell::new(std::vec::Vec::new());
+        let rc = rearm_vblank_intr_with(
+            e,
+            0,
+            |_| {
+                reads.fetch_add(1, Ordering::Relaxed);
+                0
+            },
+            |off, val| {
+                writes.borrow_mut().push((off, val));
+                0
+            },
+        );
+        assert_eq!(rc, ENODEV);
+        assert_eq!(reads.load(Ordering::Relaxed), 0);
+        assert!(writes.borrow().is_empty());
+    }
+
+    #[test]
+    fn rearm_vblank_intr_preserves_storm_state_while_unarmed_and_head_enabled() {
+        let cell = GSP_EVENT_EMPTY;
+        // SAFETY: `cell` is a local test value with no concurrent accessors.
+        let e = unsafe { &mut *cell.get() };
+        e.vec[SLOT_DISP] = 35;
+        e.armed.store(false, Ordering::Release);
+        e.disp_storm_masked.store(true, Ordering::Release);
+        e.unhandled_disp.store(6, Ordering::Relaxed);
+        e.msi_policy = GspSingleMsiPolicy {
+            rearm_msi: true,
+            gsp_retrigger: false,
+            disp_retrigger: true,
+            disp_vblank_en1: true,
+        };
+        let reads = AtomicU32::new(0);
+        let writes: RefCell<std::vec::Vec<(u32, u32)>> = RefCell::new(std::vec::Vec::new());
+        let rc = rearm_vblank_intr_with(
+            e,
+            0,
+            |_| {
+                reads.fetch_add(1, Ordering::Relaxed);
+                0
+            },
+            |off, val| {
+                writes.borrow_mut().push((off, val));
+                0
+            },
+        );
+        assert_eq!(rc, ENODEV);
+        assert_eq!(reads.load(Ordering::Relaxed), 0);
+        assert!(writes.borrow().is_empty());
+        assert!(e.disp_storm_masked.load(Ordering::Acquire));
+        assert_eq!(e.unhandled_disp.load(Ordering::Relaxed), 6);
+    }
+
+    #[test]
+    fn rearm_vblank_intr_retriggers_disp_when_only_head_bit_was_disabled() {
+        let cell = GSP_EVENT_EMPTY;
+        // SAFETY: `cell` is a local test value with no concurrent accessors.
+        let e = unsafe { &mut *cell.get() };
+        e.vec[SLOT_DISP] = 35; // leaf 1 bit 3
+        e.armed.store(true, Ordering::Release);
+        e.unhandled_disp.store(4, Ordering::Relaxed);
+        e.msi_policy = GspSingleMsiPolicy {
+            rearm_msi: false,
+            gsp_retrigger: false,
+            disp_retrigger: true,
+            disp_vblank_en1: false,
+        };
+        let en_reg = e.msi_policy.vblank_intr_en_reg(2);
+        let leaf_en_reg = INTR + 0x1200 + 4 * (35 / 32);
+        let writes: RefCell<std::vec::Vec<(u32, u32)>> = RefCell::new(std::vec::Vec::new());
+
+        let rc = rearm_vblank_intr_with(
+            e,
+            2,
+            |off| {
+                if off == en_reg {
+                    0x0000_0004 // VBLANK_BIT cleared, another bit preserved
+                } else if off == leaf_en_reg {
+                    1 << 3 // leaf already enabled
+                } else {
+                    u32::MAX
+                }
+            },
+            |off, val| {
+                writes.borrow_mut().push((off, val));
+                0
+            },
+        );
+        assert_eq!(rc, 0);
+        assert_eq!(e.unhandled_disp.load(Ordering::Relaxed), 4);
+        assert_eq!(
+            writes.borrow().as_slice(),
+            &[
+                (en_reg, 0x0000_0004 | PDISP_HEAD_TIMING_VBLANK_BIT),
+                (PDISP_FE_INTR_RETRIGGER_LOW, 1),
+            ]
+        );
+    }
+
+    #[test]
+    fn rearm_vblank_intr_returns_eio_without_writes_when_leaf_enable_reads_all_ones() {
+        let cell = GSP_EVENT_EMPTY;
+        // SAFETY: `cell` is a local test value with no concurrent accessors.
+        let e = unsafe { &mut *cell.get() };
+        e.vec[SLOT_DISP] = 35; // leaf 1 bit 3
+        e.armed.store(true, Ordering::Release);
+        e.disp_storm_masked.store(true, Ordering::Release);
+        e.unhandled_disp.store(6, Ordering::Relaxed);
+        e.msi_policy = GspSingleMsiPolicy {
+            rearm_msi: true,
+            gsp_retrigger: false,
+            disp_retrigger: true,
+            disp_vblank_en1: false,
+        };
+        let en_reg = e.msi_policy.vblank_intr_en_reg(1);
+        let leaf_en_reg = INTR + 0x1200 + 4 * (35 / 32);
+
+        for cur_en in [0x0000_0000u32, PDISP_HEAD_TIMING_VBLANK_BIT] {
+            let writes: RefCell<std::vec::Vec<(u32, u32)>> = RefCell::new(std::vec::Vec::new());
+            let rc = rearm_vblank_intr_with(
+                e,
+                1,
+                |off| {
+                    if off == en_reg {
+                        cur_en
+                    } else if off == leaf_en_reg {
+                        u32::MAX
+                    } else {
+                        0
+                    }
+                },
+                |off, val| {
+                    writes.borrow_mut().push((off, val));
+                    0
+                },
+            );
+            assert_eq!(rc, -5);
+            assert!(writes.borrow().is_empty());
+            assert!(e.disp_storm_masked.load(Ordering::Acquire));
+            assert_eq!(e.unhandled_disp.load(Ordering::Relaxed), 6);
+        }
+    }
+
+    #[test]
+    fn set_vblank_intr_preserves_storm_budget_unless_unmasking_and_checks_leaf_fault() {
+        let cell = GSP_EVENT_EMPTY;
+        // SAFETY: `cell` is a local test value with no concurrent accessors.
+        let e = unsafe { &mut *cell.get() };
+        e.vec[SLOT_DISP] = 35; // leaf 1 bit 3
+        e.msi_policy = GspSingleMsiPolicy {
+            rearm_msi: true,
+            gsp_retrigger: false,
+            disp_retrigger: true,
+            disp_vblank_en1: false,
+        };
+        let head = 2u32;
+        let evt_stat_reg = PDISP_HEAD_TIMING_EVT_STAT_BASE + 4 * head;
+        let en_reg = e.msi_policy.vblank_intr_en_reg(head);
+        let leaf_clr_reg = INTR + 0x1000 + 4 * (35 / 32);
+        let leaf_en_reg = INTR + 0x1200 + 4 * (35 / 32);
+
+        // Unarmed: preserves unhandled_disp and disp_storm_masked, writes only EVT_STAT + en_reg.
+        e.armed.store(false, Ordering::Release);
+        e.disp_storm_masked.store(true, Ordering::Release);
+        e.unhandled_disp.store(5, Ordering::Relaxed);
+        let writes: RefCell<std::vec::Vec<(u32, u32)>> = RefCell::new(std::vec::Vec::new());
+        let cur = set_vblank_intr_locked(
+            e,
+            head,
+            true,
+            |off| if off == en_reg { 0 } else { u32::MAX },
+            |off, val| {
+                writes.borrow_mut().push((off, val));
+                0
+            },
+        );
+        assert_eq!(cur, Some(0));
+        assert!(e.disp_storm_masked.load(Ordering::Acquire));
+        assert_eq!(e.unhandled_disp.load(Ordering::Relaxed), 5);
+        assert_eq!(
+            writes.borrow().as_slice(),
+            &[
+                (evt_stat_reg, PDISP_HEAD_TIMING_VBLANK_BIT),
+                (en_reg, PDISP_HEAD_TIMING_VBLANK_BIT),
+            ]
+        );
+
+        // Armed with leaf already enabled and not storm-masked:
+        // head 0 -> 1 preserves unhandled_disp and pulses retrigger.
+        e.armed.store(true, Ordering::Release);
+        e.disp_storm_masked.store(false, Ordering::Release);
+        e.unhandled_disp.store(4, Ordering::Relaxed);
+        let writes2: RefCell<std::vec::Vec<(u32, u32)>> = RefCell::new(std::vec::Vec::new());
+        let cur2 = set_vblank_intr_locked(
+            e,
+            head,
+            true,
+            |off| {
+                if off == en_reg {
+                    0x0000_0004
+                } else if off == leaf_en_reg {
+                    1 << 3
+                } else {
+                    u32::MAX
+                }
+            },
+            |off, val| {
+                writes2.borrow_mut().push((off, val));
+                0
+            },
+        );
+        assert_eq!(cur2, Some(0x0000_0004));
+        assert_eq!(e.unhandled_disp.load(Ordering::Relaxed), 4);
+        assert_eq!(
+            writes2.borrow().as_slice(),
+            &[
+                (evt_stat_reg, PDISP_HEAD_TIMING_VBLANK_BIT),
+                (en_reg, 0x0000_0004 | PDISP_HEAD_TIMING_VBLANK_BIT),
+                (PDISP_FE_INTR_RETRIGGER_LOW, 1),
+            ]
+        );
+
+        // Armed with leaf already enabled, not storm-masked, and head already enabled:
+        // preserves unhandled_disp and does not retrigger.
+        let writes3: RefCell<std::vec::Vec<(u32, u32)>> = RefCell::new(std::vec::Vec::new());
+        let cur3 = set_vblank_intr_locked(
+            e,
+            head,
+            true,
+            |off| {
+                if off == en_reg {
+                    PDISP_HEAD_TIMING_VBLANK_BIT
+                } else if off == leaf_en_reg {
+                    1 << 3
+                } else {
+                    u32::MAX
+                }
+            },
+            |off, val| {
+                writes3.borrow_mut().push((off, val));
+                0
+            },
+        );
+        assert_eq!(cur3, Some(PDISP_HEAD_TIMING_VBLANK_BIT));
+        assert_eq!(e.unhandled_disp.load(Ordering::Relaxed), 4);
+        assert_eq!(
+            writes3.borrow().as_slice(),
+            &[
+                (evt_stat_reg, PDISP_HEAD_TIMING_VBLANK_BIT),
+                (en_reg, PDISP_HEAD_TIMING_VBLANK_BIT),
+            ]
+        );
+
+        // Armed with leaf_en == u32::MAX: read fault returns None with zero writes.
+        e.disp_storm_masked.store(true, Ordering::Release);
+        e.unhandled_disp.store(7, Ordering::Relaxed);
+        let writes4: RefCell<std::vec::Vec<(u32, u32)>> = RefCell::new(std::vec::Vec::new());
+        let cur4 = set_vblank_intr_locked(
+            e,
+            head,
+            true,
+            |off| if off == en_reg { 0 } else { u32::MAX },
+            |off, val| {
+                writes4.borrow_mut().push((off, val));
+                0
+            },
+        );
+        assert_eq!(cur4, None);
+        assert!(writes4.borrow().is_empty());
+        assert!(e.disp_storm_masked.load(Ordering::Acquire));
+        assert_eq!(e.unhandled_disp.load(Ordering::Relaxed), 7);
+
+        // Armed and storm-masked: unmasks leaf, clears storm state, retriggers, and rearms MSI.
+        let writes5: RefCell<std::vec::Vec<(u32, u32)>> = RefCell::new(std::vec::Vec::new());
+        let cur5 = set_vblank_intr_locked(
+            e,
+            head,
+            true,
+            |off| {
+                if off == en_reg {
+                    PDISP_HEAD_TIMING_VBLANK_BIT
+                } else if off == leaf_en_reg {
+                    0
+                } else {
+                    u32::MAX
+                }
+            },
+            |off, val| {
+                writes5.borrow_mut().push((off, val));
+                0
+            },
+        );
+        assert_eq!(cur5, Some(PDISP_HEAD_TIMING_VBLANK_BIT));
+        assert!(!e.disp_storm_masked.load(Ordering::Acquire));
+        assert_eq!(e.unhandled_disp.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            writes5.borrow().as_slice(),
+            &[
+                (evt_stat_reg, PDISP_HEAD_TIMING_VBLANK_BIT),
+                (en_reg, PDISP_HEAD_TIMING_VBLANK_BIT),
+                (leaf_clr_reg, 1 << 3),
+                (leaf_en_reg, 1 << 3),
+                (PDISP_FE_INTR_RETRIGGER_LOW, 1),
+                (MSI_REARM, 0),
+            ]
+        );
+    }
+
+    #[test]
+    fn vblank_rearm_and_enable_propagate_rejected_mmio_write_errors() {
+        let cell = GSP_EVENT_EMPTY;
+        // SAFETY: `cell` is a local test value with no concurrent accessors.
+        let e = unsafe { &mut *cell.get() };
+        e.vec[SLOT_DISP] = 35; // leaf 1 bit 3
+        e.armed.store(true, Ordering::Release);
+        e.msi_policy = GspSingleMsiPolicy {
+            rearm_msi: true,
+            gsp_retrigger: false,
+            disp_retrigger: true,
+            disp_vblank_en1: false,
+        };
+        let head = 1u32;
+        let evt_stat_reg = PDISP_HEAD_TIMING_EVT_STAT_BASE + 4 * head;
+        let en_reg = e.msi_policy.vblank_intr_en_reg(head);
+        let leaf_clr_reg = INTR + 0x1000 + 4 * (35 / 32);
+        let leaf_en_reg = INTR + 0x1200 + 4 * (35 / 32);
+
+        // 1. Rejected `en_reg` write during `rearm_vblank_intr_with` aborts before leaf unmasking.
+        e.disp_storm_masked.store(true, Ordering::Release);
+        e.unhandled_disp.store(8, Ordering::Relaxed);
+        e.disp_storm_rearm_used.store(false, Ordering::Release);
+        let writes: RefCell<std::vec::Vec<(u32, u32)>> = RefCell::new(std::vec::Vec::new());
+        let rc = rearm_vblank_intr_with(
+            e,
+            head,
+            |off| if off == en_reg || off == leaf_en_reg { 0 } else { u32::MAX },
+            |off, val| {
+                writes.borrow_mut().push((off, val));
+                if off == en_reg { ENODEV } else { 0 }
+            },
+        );
+        assert_eq!(rc, ENODEV);
+        assert_eq!(writes.borrow().as_slice(), &[(en_reg, PDISP_HEAD_TIMING_VBLANK_BIT)]);
+        assert!(e.disp_storm_masked.load(Ordering::Acquire));
+        assert_eq!(e.unhandled_disp.load(Ordering::Relaxed), 8);
+        assert!(!e.disp_storm_rearm_used.load(Ordering::Acquire));
+
+        // 2. Rejected `clear_off` or `en_off` write preserves `disp_storm_masked`, `unhandled_disp`,
+        //    and `disp_storm_rearm_used`, and emits no retrigger/MSI_REARM writes.
+        for fail_off in [leaf_clr_reg, leaf_en_reg] {
+            e.disp_storm_masked.store(true, Ordering::Release);
+            e.unhandled_disp.store(7, Ordering::Relaxed);
+            e.disp_storm_rearm_used.store(false, Ordering::Release);
+            let w: RefCell<std::vec::Vec<(u32, u32)>> = RefCell::new(std::vec::Vec::new());
+            let rc = rearm_vblank_intr_with(
+                e,
+                head,
+                |off| if off == en_reg { PDISP_HEAD_TIMING_VBLANK_BIT } else if off == leaf_en_reg { 0 } else { u32::MAX },
+                |off, val| {
+                    w.borrow_mut().push((off, val));
+                    if off == fail_off { ENODEV } else { 0 }
+                },
+            );
+            assert_eq!(rc, ENODEV);
+            assert!(e.disp_storm_masked.load(Ordering::Acquire));
+            assert_eq!(e.unhandled_disp.load(Ordering::Relaxed), 7);
+            assert!(!e.disp_storm_rearm_used.load(Ordering::Acquire));
+            assert!(!w.borrow().iter().any(|&(o, _)| o == PDISP_FE_INTR_RETRIGGER_LOW || o == MSI_REARM));
+        }
+
+        // 3. Rejected `PDISP_FE_INTR_RETRIGGER_LOW` or `MSI_REARM` write propagates `-ENODEV`
+        //    and preserves `disp_storm_masked`, `unhandled_disp`, and `disp_storm_rearm_used`.
+        for fail_off in [PDISP_FE_INTR_RETRIGGER_LOW, MSI_REARM] {
+            e.disp_storm_masked.store(true, Ordering::Release);
+            e.unhandled_disp.store(8, Ordering::Relaxed);
+            e.disp_storm_rearm_used.store(false, Ordering::Release);
+            let rc = rearm_vblank_intr_with(
+                e,
+                head,
+                |off| if off == en_reg { PDISP_HEAD_TIMING_VBLANK_BIT } else if off == leaf_en_reg { 0 } else { u32::MAX },
+                |off, _| if off == fail_off { ENODEV } else { 0 },
+            );
+            assert_eq!(rc, ENODEV);
+            assert!(e.disp_storm_masked.load(Ordering::Acquire));
+            assert_eq!(e.unhandled_disp.load(Ordering::Relaxed), 8);
+            assert!(!e.disp_storm_rearm_used.load(Ordering::Acquire));
+        }
+
+        // 4. `set_vblank_intr_locked` returns `None` if any write (`EVT_STAT`, `en_reg`, leaf unmask,
+        //    retrigger, MSI_REARM, or disable `en_reg`) fails, preserving storm state across all 6.
+        for fail_off in [evt_stat_reg, en_reg, leaf_clr_reg, leaf_en_reg, PDISP_FE_INTR_RETRIGGER_LOW, MSI_REARM] {
+            e.disp_storm_masked.store(true, Ordering::Release);
+            e.unhandled_disp.store(6, Ordering::Relaxed);
+            e.disp_storm_rearm_used.store(true, Ordering::Release);
+            let cur = set_vblank_intr_locked(
+                e,
+                head,
+                true,
+                |off| if off == en_reg || off == leaf_en_reg { 0 } else { u32::MAX },
+                |off, _| if off == fail_off { ENODEV } else { 0 },
+            );
+            assert_eq!(cur, None);
+            assert!(e.disp_storm_masked.load(Ordering::Acquire));
+            assert_eq!(e.unhandled_disp.load(Ordering::Relaxed), 6);
+            assert!(e.disp_storm_rearm_used.load(Ordering::Acquire));
+        }
+        assert_eq!(
+            set_vblank_intr_locked(
+                e,
+                head,
+                false,
+                |off| if off == en_reg { PDISP_HEAD_TIMING_VBLANK_BIT } else { u32::MAX },
+                |_, _| ENODEV,
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn disp_storm_rearm_budget_bounds_kms_recovery_until_handled_irq_or_rm_enable() {
+        unsafe extern "C" {
+            fn fixture_gsp_regs(on: bool);
+        }
+        struct RegsOff;
+        impl Drop for RegsOff {
+            fn drop(&mut self) {
+                // SAFETY: `fixture_gsp_regs` toggles single-threaded test register fixture state.
+                unsafe { fixture_gsp_regs(false) };
+            }
+        }
+        // SAFETY: `fixture_gsp_regs` enables the host-unit fake MMIO register table for this test.
+        unsafe { fixture_gsp_regs(true) };
+        let _regs_off = RegsOff;
+
+        let cell = GSP_EVENT_EMPTY;
+        // SAFETY: `cell` is a local test value with no concurrent accessors.
+        let e = unsafe { &mut *cell.get() };
+        e.vec[SLOT_DISP] = 35; // leaf 1 bit 3
+        e.leaf[0] = 1;
+        e.nleaf = 1;
+        e.top = 1 << (1 / 2);
+        e.armed.store(true, Ordering::Release);
+        e.disp_storm_masked.store(true, Ordering::Release);
+        e.unhandled_disp.store(8, Ordering::Relaxed);
+        e.msi_policy = GspSingleMsiPolicy {
+            rearm_msi: false,
+            gsp_retrigger: false,
+            disp_retrigger: false,
+            disp_vblank_en1: false,
+        };
+        let head = 0u32;
+        let en_reg = e.msi_policy.vblank_intr_en_reg(head);
+        let leaf_en_reg = INTR + 0x1200 + 4 * (35 / 32);
+
+        // 1. First KMS re-arm recovers a storm-masked display vector once and sets `disp_storm_rearm_used`.
+        assert_eq!(
+            rearm_vblank_intr_with(
+                e,
+                head,
+                |off| if off == en_reg { PDISP_HEAD_TIMING_VBLANK_BIT } else if off == leaf_en_reg { 0 } else { u32::MAX },
+                |_, _| 0,
+            ),
+            0
+        );
+        assert!(!e.disp_storm_masked.load(Ordering::Acquire));
+        assert!(e.disp_storm_rearm_used.load(Ordering::Acquire));
+
+        // 2. If `ack_disp` storm-masks `SLOT_DISP` again with no handled display IRQ, KMS re-arm
+        //    returns -EBUSY (-16) with zero MMIO writes and preserves `disp_storm_masked`.
+        wr(core::ptr::null_mut(), PDISP_EVT_DISPATCH, 0);
+        for h in 0..MAX_DISP_HEADS {
+            wr(core::ptr::null_mut(), PDISP_HEAD_TIMING_STAT_BASE + 4 * h, 0);
+        }
+        e.unhandled_disp.store(7, Ordering::Relaxed);
+        let _ = EventsTopBus { e }.ack_disp();
+        assert!(e.disp_storm_masked.load(Ordering::Acquire));
+        assert!(e.disp_storm_rearm_used.load(Ordering::Acquire));
+
+        let reads = AtomicU32::new(0);
+        let writes: RefCell<std::vec::Vec<(u32, u32)>> = RefCell::new(std::vec::Vec::new());
+        let rc_busy = rearm_vblank_intr_with(
+            e,
+            head,
+            |off| {
+                reads.fetch_add(1, Ordering::Relaxed);
+                if off == en_reg { PDISP_HEAD_TIMING_VBLANK_BIT } else if off == leaf_en_reg { 0 } else { u32::MAX }
+            },
+            |off, val| {
+                writes.borrow_mut().push((off, val));
+                0
+            },
+        );
+        assert_eq!(rc_busy, -16);
+        assert!(reads.load(Ordering::Relaxed) >= 2);
+        assert!(writes.borrow().is_empty());
+        assert!(e.disp_storm_masked.load(Ordering::Acquire));
+
+        // 3. A handled display IRQ in `ack_disp` clears both `disp_storm_masked` and
+        //    `disp_storm_rearm_used`, so a subsequent healthy KMS re-arm does not burn
+        //    `disp_storm_rearm_used`.
+        wr(core::ptr::null_mut(), PDISP_HEAD_TIMING_STAT_BASE, PDISP_HEAD_TIMING_VBLANK_BIT);
+        let (vb, _) = EventsTopBus { e }.ack_disp();
+        assert!(vb);
+        assert!(!e.disp_storm_masked.load(Ordering::Acquire));
+        assert!(!e.disp_storm_rearm_used.load(Ordering::Acquire));
+        assert_eq!(
+            rearm_vblank_intr_with(
+                e,
+                head,
+                |off| if off == en_reg { PDISP_HEAD_TIMING_VBLANK_BIT } else if off == leaf_en_reg { 1 << 3 } else { u32::MAX },
+                |_, _| 0,
+            ),
+            0
+        );
+        assert!(!e.disp_storm_rearm_used.load(Ordering::Acquire));
+        // When the leaf is genuinely still masked, KMS recovery succeeds once and sets the budget flag.
+        assert_eq!(
+            rearm_vblank_intr_with(
+                e,
+                head,
+                |off| if off == en_reg { PDISP_HEAD_TIMING_VBLANK_BIT } else if off == leaf_en_reg { 0 } else { u32::MAX },
+                |_, _| 0,
+            ),
+            0
+        );
+        assert!(e.disp_storm_rearm_used.load(Ordering::Acquire));
+
+        // 4. Fresh RM `set_vblank_intr_locked(..., true, ...)` clears `disp_storm_rearm_used` even when
+        //    the shared leaf is already unmasked (`leaf_masked == false && !was_storm_masked`).
+        assert_eq!(
+            set_vblank_intr_locked(
+                e,
+                head,
+                true,
+                |off| if off == en_reg { PDISP_HEAD_TIMING_VBLANK_BIT } else if off == leaf_en_reg { 1 << 3 } else { u32::MAX },
+                |_, _| 0,
+            ),
+            Some(PDISP_HEAD_TIMING_VBLANK_BIT)
+        );
+        assert!(!e.disp_storm_rearm_used.load(Ordering::Acquire));
+
+        // 5. `ga10x_unmask` also clears `disp_storm_rearm_used` when `vec[SLOT_DISP] != u32::MAX`.
+        e.disp_storm_rearm_used.store(true, Ordering::Release);
+        e.disp_storm_masked.store(true, Ordering::Release);
+        // SAFETY: `e` is a valid `&mut Events` with null `pci` routed to the active test register fixture.
+        assert_eq!(unsafe { ga10x_unmask((e as *mut Events).cast()) }, 0);
+        assert!(!e.disp_storm_rearm_used.load(Ordering::Acquire));
+        assert!(!e.disp_storm_masked.load(Ordering::Acquire));
     }
 }

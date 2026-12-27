@@ -8,19 +8,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-
-def run_c_harness(name: str, source: str, extra_cflags: tuple[str, ...] = ()) -> None:
-    cc = os.environ.get("CC", "cc")
-    with tempfile.TemporaryDirectory() as tmp:
-        src = Path(tmp) / f"{name}.c"
-        exe = Path(tmp) / name
-        src.write_text(source, encoding="utf-8")
-        subprocess.run(
-            [cc, "-Wall", "-Wextra", "-Werror", *extra_cflags, str(src), "-o", str(exe)],
-            check=True,
-        )
-        subprocess.run([str(exe)], check=True)
-
+from c_fixture import run_c_harness
 
 ROOT = Path(os.environ.get("NV_RS_TEST_ROOT", Path(__file__).resolve().parents[2])).resolve()
 SOURCE = ROOT / "src/nvidia/kernel/uvm_interface_ffi.rs"
@@ -953,6 +941,263 @@ class TestNodeLockOrder(unittest.TestCase):
             pending.extend(call for call in re.findall(r"\b(\w+)\s*\(", body) if call in functions)
         self.assertIn("dispatch_modeset_pending", reached)
 
+    def _analyze_rearm_vblank_intr_irqsafe(self, raw_sources):
+        impl_header = re.compile(
+            r"\bimpl(?:\s*<[^>{}]+>)?\s+(?:(?:\w+\s*::\s*)*(\w+)\s+for\s+)?(\w+)(?:\s*<[^>{}]+>)?(?:\s+where\s+[^{}]+)?\s*\{"
+        )
+        self_fn_sig = re.compile(
+            r"\bfn\s+(\w+)\s*(?:<[^;{}]*?>\s*)?\(\s*(?:mut\s+|&\s*(?:mut\s+)?)?self\b"
+        )
+        sleeping_lock_or_sleep = re.compile(
+            r"\b(?:LockGuard::acquire|RmapiNodeLockGuard::acquire|NodeLockGuard::acquire"
+            r"|VersionLockGuard::acquire|nv_rs_rm_api_lock|nv_rs_rmapi_lock"
+            r"|nv_rs_rmapi_node_lock|nv_rs_rmapi_lock_acquire"
+            r"|nv_rs_rmapi_lock_acquire_interruptible|mutex_lock|mutex_lock_interruptible"
+            r"|down_read|down_write|spin_then_sleep_pause|sleep_us)\s*\("
+        )
+        crate_mod_fn_call = re.compile(r"\bcrate::(\w+)::(\w+)\s*\(")
+        crate_type_fn_call = re.compile(r"\bcrate::(\w+)::(\w+)::(\w+)\s*\(")
+        crate_type_ctor = re.compile(r"\bcrate::(\w+)::([A-Z]\w*)\s*[({]")
+        type_fn_call = re.compile(r"(?<!::)\b([A-Z]\w*)::(\w+)\s*\(")
+        type_ctor = re.compile(r"(?<!::)\b([A-Z]\w*)\s*[({]")
+        method_call = re.compile(r"\.\s*(\w+)\s*\(")
+        unqualified_call = re.compile(r"(?<!::)(?<!\.)\b(\w+)\s*\(")
+
+        mods = ("ga10x", "ga10x_events", "modeset_ffi")
+        by_mod = {}
+        impl_fns = {}
+        self_methods = {}
+        for mod in mods:
+            src = strip_string_literals(raw_sources[mod])
+            mod_fns = {}
+            mod_self = {}
+            for match in re.finditer(RUST_FN_SIGNATURE, src):
+                name = match[1]
+                body = block_body_clean(src, match.end())
+                mod_fns.setdefault(name, []).append(body)
+                if self_fn_sig.match(match.group(0)):
+                    mod_self.setdefault(name, []).append(body)
+            by_mod[mod] = mod_fns
+            self_methods[mod] = mod_self
+
+            for im in impl_header.finditer(src):
+                ty = im.group(2)
+                ibody = block_body_clean(src, im.end())
+                tfns = impl_fns.setdefault((mod, ty), {})
+                for fm in re.finditer(RUST_FN_SIGNATURE, ibody):
+                    tfns.setdefault(fm[1], []).append(block_body_clean(ibody, fm.end()))
+
+        reached = set()
+        violations = []
+        pending = [
+            ("modeset_ffi", "nv_rs_modeset_rearm_vblank_intr"),
+            ("ga10x", "rearm_vblank_intr_irqsafe"),
+            ("ga10x_events", "rearm_vblank_intr_irqsafe"),
+        ]
+        while pending:
+            key = pending.pop()
+            if key in reached:
+                continue
+            reached.add(key)
+            node_mod, name = key
+            if "::" in node_mod:
+                base_mod, kind = node_mod.split("::", 1)
+                bodies = self_methods[base_mod][name] if kind == "self" else impl_fns[(base_mod, kind)][name]
+            else:
+                base_mod = node_mod
+                bodies = by_mod[base_mod][name]
+            for body in bodies:
+                blocking = sleeping_lock_or_sleep.search(body)
+                if blocking:
+                    violations.append((key, blocking.group(0)))
+                for q_mod, q_fn in crate_mod_fn_call.findall(body):
+                    if q_mod in by_mod and q_fn in by_mod[q_mod]:
+                        pending.append((q_mod, q_fn))
+                for q_mod, q_ty, q_fn in crate_type_fn_call.findall(body):
+                    if (q_mod, q_ty) in impl_fns and q_fn in impl_fns[(q_mod, q_ty)]:
+                        pending.append((f"{q_mod}::{q_ty}", q_fn))
+                        if "drop" in impl_fns[(q_mod, q_ty)]:
+                            pending.append((f"{q_mod}::{q_ty}", "drop"))
+                for q_ty, q_fn in type_fn_call.findall(body):
+                    if (base_mod, q_ty) in impl_fns and q_fn in impl_fns[(base_mod, q_ty)]:
+                        pending.append((f"{base_mod}::{q_ty}", q_fn))
+                        if "drop" in impl_fns[(base_mod, q_ty)]:
+                            pending.append((f"{base_mod}::{q_ty}", "drop"))
+                for q_mod, q_ty in crate_type_ctor.findall(body):
+                    if "drop" in impl_fns.get((q_mod, q_ty), {}):
+                        pending.append((f"{q_mod}::{q_ty}", "drop"))
+                for q_ty in type_ctor.findall(body):
+                    if "drop" in impl_fns.get((base_mod, q_ty), {}):
+                        pending.append((f"{base_mod}::{q_ty}", "drop"))
+                for m_name in method_call.findall(body):
+                    for s_mod in mods:
+                        if m_name in self_methods[s_mod]:
+                            pending.append((f"{s_mod}::self", m_name))
+                for u_match in unqualified_call.finditer(body):
+                    prefix = body[:u_match.start()]
+                    if re.search(r"(?:\bfn\s+|\.\s*)$", prefix):
+                        continue
+                    u_fn = u_match.group(1)
+                    if u_fn in by_mod[base_mod]:
+                        pending.append((base_mod, u_fn))
+
+        return by_mod, impl_fns, self_methods, reached, violations
+
+    def test_rearm_vblank_intr_irqsafe_takes_no_sleeping_locks(self):
+        kernel = ROOT / "src/nvidia/kernel"
+        raw_sources = {
+            mod: without_comments((kernel / f"{mod}.rs").read_text(encoding="utf-8"))
+            for mod in ("ga10x", "ga10x_events", "modeset_ffi")
+        }
+        by_mod, impl_fns, self_methods, reached, violations = self._analyze_rearm_vblank_intr_irqsafe(raw_sources)
+
+        self.assertIn("nv_rs_modeset_rearm_vblank_intr", by_mod["modeset_ffi"], "missing nv_rs_modeset_rearm_vblank_intr in modeset_ffi.rs")
+        self.assertIn("rearm_vblank_intr_irqsafe", by_mod["ga10x"], "missing rearm_vblank_intr_irqsafe in ga10x.rs")
+        self.assertIn("rearm_vblank_intr_irqsafe", by_mod["ga10x_events"], "missing rearm_vblank_intr_irqsafe in ga10x_events.rs")
+
+        disp_guard_fns = impl_fns.get(("ga10x_events", "DispIrqGuard"), {})
+        self.assertIn("acquire", disp_guard_fns, "missing DispIrqGuard::acquire")
+        self.assertIn("drop", disp_guard_fns, "missing DispIrqGuard::drop")
+        self.assertRegex(disp_guard_fns["acquire"][0], r"\bnv_rs_pci_disp_irq_lock\s*\(")
+        self.assertRegex(disp_guard_fns["drop"][0], r"\bnv_rs_pci_disp_irq_unlock\s*\(")
+
+        ga10x_events_src = raw_sources["ga10x_events"]
+        top_bus_impl = re.search(
+            r"\bimpl(?:\s*<[^>]+>)?\s+(?:\w+\s*::\s*)*Ga10xTopBus\s+for\s+EventsTopBus(?:\s*<[^>]+>)?\s*\{",
+            ga10x_events_src,
+        )
+        self.assertIsNotNone(top_bus_impl, "missing impl Ga10xTopBus for EventsTopBus")
+        top_bus_fns = dict(rust_functions(block_body(ga10x_events_src, top_bus_impl.end())))
+        self.assertIn("ack_disp", top_bus_fns, "missing EventsTopBus::ack_disp")
+
+        for fn_name, body in (
+            ("EventsTopBus::ack_disp", top_bus_fns["ack_disp"]),
+            ("rearm_vblank_intr_with", by_mod["ga10x_events"]["rearm_vblank_intr_with"][0]),
+            ("set_vblank_intr", by_mod["ga10x_events"]["set_vblank_intr"][0]),
+            ("ga10x_unmask", by_mod["ga10x_events"]["ga10x_unmask"][0]),
+        ):
+            self.assertRegex(
+                body,
+                r"\bDispIrqGuard::acquire\s*\(",
+                f"{fn_name} must serialize display interrupt state with DispIrqGuard::acquire(",
+            )
+
+        self.assertEqual(
+            violations,
+            [],
+            f"IRQ-safe vblank rearm must not acquire sleeping lock or sleep: {violations}",
+        )
+        self.assertIn(("ga10x", "with_active_events_irq"), reached)
+        self.assertIn(("ga10x_events", "rearm_vblank_intr_with"), reached)
+        self.assertIn(("ga10x_events::DispIrqGuard", "acquire"), reached)
+        self.assertIn(("ga10x_events::DispIrqGuard", "drop"), reached)
+        self.assertIn(("ga10x::IrqReaderGuard", "drop"), reached)
+        self.assertNotIn("get", self_methods["ga10x"], "free fn ga10x::get must not be treated as a receiver method")
+
+    def test_rearm_vblank_intr_irqsafe_mutations_are_detected(self):
+        kernel = ROOT / "src/nvidia/kernel"
+        base_sources = {
+            mod: without_comments((kernel / f"{mod}.rs").read_text(encoding="utf-8"))
+            for mod in ("ga10x", "ga10x_events", "modeset_ffi")
+        }
+        anchor_rearm = (
+            "let _disp_guard = DispIrqGuard::acquire(e.pci);\n"
+            "    let en_reg = e.msi_policy.vblank_intr_en_reg(head);"
+        )
+        self.assertEqual(base_sources["ga10x_events"].count(anchor_rearm), 1)
+        anchor_drop = "nv_rs_pci_disp_irq_unlock(self.pci, self.flags)"
+        self.assertIn(anchor_drop, base_sources["ga10x_events"])
+        anchor_ga10x = "pub(crate) fn rearm_vblank_intr_irqsafe(gpu_id: u32, head: u32) -> i32 {"
+        self.assertIn(anchor_ga10x, base_sources["ga10x"])
+
+        # 1. Direct mutex_lock( in rearm_vblank_intr_with
+        mut = dict(base_sources)
+        mut["ga10x_events"] = mut["ga10x_events"].replace(
+            anchor_rearm, f"{anchor_rearm}\n    mutex_lock(core::ptr::null_mut());", 1
+        )
+        _, _, _, _, violations = self._analyze_rearm_vblank_intr_irqsafe(mut)
+        self.assertTrue(
+            any(k == ("ga10x_events", "rearm_vblank_intr_with") and "mutex_lock" in call for k, call in violations),
+            f"Expected mutex_lock( violation, got {violations}",
+        )
+
+        # 2. nv_rs_rmapi_lock_acquire_interruptible( in rearm_vblank_intr_with
+        mut = dict(base_sources)
+        mut["ga10x_events"] = mut["ga10x_events"].replace(
+            anchor_rearm, f"{anchor_rearm}\n    let _ = nv_rs_rmapi_lock_acquire_interruptible();", 1
+        )
+        _, _, _, _, violations = self._analyze_rearm_vblank_intr_irqsafe(mut)
+        self.assertTrue(
+            any(
+                k == ("ga10x_events", "rearm_vblank_intr_with") and "nv_rs_rmapi_lock_acquire_interruptible" in call
+                for k, call in violations
+            ),
+            f"Expected nv_rs_rmapi_lock_acquire_interruptible( violation, got {violations}",
+        )
+
+        # 3. Associated Type::f( and implicit Drop::drop along the call graph
+        mut = dict(base_sources)
+        mut["ga10x_events"] = mut["ga10x_events"].replace(
+            anchor_rearm, f"{anchor_rearm}\n    SyntheticGuard::enter();", 1
+        ) + (
+            "\nstruct SyntheticGuard;\n"
+            "impl SyntheticGuard { fn enter() {} }\n"
+            "impl Drop for SyntheticGuard { fn drop(&mut self) { nv_rs_rmapi_lock_acquire_interruptible(); } }\n"
+        )
+        _, _, _, reached, violations = self._analyze_rearm_vblank_intr_irqsafe(mut)
+        self.assertIn(("ga10x_events::SyntheticGuard", "enter"), reached)
+        self.assertIn(("ga10x_events::SyntheticGuard", "drop"), reached)
+        self.assertTrue(
+            any(k == ("ga10x_events::SyntheticGuard", "drop") for k, _ in violations),
+            f"Expected SyntheticGuard::drop violation via Type::f(, got {violations}",
+        )
+
+        mut_disp_drop = dict(base_sources)
+        mut_disp_drop["ga10x_events"] = mut_disp_drop["ga10x_events"].replace(
+            anchor_drop, f"{anchor_drop}; mutex_lock(core::ptr::null_mut())", 1
+        )
+        _, _, _, _, violations = self._analyze_rearm_vblank_intr_irqsafe(mut_disp_drop)
+        self.assertTrue(
+            any(k == ("ga10x_events::DispIrqGuard", "drop") and "mutex_lock" in call for k, call in violations),
+            f"Expected DispIrqGuard::drop violation, got {violations}",
+        )
+
+        # 3b. Tuple-struct constructor IrqReaderGuard(s) reaches IrqReaderGuard::drop and catches down_read(.
+        anchor_irq_reader_drop = "impl Drop for IrqReaderGuard {"
+        self.assertIn(anchor_irq_reader_drop, base_sources["ga10x"])
+        mut_irq_reader = dict(base_sources)
+        idx_ig = base_sources["ga10x"].index(anchor_irq_reader_drop)
+        idx_fn = base_sources["ga10x"].index("fn drop(&mut self) {", idx_ig)
+        mut_irq_reader["ga10x"] = (
+            base_sources["ga10x"][:idx_fn]
+            + "fn drop(&mut self) { down_read(core::ptr::null_mut());"
+            + base_sources["ga10x"][idx_fn + len("fn drop(&mut self) {"):]
+        )
+        _, _, _, reached, violations = self._analyze_rearm_vblank_intr_irqsafe(mut_irq_reader)
+        self.assertIn(("ga10x::IrqReaderGuard", "drop"), reached)
+        self.assertTrue(
+            any(k == ("ga10x::IrqReaderGuard", "drop") and "down_read" in call for k, call in violations),
+            f"Expected IrqReaderGuard::drop down_read( violation, got {violations}",
+        )
+
+        # 4. Cross-module .method( receiver call from ga10x_events into ga10x
+        mut = dict(base_sources)
+        mut["ga10x_events"] = mut["ga10x_events"].replace(
+            anchor_rearm, f"{anchor_rearm}\n    e.cross_mod_blocking_probe();", 1
+        )
+        mut["ga10x"] = mut["ga10x"].replace(
+            anchor_ga10x,
+            "impl Ga10xGpu { fn cross_mod_blocking_probe(&self) { mutex_lock(core::ptr::null_mut()); } }\n"
+            + anchor_ga10x,
+            1,
+        )
+        _, _, _, reached, violations = self._analyze_rearm_vblank_intr_irqsafe(mut)
+        self.assertIn(("ga10x::self", "cross_mod_blocking_probe"), reached)
+        self.assertTrue(
+            any(k == ("ga10x::self", "cross_mod_blocking_probe") and "mutex_lock" in call for k, call in violations),
+            f"Expected cross-module .method( violation, got {violations}",
+        )
+
     def test_modeset_stop_clears_pending_masks_after_irq_close(self):
         path = ROOT / "src/nvidia/kernel/ga10x_events.rs"
         source = without_comments(path.read_text(encoding="utf-8"))
@@ -1777,6 +2022,7 @@ typedef struct { unsigned long pgprot; } pgprot_t;
 #define ESRCH 3
 #define EFAULT 14
 #define EBUSY 16
+#define EINTR 4
 #define ERESTARTSYS 512
 #define VM_READ       0x0001UL
 #define VM_WRITE      0x0002UL
@@ -2305,6 +2551,7 @@ static void spin_lock_init(spinlock_t *l) { l->locked = 0; }
 static void spin_lock(spinlock_t *l) { assert(!l->locked); l->locked = 1; }
 static void spin_unlock(spinlock_t *l) { assert(l->locked); l->locked = 0; }
 static void init_waitqueue_head(wait_queue_head_t *q) { (void)q; }
+static void mutex_init(struct mutex *m) { m->locked = 0; }
 #define wait_event(wq, cond) do { (void)(wq); assert(cond); } while (0)
 static void wake_up(wait_queue_head_t *q) { (void)q; }
 #define WARN_ON(c) ((c) ? (fprintf(stderr, "WARN_ON\n"), 1) : 0)
@@ -2356,6 +2603,17 @@ bool nv_rs_uvm_hmm_gpu_flushable(u32 gpu_id) { (void)gpu_id; return false; }
 void nv_rs_uvm_hmm_prepare(u32 gpu_id, u64 va_space, u64 address) {
     (void)gpu_id; (void)va_space; (void)address;
 }
+void nv_rs_uvm_hmm_migrated_prepare(void *file, u32 gpu_id, u64 va_space, u64 tree_gen, u64 address) {
+    (void)file; (void)gpu_id; (void)va_space; (void)tree_gen; (void)address;
+}
+u32 nv_rs_uvm_hmm_migrated_map(void *file, u32 gpu_id, u64 va_space, u64 tree_gen, u64 address, u64 vid,
+                               bool writable, struct nv_rs_hmm_pte_slot *slot) {
+    (void)file; (void)gpu_id; (void)va_space; (void)tree_gen; (void)address; (void)vid; (void)writable; (void)slot;
+    return 0;
+}
+u32 nv_rs_uvm_hmm_migrated_check(void *file, u32 gpu_id, u64 va_space, u64 tree_gen, u64 address) {
+    (void)file; (void)gpu_id; (void)va_space; (void)tree_gen; (void)address; return 2;
+}
 void nv_rs_uvm_file_refuse_pageable(void *file) { (void)file; }
 bool nv_rs_uvm_hmm_next(void **state, u32 *gpu_id, u64 *va_space, u64 *address, bool *write,
                         bool *migrations) {
@@ -2379,6 +2637,9 @@ static bool list_empty(const struct list_head *head) { return head->next == head
 #define NV_RS_HMM_MIGRATE_SAME 2
 #ifndef ENODEV
 #define ENODEV 19
+#endif
+#ifndef EIO
+#define EIO 5
 #endif
 #ifndef ETIMEDOUT
 #define ETIMEDOUT 110
@@ -3235,6 +3496,7 @@ int main(void) {
         ioctl_body = c_body(raw_uvm_c, "nv_rs_uvm_ioctl")
         release_body = c_body(raw_uvm_c, "nv_rs_uvm_release")
         unretained_body = c_body(raw_uvm_c, "nv_rs_uvm_mm_unretained")
+        ensure_body = c_body(raw_uvm_c, "nv_rs_uvm_mm_notifier_ensure")
         handle_struct = re.search(r"^struct nv_rs_uvm_handle \{.*?^\};", raw_uvm_c, flags=re.M | re.S).group(0)
         fn_cls = c_body(uvm_c, "nv_rs_uvm_cmd_needs_rm_lock")
         macro_defs = "\n".join(
@@ -3265,8 +3527,11 @@ typedef uint64_t u64;
 #define ENOMEM 12
 #define EFAULT 14
 #define ERESTARTSYS 512
+#define EINTR 4
+#define EBUSY 16
 #define pr_info_ratelimited(...) ((void)0)
 #define pr_warn_ratelimited(...) ((void)0)
+#define READ_ONCE(x) (x)
 #define WRITE_ONCE(x, value) ((x) = (value))
 {macro_defs}
 
@@ -3489,8 +3754,14 @@ static int nv_rs_uvm_file_tools_copy(void *st, u32 cmd, u8 *buf, size_t sz) {{
     (void)st; (void)cmd; (void)buf; (void)sz; return 0;
 }}
 /* only for a pageable UVM_MIGRATE, which the mock ioctl never defers */
-static int nv_rs_uvm_hmm_migrate_api(struct nv_rs_uvm_handle *h, u8 *buf, size_t sz, bool to_gpu, u64 serial) {{
-    (void)h; (void)buf; (void)sz; (void)to_gpu; (void)serial;
+static int nv_rs_uvm_hmm_migrate_api(struct nv_rs_uvm_handle *h, u8 *buf, size_t sz, bool to_gpu, bool target,
+                                     u32 gpu_id, u64 va_space, u64 tree_gen, u64 serial) {{
+    (void)h; (void)buf; (void)sz; (void)to_gpu; (void)target; (void)gpu_id; (void)va_space; (void)tree_gen;
+    (void)serial;
+    abort();
+}}
+static bool nv_rs_uvm_hmm_migrate_target(void *st, u32 *gpu_id, u64 *va_space, u64 *tree_gen) {{
+    (void)st; (void)gpu_id; (void)va_space; (void)tree_gen;
     abort();
 }}
 static u64 nv_rs_uvm_hmm_migrate_serial(struct nv_rs_uvm_handle *h, const u8 *buf, size_t sz) {{
@@ -3552,6 +3823,11 @@ static int nv_rs_hmm_register_mm(struct mm_struct *mm) {{
     hmm_registers++;
     return hmm_register_result;
 }}
+static int nv_rs_hmm_register_mm_try(struct mm_struct *mm) {{
+    (void)mm;
+    assert(false); /* the ioctl waits for the mmap_lock */
+    return -EBUSY;
+}}
 static bool nv_rs_uvm_proc_tree_exists(void) {{
     no_lock_held(); /* the path lookup can block */
     proc_lookups++;
@@ -3567,6 +3843,8 @@ static void nv_rs_uvm_refuse_pageable(struct nv_rs_uvm_handle *va) {{
     assert(!va->mm_notifier);
     hmm_refusals++;
 }}
+static int nv_rs_uvm_mm_notifier_ensure(struct nv_rs_uvm_handle *va, struct mm_struct *mm, bool try)
+{{{ensure_body}}}
 static int nv_rs_uvm_file_ioctl(void *st, u32 cmd, u8 *buf, size_t sz,
                                 bool mm_same, void *mm_other, bool mm_live,
                                 struct nv_rs_external_map_diagnostic *diag,

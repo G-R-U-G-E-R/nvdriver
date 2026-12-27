@@ -174,6 +174,7 @@ fn r580_rtx5070_ti_pma_total_matches_stock() {
         gr_ctx_bytes: 2 * mib,
         bar1_pt_bytes,
         has_display: true,
+        stock_reserved_heap: 0,
     })
     .unwrap();
     assert_eq!(bottom.client_base, bottom.int_top);
@@ -438,4 +439,72 @@ fn vram_limit_fb_region_reply_matches_heap_size_pma_term() {
         pma.patch_single_region_reply(&mut pushed, pma_eff, base + pma_eff);
         assert_eq!(extent_of(&pushed), usable);
     }
+}
+
+/// The measured RTX 3090 on 580 GSP-RM (heap `[0x6040000, 0x5efadffff]`, 256 MiB BAR1, 0x1ad000 context sets, a
+/// 512 KiB access map): the stock CPU-RM withholds a reserved heap of 0x5e40000 [O], which the model reproduces for
+/// that heap; with it as the headroom the kernel-side area is 106 MiB instead of 126 MiB (SD-177), and the client heap
+/// is 20 MiB larger. Without a model the area keeps its context-set sizing.
+#[test]
+fn the_default_area_withholds_what_the_stock_cpu_rm_reserves() {
+    use crate::gpu::chip_arch::ArchFamily;
+    use crate::gpu::ga10x_gsp::{
+        bar1_usable_and_pt_bytes, plan_internal_vram_split, InternalVramSpec,
+    };
+    let mib = 1u64 << 20;
+    let (heap_base, heap_limit) = (0x604_0000u64, 0x5_efad_ffffu64);
+    let usable = heap_limit + 1 - heap_base;
+    assert_eq!(stock_extra_context(ArchFamily::Ampere, 2, usable), Some(0));
+    let stock = reserved_heap(usable, 0x8_0000, 0);
+    assert_eq!(stock, 0x5e4_0000);
+    let (bar1_usable, bar1_pt_bytes) =
+        bar1_usable_and_pt_bytes(256 * mib, 24 * 1024 * mib, false).unwrap();
+    let spec = InternalVramSpec {
+        heap_base,
+        heap_limit,
+        bar1_usable,
+        vram_limit_mb: 0,
+        gr_global_bytes: 0x9f_5000,
+        gr_global_max_align: 0x1000,
+        gr_ctx_bytes: 0x1a_d000,
+        bar1_pt_bytes,
+        has_display: true,
+        stock_reserved_heap: 0,
+    };
+    let old = plan_internal_vram_split(spec).unwrap();
+    assert_eq!(old.internal_bytes, 126 * mib);
+    let new = plan_internal_vram_split(InternalVramSpec {
+        stock_reserved_heap: stock,
+        ..spec
+    })
+    .unwrap();
+    assert_eq!(new.internal_bytes, 106 * mib);
+    // at the top of the heap in both, the client heap below it
+    assert_eq!((old.client_base, new.client_base), (heap_base, heap_base));
+    assert_eq!(new.client_last - old.client_last, 20 * mib);
+    assert_eq!(new.int_top, old.int_top);
+}
+
+/// Stock's context reserve beyond 32 + 7 MiB: none on Ampere and Ada, 10 MiB on an AD104 below 12 GiB; not modeled on
+/// other families.
+#[test]
+fn stock_extra_context_follows_memmgr_get_max_context_size() {
+    use crate::gpu::chip_arch::ArchFamily;
+    let gib = 1u64 << 30;
+    assert_eq!(
+        stock_extra_context(ArchFamily::Ampere, 0, 80 * gib),
+        Some(0)
+    );
+    assert_eq!(stock_extra_context(ArchFamily::Ada, 2, 24 * gib), Some(0));
+    assert_eq!(
+        stock_extra_context(ArchFamily::Ada, 4, 12 * gib - (1 << 20)),
+        Some(0)
+    );
+    assert_eq!(
+        stock_extra_context(ArchFamily::Ada, 4, 11 * gib),
+        Some(10 << 20)
+    );
+    assert_eq!(stock_extra_context(ArchFamily::Ada, 4, 12 * gib), Some(0));
+    assert_eq!(stock_extra_context(ArchFamily::Turing, 2, 24 * gib), None);
+    assert_eq!(stock_extra_context(ArchFamily::Hopper, 0, 80 * gib), None);
 }

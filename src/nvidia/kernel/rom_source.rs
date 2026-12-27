@@ -25,6 +25,8 @@ pub unsafe fn initialize<D: RegisterIo>(
     state: &mut rom_source::State,
     display: Option<rom_source::Display<'_, D>>,
 ) -> Result<u8, Error> {
+    // SAFETY: Caller upholds the `# Safety` contract above (`owner` is a valid `GpuLease` and
+    // calling context does not recursively hold the GPU register lock).
     unsafe {
         let mut boot = owner.lock_register_io().map_err(Error::Unavailable)?;
         let (architecture, implementation) = owner.identity().map_err(Error::Unavailable)?;

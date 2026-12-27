@@ -250,7 +250,12 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
     info.vendor = pdev->vendor; info.device = pdev->device;
     info.subvendor = pdev->subsystem_vendor; info.subdevice = pdev->subsystem_device;
     error = nv_rs_gpu_owner_create(lease, &info, &owner);
-    if (error) goto fail_lease;
+    if (error) {
+        /* Nothing else says why the GPU stays unbound, e.g. -19 for a PCI ID not in the product table. */
+        dev_warn(&pdev->dev, "nvdriver: GPU %04x:%04x (subsystem %04x:%04x, boot0 0x%08x) not bound: error %d\n",
+                 info.vendor, info.device, info.subvendor, info.subdevice, info.boot0, error);
+        goto fail_lease;
+    }
     if (nv_rs_acpi_power_register(pdev) < 0)
         dev_warn(&pdev->dev, "failed to register ACPI power notifier\n");
     error = nv_rs_gpu_owner_register_open(owner);
@@ -426,6 +431,7 @@ static void nv_rs_remove(struct pci_dev *pdev)
         int stop_err = nv_rs_gpu_owner_runtime_stop(owner);
         u32 gpu_id = nv_rs_pdev_gpu_id(pdev);
         int clean_err = nv_rs_gpu_pm_suspend_cleanup(gpu_id, true);
+        nv_rs_rmapi_node_release_power_slot(gpu_id);
         if (stop_err)
             dev_warn(&pdev->dev,
                      "runtime worker teardown reported error during remove (%d)\n",

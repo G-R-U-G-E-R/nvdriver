@@ -43,6 +43,8 @@ use std::{
 
 #[path = "channel_model_tests.rs"]
 mod channel_model_tests;
+#[path = "group_copy_tests.rs"]
+mod group_copy_tests;
 
 type Node = ControlNode<8, 256>;
 
@@ -103,6 +105,8 @@ pub(super) struct RecordingEngine {
     pub reused: Vec<u64>,
     /// The BAR0 registers a control can read; every other one is refused.
     pub bar0: BTreeMap<u32, u32>,
+    /// The number of the GPU's interrupt.
+    pub irq: Option<u32>,
     /// The peer ids the next P2P link gets on its two GPUs; `None` refuses it.
     pub peer_ids: Option<(u8, u8)>,
     /// The P2P link: (local GPU, remote GPU, peer id) of each side.
@@ -150,6 +154,7 @@ impl Default for RecordingEngine {
             pinned_userd_block_owner: None,
             instances: 0,
             bar0: BTreeMap::new(),
+            irq: None,
             peer_ids: None,
             p2p_link: None,
         }
@@ -184,6 +189,9 @@ impl Engine for RecordingEngine {
     fn write_bar0(&mut self, _: u32, register: u32, value: u32) -> Result<(), NvStatus> {
         self.log.push(format!("bar0 {register:#x} = {value:#x}"));
         Ok(())
+    }
+    fn irq_line(&mut self, _: u32) -> Option<u32> {
+        self.irq
     }
     fn kernel_ids(&mut self, _: u32) -> KernelIds {
         self.kernel
@@ -6692,6 +6700,7 @@ fn gv11b_3d_and_twod_gr_classes_share_group_lifecycle() {
     let obj_2d = 0x5c00_0061;
     let obj_comp = 0x5c00_0062;
     let obj_bad = 0x5c00_0063;
+    let obj_i2m = 0x5c00_0064;
     assert_eq!(world.alloc(CH0, obj_3d, channel::CLASS_3D_VOLTA, &[]).0, 0);
     assert_eq!(world.alloc(CH0, obj_2d, channel::CLASS_TWOD, &[]).0, 0);
     assert_eq!(
@@ -6700,6 +6709,8 @@ fn gv11b_3d_and_twod_gr_classes_share_group_lifecycle() {
             .0,
         0
     );
+    // KEPLER_INLINE_TO_MEMORY_B: a graphics object like 0x902d, with the same context set-up.
+    assert_eq!(world.alloc(CH0, obj_i2m, 0xa140, &[]).0, 0);
     assert_eq!(
         world.alloc(CH0, obj_bad, 0xc097, &[]).0,
         status::NOT_SUPPORTED.0
@@ -6712,8 +6723,9 @@ fn gv11b_3d_and_twod_gr_classes_share_group_lifecycle() {
         .filter(|s| s.starts_with("gr-alloc "))
         .map(|s| s.ends_with("first=1"))
         .collect();
-    assert_eq!(gr_allocs, vec![true, false, false]);
+    assert_eq!(gr_allocs, vec![true, false, false, false]);
 
+    assert_eq!(world.free(obj_i2m), 0);
     assert_eq!(world.free(obj_3d), 0);
     assert_eq!(world.free(obj_2d), 0);
     assert_eq!(world.free(obj_comp), 0);
@@ -6724,7 +6736,7 @@ fn gv11b_3d_and_twod_gr_classes_share_group_lifecycle() {
         .filter(|s| s.starts_with("gr-free "))
         .map(|s| s.ends_with("last=1"))
         .collect();
-    assert_eq!(gr_frees, vec![false, false, true]);
+    assert_eq!(gr_frees, vec![false, false, false, true]);
 
     assert_eq!(world.free(CH1), 0);
     assert_eq!(world.free(CH0), 0);

@@ -19,8 +19,9 @@ class FlashInfoRomActivationTests(unittest.TestCase):
         code = re.sub(r"//[^\n]*|/\*.*?\*/", "", functions[0].split(f"{name}(", 1)[1], flags=re.S)
         return re.findall(
             r"\b((?:populate_live_inforom|refresh_flash_inforom|seed_legacy_inforom|read_legacy_inforom"
-            r"|activate_tesla_clocks|activate_gp100_inforom|run_without_node_lock|refresh_ecc_enabled"
+            r"|activate_tesla_clocks|activate_gp100_inforom|gp100_inforom_release_slot|run_without_node_lock|refresh_ecc_enabled"
             r"|apply_live_inforom_retired_pages|apply_gv100_retired_pages|engines\.activate|read_gv100_ecc_units)(?=\()"
+            r"|facts\.vbios_tesla_clocks(?= = None;)|let Some\(function\) = function else"
             r"|classes\.memory\.retired_pages\(|(?:f|facts)\.ecc_enabled(?= =)|facts\.video(?= =)|rd\(0x9a_050c\)"
             r"|(?:if [^{}]* \{ )?f\.gv100_ecc_units = [^;]*; \}?|refresh_ecc_modes\([^;]*;)",
             " ".join(code.split()),
@@ -39,9 +40,15 @@ class FlashInfoRomActivationTests(unittest.TestCase):
     def test_gv100_reads_the_flash_and_the_ecc_units_after_it(self):
         self.assertEqual(
             self.calls("finish_runtime_activation"),
-            ["refresh_flash_inforom", "refresh_ecc_modes(f, ecc_report_disabled(), try_rd);",
+            ["refresh_flash_inforom", "activate_tesla_clocks", "refresh_ecc_modes(f, ecc_report_disabled(), try_rd);",
              "if f.is_gv100() { f.gv100_ecc_units = nv_rs_core::rmapi::nvml_ctrl::"
              "read_gv100_ecc_units( ecc_report_disabled(), try_rd, ); }"],
+        )
+
+    def test_gv100_withdraws_the_clocks_before_releasing_the_inforom_slot(self):
+        self.assertEqual(
+            self.calls("refresh_flash_inforom"),
+            ["facts.vbios_tesla_clocks", "let Some(function) = function else", "gp100_inforom_release_slot"],
         )
 
     def test_pascal_reads_it_once_before_the_flat_scan(self):

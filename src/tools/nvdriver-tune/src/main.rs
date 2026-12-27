@@ -147,13 +147,24 @@ fn cmd_status(state_path: &Path, mode: ClockMode, filter: Option<&str>) -> ExitC
     ExitCode::SUCCESS
 }
 
+fn default_state_path_from(env_val: Option<&str>, mode: ClockMode) -> PathBuf {
+    match env_val.filter(|s| !s.trim().is_empty()) {
+        Some(path) => PathBuf::from(path),
+        None if mode == ClockMode::Sxm2Rail => PathBuf::from(SXM2_STATE_PATH),
+        None => PathBuf::from(DEFAULT_STATE_PATH),
+    }
+}
+
+// main holds the mode-specific takeover locks for the entire command.
+fn load_store(state_path: &Path) -> Option<ProfileStore> {
+    ProfileStore::load(state_path)
+        .inspect_err(|e| eprintln!("nvdriver-tune: load failed: {e}"))
+        .ok()
+}
+
 fn cmd_reset(state_path: &Path, filter: Option<&str>, dry_run: bool) -> ExitCode {
-    let mut store = match ProfileStore::load(state_path) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("nvdriver-tune: load failed: {e}");
-            return ExitCode::FAILURE;
-        }
+    let Some(mut store) = load_store(state_path) else {
+        return ExitCode::FAILURE;
     };
     let mut backend = LinuxBackend::new(dry_run);
     let persist_path = (!dry_run).then_some(state_path);
@@ -191,7 +202,7 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    let mut state_path = env::var_os("NVDRIVER_TUNE_STATE").map(PathBuf::from);
+    let mut state_path = None;
     let mut filter_gpu: Option<String> = None;
     let mut force = false;
     let mut dry_run = false;
@@ -216,7 +227,7 @@ fn main() -> ExitCode {
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--state-file" => {
-                let Some(p) = args.next() else {
+                let Some(p) = args.next().filter(|s| !s.trim().is_empty()) else {
                     eprintln!("nvdriver-tune: --state-file requires a path");
                     return ExitCode::from(2);
                 };
@@ -265,11 +276,9 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let state_path = state_path.unwrap_or_else(|| {
-        PathBuf::from(match mode {
-            ClockMode::Standard => DEFAULT_STATE_PATH,
-            ClockMode::Sxm2Rail => SXM2_STATE_PATH,
-        })
+    let state_path = state_path.unwrap_or_else(|| match env::var_os("NVDRIVER_TUNE_STATE") {
+        Some(path) if path.to_str().is_none() => PathBuf::from(path),
+        value => default_state_path_from(value.as_deref().and_then(|v| v.to_str()), mode),
     });
     if hbm_only && mode != ClockMode::Sxm2Rail {
         eprintln!("nvdriver-tune: --hbm-only requires Native PMGR");
@@ -329,12 +338,8 @@ fn main() -> ExitCode {
         }
         "reset" => cmd_reset(&state_path, filter_gpu.as_deref(), dry_run),
         "apply" => {
-            let mut store = match ProfileStore::load(&state_path) {
-                Ok(s) => s,
-                Err(e) => {
-                    eprintln!("nvdriver-tune: load failed: {e}");
-                    return ExitCode::FAILURE;
-                }
+            let Some(mut store) = load_store(&state_path) else {
+                return ExitCode::FAILURE;
             };
             let mut backend = LinuxBackend::new(dry_run);
             let persist_path = (!dry_run).then_some(state_path.as_path());
@@ -358,12 +363,8 @@ fn main() -> ExitCode {
             }
         }
         "calibrate" => {
-            let mut store = match ProfileStore::load(&state_path) {
-                Ok(s) => s,
-                Err(e) => {
-                    eprintln!("nvdriver-tune: load failed: {e}");
-                    return ExitCode::FAILURE;
-                }
+            let Some(mut store) = load_store(&state_path) else {
+                return ExitCode::FAILURE;
             };
             let mut backend = LinuxBackend::new(dry_run);
             let persist_path = (!dry_run).then_some(state_path.as_path());
@@ -439,5 +440,21 @@ mod tests {
         assert!(auto_tune_disabled_with(Some("false"), &policy));
 
         let _ = fs::remove_file(&policy);
+    }
+
+    #[test]
+    fn empty_or_whitespace_state_env_falls_back_to_default() {
+        for (mode, default) in [
+            (ClockMode::Standard, DEFAULT_STATE_PATH),
+            (ClockMode::Sxm2Rail, SXM2_STATE_PATH),
+        ] {
+            for value in [None, Some(""), Some("   \t ")] {
+                assert_eq!(default_state_path_from(value, mode), Path::new(default));
+            }
+            assert_eq!(
+                default_state_path_from(Some("/tmp/custom-tune.state"), mode),
+                PathBuf::from("/tmp/custom-tune.state")
+            );
+        }
     }
 }

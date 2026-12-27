@@ -69,6 +69,8 @@ GSP-RM booted on December 10. A later clean-state run completed NVML queries
 and a 1 MiB CUDA allocation and free.
 The [December 25 benchmark](FIELD-REPORT-gb203-5070ti.md#benchmark)
 includes the stock NVIDIA 590.48.01 baseline on the same card.
+The [paired runs of December 26](FIELD-REPORT-gb203-5070ti.md#paired-cuda-runs-2026-12-26)
+compare nvdriver with NVIDIA 580.178.04 in CUDA.
 
 ## NVIDIA P106-090 (GP106, `10de:1c09`, 6 GiB), CachyOS kernel 7.3.9, `#1483` stack (`2e7cbd78`) — [full report](FIELD-REPORT-p106-090-strata.md)
 
@@ -216,6 +218,18 @@ Stage 1 (`nvidia_rs` + modeset bridge + stock 615 `nvidia-modeset`/`nvidia-drm`)
 1080p monitors at 144 Hz with vsync, sddm and an Openbox session, OpenGL 4.6 as a normal user, Vulkan (`vkcube`, a
 game under Proton for ~30 min) and `hwmon` from the RUSD buffer. Still open: `cuInit` 999 in the desktop
 configuration, VDPAU and one Vulkan client (`libplacebo`).
+
+## GeForce RTX 4090 (AD102, 24 GB), Void Linux, kernel 7.3.1, second round — [full report](FIELD-REPORT-rtx-4090-ad102-615-2.md)
+
+The same machine on 2026-12-27, on an integration tree: `master` plus open PRs and work not proposed yet (HMM range
+policies, GSP-RM sleep on the GMCAPI path; the report lists all of it), against stock 615.71.09. The CUDA parity suite
+passes with all 28 digests equal to stock. The Stage 1 desktop passes 25 of 25 checks, now with CUDA beside it, DPMS and
+a monitor switched off and on. A CUDA process with an illegal write, and the processes after it, make the same 1162
+ioctls as under stock, with the same order, return codes and RM statuses. GSP-RM saves itself, is unloaded and resumes
+(self-test). HMM (faults on `malloc()` memory, prefetch, advise) gives correct data, but fault service is slower than on
+stock. Where the pages are is as on stock only with migration off, the default: with it on, GPU-written and prefetched
+pages move to video memory, while stock kept them in system memory on this machine. A GPU removal under an open DRM
+client is clean with the native modules. Not tried: a Stage 2 desktop and system suspend.
 
 ## GeForce GTX 750 Ti (GM107), Debian kernel 6.12 — [full report](FIELD-REPORT-gm107-750ti-big-pages.md)
 

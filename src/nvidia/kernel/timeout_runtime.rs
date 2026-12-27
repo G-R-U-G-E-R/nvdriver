@@ -158,8 +158,11 @@ impl<I: Identity> Operation<'_, I> {
         let committed = if defaults.gpu != Some(gpu) {
             Err(-22)
         } else {
+            // SAFETY: caller upholds `apply_overrides`'s same-owner serialization contract
+            // and `defaults.gpu == Some(gpu)` was verified above.
             unsafe { io.parent.commit_timeout_defaults(&defaults) }
         }
+        // SAFETY: caller upholds `apply_overrides`'s same-owner serialization contract.
         .and_then(|()| unsafe { io.parent.commit_timeout_override_internal(internal) })
         .map_err(Error::Parent);
         let result = committed.and_then(|()| {
@@ -256,6 +259,8 @@ impl<I: Identity> Operation<'_, I> {
             let mut defaults = initial.defaults;
             defaults.gpu = Some(gpu);
             self.record.defaults = Some(defaults);
+            // SAFETY: caller upholds `initialize`'s same-owner serialization contract and
+            // `defaults.gpu` matches this validated `parent`.
             unsafe { parent.commit_timeout_defaults(&defaults) }.map_err(Error::Parent)?;
             let params = config::linux_params(
                 parent.timeout_fields().map_err(Error::Parent)?.policy,
@@ -281,6 +286,8 @@ impl<I: Identity> Operation<'_, I> {
                 defaults.scaled = true;
             }
             self.record.defaults = Some(defaults);
+            // SAFETY: caller upholds `initialize`'s same-owner serialization contract and
+            // `defaults.gpu` matches this validated `parent`.
             unsafe { parent.commit_timeout_defaults(&defaults) }.map_err(Error::Parent)?;
             let fields = parent.timeout_fields().map_err(Error::Parent)?;
             let mut database = current.registry().timeout_database();
@@ -398,8 +405,10 @@ impl<D: Diagnostics> config::registry::Io for RegistryIo<'_, D> {
         if defaults.gpu != Some(self.gpu) {
             return Err(NvStatus(0x40));
         }
-        // Safety: public entry requires retained same-owner serialization.
+        // SAFETY: public `apply_overrides` entry requires retained same-owner serialization
+        // and `defaults.gpu == Some(self.gpu)` was verified above.
         unsafe { self.parent.commit_timeout_defaults(defaults) }
+            // SAFETY: public `apply_overrides` entry requires retained same-owner serialization.
             .and_then(|()| unsafe { self.parent.commit_timeout_override_internal(internal) })
             .map_err(|_| NvStatus(0x40))
     }
