@@ -4043,7 +4043,9 @@ fn run_runtime_engines(
                                                 this_gpu_id,
                                                 clock_unknown,
                                             );
-                                            if !clock_unknown && last_pgraph_status != u32::MAX {
+                                            // SD-192: keep the pause for recovery on any drain
+                                            // read failure, including a PRI fault word.
+                                            if !clock_unknown && !pgraph_read_failed {
                                                 restore_hbm_pfifo_sched(
                                                     regs,
                                                     pci_token,

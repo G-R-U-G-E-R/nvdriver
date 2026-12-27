@@ -224,17 +224,16 @@ def extract_production(bringup_path: Path) -> str:
                   "        *runtime_result = Err(crate::bar1_bringup::RuntimeHoldError::Startup(-5));\n    }\n"
                   "    // A failed start leaves the existing teardown to restore the saved clocks.\n"
                   "    if runtime_result.is_err() {\n        return false;\n    }\n    if nvlink_ready {",
-                  "let fan_alive = pmu_fan_startup_pmu_alive(io);\n"
-                  "                                let ce_ready = runtime_prepare_ce_and_video(\n"
-                  "                                    io,\n"
-                  "                                    nvlink_ready,\n"
-                  "                                    skip_nvdec,\n"
-                  "                                    hbm_verified,\n"
-                  "                                    fan_alive,\n"
-                  "                                    runtime_result,\n"
-                  "                                );",
                   "let start_gpc = if runtime_result.is_ok() { req_gpc } else { 0 };", "live_volt_uv,\n" + " " * 36 + "runtime_result.is_ok(),"):
         assert source.count(check) == 1, check
+    # Both owners enter through the same fan/CE gate. Match the complete call,
+    # including the verification and error arguments, independently of wrapping.
+    hold = source[source.index("let mut hold = |io:"):source.index("if unsafe { nv_rs_gv100_sxm2_rail() }")]
+    admission = ("let fan_alive = pmu_fan_startup_pmu_alive(io); "
+                 "let ce_ready = runtime_prepare_ce_and_video( io, nvlink_ready, skip_nvdec, "
+                 "hbm_verified, fan_alive, runtime_result, ); if ce_ready {")
+    assert " ".join(hold.split()).count(admission) == 1, admission
+    assert source.count("let ce_ready = runtime_prepare_ce_and_video(") == 1
     bar1 = (bringup_path.parent / "bar1_bringup.rs").read_text(encoding="utf-8")
     gate = bar1[bar1.index("        // The first wait below lets the opener go on.\n"):]
     gate = gate[:gate.index("        let startup = startup.and_then(")].replace("io.registers", "io")
@@ -243,10 +242,9 @@ def extract_production(bringup_path: Path) -> str:
         "    on_active: &dyn Fn(&mut PmuIo<'_, '_>) -> bool) -> Result<(), i32> {\n"
         + gate + "        startup\n}"
     )
-    on_active_src = source[source.index("                                    let on_active = |"):]
-    on_active_src = on_active_src[:on_active_src.index("                                    *runtime_result =")]
+    on_active_src = hold[hold.index("let on_active = |"):hold.index("*runtime_result = crate::bar1_bringup::run_runtime_hold(")]
     assert "pmu_fan_startup_pmu_alive(&pio)" in on_active_src
-    assert "&on_active," in source
+    assert "&on_active," in hold
     chunks.extend(re.findall(r"^const (?:START_VOLT_TRIES|TICK_PMU_US|POWER_READ_US): \w+ = \w+;$", source, re.M))
     start = source.index("struct RuntimeP0State {")
     state = source[start:source.index("\n}", start) + 2].replace("crate::gpu::", "gpu::")

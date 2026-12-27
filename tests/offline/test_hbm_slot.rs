@@ -3,7 +3,7 @@ use core::ffi::c_void;
 use core::sync::atomic::{AtomicU32, Ordering};
 use nv_rs_abi::NvStatus;
 use nv_rs_core::fifo::load::SCHEDULING_DISABLE;
-use nv_rs_core::gpu::{hbm_clock::{self, *}, registers::RegisterIo};
+use nv_rs_core::gpu::{hbm_clock::{self, *}, pmu_pmgr, registers::RegisterIo};
 use crate as rm;
 use crate as rmapi_node;
 
@@ -14,6 +14,7 @@ unsafe fn hbm_other_sched_held_mask(_: u32) -> u32 { 4 }
 
 struct LockedGpuRegisters {
     gpu: MockGv100,
+    pgraph: Result<u32, NvStatus>,
     disabled: u32,
     refuse: bool,
     attempts: usize,
@@ -23,6 +24,7 @@ impl LockedGpuRegisters {
 }
 impl RegisterIo for LockedGpuRegisters {
     fn read32(&mut self, reg: u32) -> Result<u32, NvStatus> {
+        if reg == nv_rs_core::gpu::ctxsw_dump::NV_PGRAPH_STATUS { return self.pgraph; }
         if reg == SCHEDULING_DISABLE { return Ok(self.disabled); }
         self.gpu.read32(reg)
     }
@@ -104,6 +106,17 @@ fn a_missing_pci_token_does_not_get_a_slot() {
 }
 
 #[test]
+fn a_pgraph_fault_is_not_a_busy_timeout() {
+    let mut regs = LockedGpuRegisters { gpu: MockGv100::new(65), pgraph: Ok(1), disabled: 7, refuse: true, attempts: 0 };
+    assert_eq!(drain_pg503(&mut regs), Some((false, 1)));
+    for failure in [Ok(0xbad0_0001), Ok(u32::MAX), Err(NvStatus::INVALID_ARGUMENT)] {
+        regs.pgraph = failure;
+        assert_eq!(drain_pg503(&mut regs), None);
+    }
+    assert_eq!((regs.disabled, regs.attempts), (7, 0));
+}
+
+#[test]
 fn cancelled_trial_owns_scheduler_until_a_verified_successor_clears_it() {
     use nv_rs_core::gpu::gv100_sxm2::trial::Lease;
     let (a, b) = (1000, 1001);
@@ -115,7 +128,7 @@ fn cancelled_trial_owns_scheduler_until_a_verified_successor_clears_it() {
     assert!(trial.observe(65, 2) && trial.applied(65, 70, 3));
     assert_eq!(nv_rs_sxm2_trial(a, 1 << 16 | 6 << 8 | 70), 1);
     trial.retain_recovery(70);
-    let mut regs = LockedGpuRegisters { gpu: MockGv100::new(65), disabled: 7, refuse: true, attempts: 0 };
+    let mut regs = LockedGpuRegisters { gpu: MockGv100::new(65), pgraph: Ok(0), disabled: 7, refuse: true, attempts: 0 };
     let mem = Sxm2Memory::survey(&mut regs, &Sxm2Boot::new()).unwrap();
     let base = mem.factory().unwrap();
     assert!(sxm2_factory_guard(a, 0, base.0));

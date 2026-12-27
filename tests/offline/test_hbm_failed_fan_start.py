@@ -60,8 +60,11 @@ class HbmFailedFanStartTests(unittest.TestCase):
         helpers += [source[source.index("pub(crate) fn hbm_sched_pause_mask("):
                            source.index("/// Hands every running channel group", start)]]
         helpers += clock_model()
-        helpers += [item(BRINGUP_RS.read_text(encoding="utf-8"), "pub(crate) fn restore_hbm_pfifo_sched("),
-                    item(BRINGUP_RS.with_name("gv100_rail.rs").read_text(encoding="utf-8"), "fn release_scheduler(")]
+        bringup = BRINGUP_RS.read_text(encoding="utf-8")
+        rail = BRINGUP_RS.with_name("gv100_rail.rs").read_text(encoding="utf-8")
+        helpers += [item(bringup, "pub(crate) fn restore_hbm_pfifo_sched("),
+                    item(bringup, "fn drain_hbm_work<"), item(rail, "fn drain_pg503("),
+                    item(rail, "fn release_scheduler(")]
         compile_and_run(fixture.replace("/* SLOTS */", source[start:end] + "\n".join(helpers)),
                         "hbm_slot", test_args=("--test-threads=1",))
 

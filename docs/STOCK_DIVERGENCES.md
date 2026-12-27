@@ -349,6 +349,8 @@ Existing entries keep their original numbers.
   back. Afterwards it writes the whole saved word (`_nv028122rm`).
 - **nvdriver:** sets the bit of every runlist in the card's device table and goes on only if all of them read back as
   set. Afterwards it clears only the bits that it set itself.
+  A PGRAPH read error, all-ones result or PRI fault defers the immediate restore. The PG503 owner also requires an
+  exact `0x1fff` mask and readback and retains the pause for recovery by a successor on loss of contact.
 - **Why:** the memory PLL is written next, and no runlist may start work on a clock that is changing. Other parts of
   the driver hold bits in the same register.
 - **Stock's likely reason:** guess: after a fault it only has to keep the faulted channel from running again.
