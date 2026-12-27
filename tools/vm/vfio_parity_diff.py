@@ -1251,6 +1251,8 @@ def _main(argv: list[str] | None, flag: Any) -> int:
                     with_companions=args.with_companions, modparams=args.modparams, pass_audio=args.pass_audio, arm_dir=run_dir / driver,
                     allow_stock_version=args.allow_stock_version if driver == "stock" else False, flag=flag, phase=phase,
                     require_uvm=args.cmd is None)
+                if driver == "stock" and not arms[driver][0]["passed"]:
+                    raise RuntimeError("stock workload failed; see stock/report.json in the parity directory")
             (s_rep, s_log), (r_rep, r_log) = arms["stock"], arms["rust"]
             return {**compare_artifacts(s_rep, s_log, r_rep, r_log, same_invocation=True), **stock_fields(s_rep)}
 

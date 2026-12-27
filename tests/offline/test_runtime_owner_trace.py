@@ -87,7 +87,7 @@ def _render_rust() -> str:
         section(
             bar,
             "#[derive(Clone, Copy)]\npub(crate) enum RuntimeHoldError",
-            "pub(crate) slot: usize,\n}",
+            "pub(crate) engine_retired: bool,\n}",
         ),
         section(bar, "fn compose_runtime_hold_result("),
         section(pmu, "const STEPS_ALL:", ";"),
@@ -103,7 +103,7 @@ def _extract_sources() -> tuple[str, str]:
 
 class RuntimeOwnerTraceTests(unittest.TestCase):
     def _run(self, args, cwd, timeout, label):
-        run = subprocess.run(args, cwd=cwd, capture_output=True, text=True, timeout=timeout)
+        run = subprocess.run(args, check=False, cwd=cwd, capture_output=True, text=True, timeout=timeout)
         self.assertEqual(run.returncode, 0, f"{label} failed:\n{run.stdout}{run.stderr}")
         return run
 
