@@ -30,6 +30,12 @@ mod tests {
 
 /* PCI_READER */
 
+// The methods that go by class have their own tests.
+fn gv100_trapped_class(_: &mut LiveEngine, _: u32) {}
+fn serve_gv100_sw_method(_: &mut LiveEngine, _: u32, _: u32, _: ()) -> Result<Option<bool>, NvStatus> {
+    Ok(None)
+}
+
 struct Pci {
     status: VecDeque<Option<u32>>,
     accesses: Vec<(char, u64, u32)>,
@@ -72,6 +78,15 @@ struct PgraphExceptionSummary {
 impl PgraphExceptionSummary {
     fn fatal_xid_code(&self) -> Option<u32> { None }
     fn faulting_inst_ptr(&self) -> Option<u64> { None }
+    fn requested_warp_esr(&self) -> u32 { 0 }
+}
+
+mod nv_rs_core {
+    pub mod rmapi {
+        pub mod channel {
+            pub fn restarts() -> u64 { 0 }
+        }
+    }
 }
 
 unsafe fn nv_rs_rmapi_pgraph_rc_reserve_slot(_: u32, _: bool) -> u64 { 1 }
@@ -85,6 +100,7 @@ unsafe fn nv_rs_rmapi_schedule_pgraph_rc_fault(
     _: u32,
     _: u32,
     _: u32,
+    _: u64,
     _: u64,
 ) {}
 

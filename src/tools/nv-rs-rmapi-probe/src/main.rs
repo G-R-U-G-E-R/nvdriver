@@ -61,22 +61,26 @@ const fn iowr_escape(nr: u8, size: usize) -> u64 {
     (IOC_READ_WRITE << 30) | ((size as u64) << 16) | ((ESCAPE_IOC_TYPE as u64) << 8) | (nr as u64)
 }
 
+/// Parses a nonempty ASCII decimal `u32` with no sign or trailing characters.
+fn parse_decimal_u32(text: &str) -> Option<u32> {
+    if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    text.parse().ok()
+}
+
 /// The `Device Minor: N` value of a GPU's `/proc/driver/nvidia/gpus/<bdf>/information` page.
 fn parse_device_minor(info: &str) -> Option<u32> {
     info.lines().find_map(|line| {
         let rest = line.trim_start().strip_prefix("Device Minor:")?;
-        let digits: String = rest.chars().filter(|c| c.is_ascii_digit()).collect();
-        if digits.is_empty() || !rest.trim().starts_with(|c: char| c.is_ascii_digit()) {
-            return None;
-        }
-        digits.parse().ok()
+        parse_decimal_u32(rest.trim())
     })
 }
 
-/// Every GPU proc page the driver published, `(bdf, information path)`.
-fn gpu_information_pages() -> Vec<(String, PathBuf)> {
+/// Every GPU proc page the driver published under `proc_gpus`, `(bdf, information path)`.
+fn gpu_information_pages_in(proc_gpus: &Path) -> Vec<(String, PathBuf)> {
     let mut pages = Vec::new();
-    let Ok(entries) = fs::read_dir(PROC_GPUS) else {
+    let Ok(entries) = fs::read_dir(proc_gpus) else {
         return pages;
     };
     for entry in entries.flatten() {
@@ -98,54 +102,134 @@ fn gpu_information_pages() -> Vec<(String, PathBuf)> {
     pages
 }
 
+/// Every GPU proc page the driver published, `(bdf, information path)`.
+fn gpu_information_pages() -> Vec<(String, PathBuf)> {
+    gpu_information_pages_in(Path::new(PROC_GPUS))
+}
+
+/// The device node for `minor` under `dev_dir`.
+fn node_for_minor_in(dev_dir: &Path, minor: u32) -> PathBuf {
+    dev_dir.join(format!("nvidia-rs-rmapi-gpu{minor}"))
+}
+
 /// The device node for `minor`.
 fn node_for_minor(minor: u32) -> PathBuf {
-    Path::new(DEV_DIR).join(format!("nvidia-rs-rmapi-gpu{minor}"))
+    node_for_minor_in(Path::new(DEV_DIR), minor)
 }
 
-/// Name filter for fallback discovery: `nvidia-rs-rmapi-gpu<minor>` with a nonempty
-/// decimal minor, so stale leftovers like `nvidia-rs-rmapi-gpu0.bak` are not selected.
-fn fallback_name_ok(name: &str) -> bool {
-    let Some(suffix) = name.strip_prefix("nvidia-rs-rmapi-gpu") else {
-        return false;
-    };
-    !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_digit())
+/// Parses the decimal minor from `nvidia-rs-rmapi-gpu<minor>`, rejecting stale leftovers
+/// such as `nvidia-rs-rmapi-gpu0.bak` or out-of-range minors.
+fn fallback_minor(name: &str) -> Option<u32> {
+    parse_decimal_u32(name.strip_prefix("nvidia-rs-rmapi-gpu")?)
 }
 
-/// The RMAPI GPU node to probe: `--node` if given; otherwise the node named by a GPU
-/// proc page's `Device Minor`; otherwise any `/dev/nvidia-rs-rmapi-gpu*` node.
-fn resolve_node(explicit: Option<&str>) -> Option<PathBuf> {
+/// Accept only character devices; `fs::metadata` follows symlinks, so device
+/// aliases stay eligible while regular-file leftovers do not.
+fn is_char_device(path: &Path) -> bool {
+    fs::metadata(path).is_ok_and(|meta| meta.file_type().is_char_device())
+}
+
+/// Every matching `nvidia-rs-rmapi-gpu<minor>` device node under `dev_dir`, sorted
+/// numerically by minor (then path for ties).
+fn fallback_nodes_in(dev_dir: &Path, accept: &impl Fn(&Path) -> bool) -> Vec<(u32, PathBuf)> {
+    let mut found = Vec::new();
+    if let Ok(entries) = fs::read_dir(dev_dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            let Some(minor) = fallback_minor(name) else {
+                continue;
+            };
+            let path = entry.path();
+            if accept(&path) {
+                found.push((minor, path));
+            }
+        }
+    }
+    found.sort_by(|(minor_a, path_a), (minor_b, path_b)| {
+        minor_a.cmp(minor_b).then_with(|| path_a.cmp(path_b))
+    });
+    found
+}
+
+/// The RMAPI GPU node to probe under injected `/proc` and `/dev` roots.
+fn resolve_node_in(
+    explicit: Option<&str>,
+    proc_gpus: &Path,
+    dev_dir: &Path,
+    accept: impl Fn(&Path) -> bool,
+) -> Option<PathBuf> {
     if let Some(path) = explicit {
         return Some(PathBuf::from(path));
     }
-    for (_bdf, info) in gpu_information_pages() {
+    for (_bdf, info) in gpu_information_pages_in(proc_gpus) {
         if let Ok(text) = fs::read_to_string(&info) {
             if let Some(minor) = parse_device_minor(&text) {
-                let node = node_for_minor(minor);
-                if node.exists() {
+                let node = node_for_minor_in(dev_dir, minor);
+                if accept(&node) {
                     return Some(node);
                 }
             }
         }
     }
-    let mut found = Vec::new();
-    if let Ok(entries) = fs::read_dir(DEV_DIR) {
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let Some(name) = name.to_str() else { continue };
-            if !fallback_name_ok(name) {
-                continue;
-            }
-            // Accept only character devices; fs::metadata follows symlinks, so device
-            // aliases stay eligible while regular-file leftovers do not.
-            match fs::metadata(entry.path()) {
-                Ok(meta) if meta.file_type().is_char_device() => found.push(entry.path()),
-                _ => {}
+    fallback_nodes_in(dev_dir, &accept)
+        .into_iter()
+        .next()
+        .map(|(_, path)| path)
+}
+
+/// The RMAPI GPU node to probe: `--node` if given; otherwise the node named by a GPU
+/// proc page's `Device Minor`; otherwise any `/dev/nvidia-rs-rmapi-gpu*` node.
+fn resolve_node(explicit: Option<&str>) -> Option<PathBuf> {
+    resolve_node_in(
+        explicit,
+        Path::new(PROC_GPUS),
+        Path::new(DEV_DIR),
+        is_char_device,
+    )
+}
+
+/// Formats discovered `/proc` GPUs and `/dev/nvidia-rs-rmapi-gpu*` nodes without opening
+/// any device node.
+fn format_discovered(proc_gpus: &Path, dev_dir: &Path, accept: impl Fn(&Path) -> bool) -> String {
+    let mut out = String::new();
+    let pages = gpu_information_pages_in(proc_gpus);
+    if pages.is_empty() {
+        let _ = writeln!(out, "proc GPUs ({}): none", proc_gpus.display());
+    } else {
+        let _ = writeln!(out, "proc GPUs ({}):", proc_gpus.display());
+        for (bdf, info) in &pages {
+            match fs::read_to_string(info) {
+                Ok(text) => match parse_device_minor(&text) {
+                    Some(minor) => {
+                        let node = node_for_minor_in(dev_dir, minor);
+                        let status = if accept(&node) { "present" } else { "missing" };
+                        let _ = writeln!(
+                            out,
+                            "  {bdf}: minor={minor} node={} ({status})",
+                            node.display()
+                        );
+                    }
+                    None => {
+                        let _ = writeln!(out, "  {bdf}: minor=unknown");
+                    }
+                },
+                Err(error) => {
+                    let _ = writeln!(out, "  {bdf}: unreadable ({error})");
+                }
             }
         }
     }
-    found.sort();
-    found.into_iter().next()
+    let nodes = fallback_nodes_in(dev_dir, &accept);
+    if nodes.is_empty() {
+        let _ = writeln!(out, "device nodes ({}): none", dev_dir.display());
+    } else {
+        let _ = writeln!(out, "device nodes ({}):", dev_dir.display());
+        for (minor, path) in nodes {
+            let _ = writeln!(out, "  minor={minor} {}", path.display());
+        }
+    }
+    out
 }
 
 /// Opens `path` read-only just to prove the node answers the same client; prints one line.
@@ -161,7 +245,68 @@ fn try_open_read_only(path: &Path, out: &mut String) {
 }
 
 fn usage(program: &str) -> String {
-    format!("usage: {program} [--node /dev/nvidia-rs-rmapi-gpu<N>]\n\nProbe the nvidia_rs RMAPI GPU session node on live hardware.\nExits 0 on PASS, or on SKIP when no node is present.\n")
+    format!(
+        "usage: {program} [--list | --node /dev/nvidia-rs-rmapi-gpu<N>]\n\n\
+         Probe the nvidia_rs RMAPI GPU session node on live hardware.\n\
+         Use --list to inspect discovered proc GPUs and device nodes without opening any device.\n\
+         Exits 0 on PASS, or on SKIP when no node is present.\n"
+    )
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum CliAction {
+    Help,
+    List,
+    Probe { node: Option<String> },
+}
+
+fn parse_args(program: &str, args: &[String]) -> Result<CliAction, String> {
+    let mut node_arg: Option<String> = None;
+    let mut list = false;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--help" | "-h" => return Ok(CliAction::Help),
+            "--list" => {
+                list = true;
+            }
+            "--node" => {
+                index += 1;
+                let Some(value) = args.get(index) else {
+                    return Err(format!("{program}: --node needs a path"));
+                };
+                if value.is_empty() || value.starts_with("--") || value == "-h" {
+                    return Err(format!("{program}: --node needs a path"));
+                }
+                node_arg = Some(value.clone());
+            }
+            arg if arg.starts_with("--node=") => {
+                let value = &arg["--node=".len()..];
+                if value.is_empty() {
+                    return Err(format!("{program}: --node needs a nonempty path"));
+                }
+                node_arg = Some(value.to_owned());
+            }
+            other => {
+                return Err(format!(
+                    "{program}: unknown argument {other}\n{}",
+                    usage(program)
+                ));
+            }
+        }
+        index += 1;
+    }
+    if list && node_arg.is_some() {
+        return Err(format!(
+            "{program}: --list cannot be combined with --node\n{}",
+            usage(program)
+        ));
+    }
+    if list {
+        Ok(CliAction::List)
+    } else {
+        Ok(CliAction::Probe { node: node_arg })
+    }
 }
 
 fn main() -> ExitCode {
@@ -170,29 +315,27 @@ fn main() -> ExitCode {
         .first()
         .map(String::as_str)
         .unwrap_or("nv-rs-rmapi-probe");
-    let mut node_arg: Option<String> = None;
-    let mut index = 1;
-    while index < args.len() {
-        match args[index].as_str() {
-            "--help" | "-h" => {
-                print!("{}", usage(program));
-                return ExitCode::SUCCESS;
-            }
-            "--node" => {
-                index += 1;
-                let Some(value) = args.get(index) else {
-                    eprintln!("{program}: --node needs a path");
-                    return ExitCode::from(EXIT_USAGE);
-                };
-                node_arg = Some(value.clone());
-            }
-            other => {
-                eprintln!("{program}: unknown argument {other}\n{}", usage(program));
-                return ExitCode::from(EXIT_USAGE);
-            }
+    let action = match parse_args(program, args.get(1..).unwrap_or(&[])) {
+        Ok(action) => action,
+        Err(message) => {
+            eprintln!("{message}");
+            return ExitCode::from(EXIT_USAGE);
         }
-        index += 1;
-    }
+    };
+    let node_arg = match action {
+        CliAction::Help => {
+            print!("{}", usage(program));
+            return ExitCode::SUCCESS;
+        }
+        CliAction::List => {
+            print!(
+                "{}",
+                format_discovered(Path::new(PROC_GPUS), Path::new(DEV_DIR), is_char_device)
+            );
+            return ExitCode::SUCCESS;
+        }
+        CliAction::Probe { node } => node,
+    };
 
     let Some(node) = resolve_node(node_arg.as_deref()) else {
         println!(
@@ -231,6 +374,8 @@ fn main() -> ExitCode {
     // 2. The first escape of the device node: NV_ESC_QUERY_DEVICE_INTR.
     let mut intr = [0u32; 2];
     let request = iowr_escape(NV_ESC_QUERY_DEVICE_INTR, QUERY_DEVICE_INTR_BYTES);
+    // SAFETY: `session` is an open file descriptor for the GPU session node, `request` encodes
+    // an 8-byte `_IOWR` escape matching `intr`'s `[u32; 2]` layout, and `intr` is writable.
     let rc = unsafe { ioctl(session_fd(&session), request, intr.as_mut_ptr()) };
     if rc < 0 {
         let error = io::Error::last_os_error();
@@ -296,6 +441,35 @@ fn session_fd(file: &fs::File) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct TempDir {
+        path: PathBuf,
+    }
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            let id = SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = env::temp_dir().join(format!(
+                "nv-rs-rmapi-probe-{label}-{}-{id}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).expect("create temp test dir");
+            Self { path }
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn argv(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_owned()).collect()
+    }
 
     #[test]
     fn iowr_escape_encodes_the_generic_ioc_layout() {
@@ -314,6 +488,9 @@ mod tests {
         );
         assert_eq!(parse_device_minor("Model: \t\t Quadro RTX 6000\n"), None);
         assert_eq!(parse_device_minor("Device Minor: \t N/A\n"), None);
+        assert_eq!(parse_device_minor("Device Minor: \t 1 (gpu 2)\n"), None);
+        assert_eq!(parse_device_minor("Device Minor: \t 0x10\n"), None);
+        assert_eq!(parse_device_minor("Device Minor: \t +1\n"), None);
     }
 
     #[test]
@@ -329,12 +506,138 @@ mod tests {
     }
 
     #[test]
-    fn fallback_name_requires_a_decimal_minor() {
-        assert!(fallback_name_ok("nvidia-rs-rmapi-gpu0"));
-        assert!(fallback_name_ok("nvidia-rs-rmapi-gpu12"));
-        assert!(!fallback_name_ok("nvidia-rs-rmapi-gpu"));
-        assert!(!fallback_name_ok("nvidia-rs-rmapi-gpu0.bak"));
-        assert!(!fallback_name_ok("nvidia-rs-rmapi-gpu1~"));
-        assert!(!fallback_name_ok("nvidia-rs-rmapi-gpux"));
+    fn fallback_minor_requires_a_decimal_u32_minor() {
+        assert_eq!(fallback_minor("nvidia-rs-rmapi-gpu0"), Some(0));
+        assert_eq!(fallback_minor("nvidia-rs-rmapi-gpu2"), Some(2));
+        assert_eq!(fallback_minor("nvidia-rs-rmapi-gpu12"), Some(12));
+        assert_eq!(fallback_minor("nvidia-rs-rmapi-gpu"), None);
+        assert_eq!(fallback_minor("nvidia-rs-rmapi-gpu0.bak"), None);
+        assert_eq!(fallback_minor("nvidia-rs-rmapi-gpu1~"), None);
+        assert_eq!(fallback_minor("nvidia-rs-rmapi-gpux"), None);
+        assert_eq!(fallback_minor("nvidia-rs-rmapi-gpu999999999999"), None);
+    }
+
+    #[test]
+    fn parse_args_handles_help_list_node_and_errors() {
+        assert_eq!(
+            parse_args("probe", &argv(&[])),
+            Ok(CliAction::Probe { node: None })
+        );
+        assert_eq!(parse_args("probe", &argv(&["-h"])), Ok(CliAction::Help));
+        assert_eq!(parse_args("probe", &argv(&["--help"])), Ok(CliAction::Help));
+        assert_eq!(parse_args("probe", &argv(&["--list"])), Ok(CliAction::List));
+        assert_eq!(
+            parse_args("probe", &argv(&["--node", "/dev/nvidia-rs-rmapi-gpu3"])),
+            Ok(CliAction::Probe {
+                node: Some("/dev/nvidia-rs-rmapi-gpu3".to_owned()),
+            })
+        );
+        assert_eq!(
+            parse_args("probe", &argv(&["--node=/dev/nvidia-rs-rmapi-gpu7"])),
+            Ok(CliAction::Probe {
+                node: Some("/dev/nvidia-rs-rmapi-gpu7".to_owned()),
+            })
+        );
+        assert_eq!(
+            parse_args("probe", &argv(&["--node=--literal"])),
+            Ok(CliAction::Probe {
+                node: Some("--literal".to_owned()),
+            })
+        );
+        assert!(parse_args("probe", &argv(&["--node"])).is_err());
+        assert!(parse_args("probe", &argv(&["--node", ""])).is_err());
+        assert!(parse_args("probe", &argv(&["--node", "--list"])).is_err());
+        assert!(parse_args("probe", &argv(&["--node", "--help"])).is_err());
+        assert!(parse_args("probe", &argv(&["--node", "-h"])).is_err());
+        assert!(parse_args("probe", &argv(&["--node="])).is_err());
+        assert!(parse_args("probe", &argv(&["--list", "--node=/dev/x"])).is_err());
+        assert!(parse_args("probe", &argv(&["--bogus"])).is_err());
+    }
+
+    #[test]
+    fn resolve_node_prefers_proc_and_sorts_fallback_numerically() {
+        let tmp = TempDir::new("resolve");
+        let proc_dir = tmp.path.join("proc");
+        let dev_dir = tmp.path.join("dev");
+        fs::create_dir_all(&proc_dir).unwrap();
+        fs::create_dir_all(&dev_dir).unwrap();
+
+        // Empty directories yield None.
+        assert_eq!(
+            resolve_node_in(None, &proc_dir, &dev_dir, |p| p.is_file()),
+            None
+        );
+
+        // Explicit --node bypasses discovery.
+        assert_eq!(
+            resolve_node_in(Some("/dev/custom"), &proc_dir, &dev_dir, |p| p.is_file()),
+            Some(PathBuf::from("/dev/custom"))
+        );
+
+        // Fallback ignores stale suffixes and sorts numerically (gpu2 before gpu10).
+        fs::write(dev_dir.join("nvidia-rs-rmapi-gpu10"), b"").unwrap();
+        fs::write(dev_dir.join("nvidia-rs-rmapi-gpu2"), b"").unwrap();
+        fs::write(dev_dir.join("nvidia-rs-rmapi-gpu0.bak"), b"").unwrap();
+        assert_eq!(
+            resolve_node_in(None, &proc_dir, &dev_dir, |p| p.is_file()),
+            Some(dev_dir.join("nvidia-rs-rmapi-gpu2"))
+        );
+        // Rejecting predicate filters out regular files just as is_char_device does on /dev.
+        assert_eq!(
+            resolve_node_in(None, &proc_dir, &dev_dir, is_char_device),
+            None
+        );
+
+        // /proc entry pointing to an existing accepted node takes priority over /dev fallback.
+        let gpu_b = proc_dir.join("0000:b3:00.0");
+        let gpu_a = proc_dir.join("0000:1a:00.0");
+        fs::create_dir_all(&gpu_a).unwrap();
+        fs::create_dir_all(&gpu_b).unwrap();
+        // gpu_a points to a missing node (minor 9), so discovery skips to gpu_b (minor 10).
+        fs::write(gpu_a.join("information"), "Device Minor: \t 9\n").unwrap();
+        fs::write(gpu_b.join("information"), "Device Minor: \t 10\n").unwrap();
+        // Non-GPU regular file in proc_dir is ignored.
+        fs::write(proc_dir.join("stray"), b"").unwrap();
+        assert_eq!(
+            resolve_node_in(None, &proc_dir, &dev_dir, |p| p.is_file()),
+            Some(dev_dir.join("nvidia-rs-rmapi-gpu10"))
+        );
+    }
+
+    #[test]
+    fn format_discovered_lists_proc_and_sorted_device_nodes() {
+        let tmp = TempDir::new("list");
+        let proc_dir = tmp.path.join("proc");
+        let dev_dir = tmp.path.join("dev");
+        fs::create_dir_all(&proc_dir).unwrap();
+        fs::create_dir_all(&dev_dir).unwrap();
+
+        let empty = format_discovered(&proc_dir, &dev_dir, |p| p.is_file());
+        assert!(empty.contains("proc GPUs") && empty.contains(": none"));
+        assert!(empty.contains("device nodes") && empty.contains(": none"));
+
+        fs::create_dir_all(proc_dir.join("0000:1a:00.0")).unwrap();
+        fs::write(
+            proc_dir.join("0000:1a:00.0/information"),
+            "Model: Tesla V100\nDevice Minor: 10\n",
+        )
+        .unwrap();
+        fs::create_dir_all(proc_dir.join("0000:b3:00.0")).unwrap();
+        fs::write(
+            proc_dir.join("0000:b3:00.0/information"),
+            "Model: Unknown\n",
+        )
+        .unwrap();
+        fs::write(dev_dir.join("nvidia-rs-rmapi-gpu10"), b"").unwrap();
+        fs::write(dev_dir.join("nvidia-rs-rmapi-gpu2"), b"").unwrap();
+
+        let listed = format_discovered(&proc_dir, &dev_dir, |p| p.is_file());
+        assert!(listed.contains("0000:1a:00.0: minor=10"));
+        assert!(listed.contains("(present)"));
+        assert!(listed.contains("0000:b3:00.0: minor=unknown"));
+        let dev_section = &listed[listed.find("device nodes (").expect("device nodes header")..];
+        let pos2 = dev_section.find("minor=2 ").expect("minor 2 listed");
+        let pos10 = dev_section.find("minor=10 ").expect("minor 10 listed");
+        assert!(pos2 < pos10, "device nodes must be sorted numerically");
     }
 }

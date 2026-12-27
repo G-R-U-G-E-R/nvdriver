@@ -28,8 +28,8 @@ impl<'a> Loader<'a> {
         let bytes =
             u32::try_from(code.len()).map_err(|_| Error::Loader(falcon_imem::Error::Bounds))?;
         let mut metadata = [0; 16];
-        metadata[..4].copy_from_slice(&entry_page.to_le_bytes());
-        metadata[12..16].copy_from_slice(&bytes.to_le_bytes());
+        crate::le::idx::put_u32(&mut metadata, 0, entry_page);
+        crate::le::idx::put_u32(&mut metadata, 12, bytes);
         // Validate the decoded record independently of the live IMEM capacity.
         falcon_imem::bootloader_transfer(&metadata, code, 511).map_err(Error::Loader)?;
         if bytes / 4 > max_words {
@@ -49,7 +49,7 @@ impl<'a> Loader<'a> {
     pub fn load<R: RegisterIo>(&self, io: &mut R, descriptor: &[u8; 0x54]) -> Result<(), Error> {
         io.write32(BASE + 0x1c0, 0x0100_0000)?;
         for word in descriptor.as_chunks::<4>().0 {
-            io.write32(BASE + 0x1c4, u32::from_le_bytes(*word))?;
+            io.write32(BASE + 0x1c4, crate::le::idx::u32(word, 0))?;
         }
         let hardware = io.read32(BASE + 0x108)?;
         let (transfer, entry) =

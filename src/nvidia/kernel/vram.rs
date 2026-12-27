@@ -100,6 +100,10 @@ impl VramOwner {
     /// not recursively hold this GPU's operation mutex. None of these facts is
     /// inferred from BOOT identity, LOCAL_MEMORY_RANGE or a successful probe.
     pub unsafe fn prepare_after_memory_init(gpu: GpuLease) -> Result<Self, PrepareFailure> {
+        // SAFETY: Caller upholds the `prepare_after_memory_init` safety contract (exclusive
+        // framebuffer heap admission, module context, non-recursive operation mutex). Process
+        // context is checked before allocating `Workspace`, every field is initialized via raw
+        // field pointers before forming `&mut Workspace`, and `discover` runs on the same task.
         unsafe {
             if !nv_rs_clock_store_process_context() {
                 return Err(PrepareFailure {
@@ -151,13 +155,21 @@ impl VramOwner {
         }
     }
     fn work(&self) -> Result<&Workspace, Error> {
+        // SAFETY: `self.pointer` is an owned, fully initialized `Workspace` allocation that
+        // remains live until `close` clears it, and `&self` prevents mutable aliasing.
         Ok(unsafe { self.pointer.ok_or(Error::State)?.as_ref() })
     }
     fn work_mut(&mut self) -> Result<&mut Workspace, Error> {
+        // SAFETY: `self.pointer` is an owned, fully initialized `Workspace` allocation that
+        // remains live until `close` clears it, and `&mut self` guarantees exclusive access.
         Ok(unsafe { self.pointer.as_mut().ok_or(Error::State)?.as_mut() })
     }
     #[inline(never)]
     unsafe fn discover(&mut self) -> Result<(), Error> {
+        // SAFETY: Invoked only from `prepare_after_memory_init` in verified process context
+        // with the caller's exclusive GPU/module contract; `guard` is dropped before return on
+        // the acquiring task, and `storage` is initialized element-by-element before being
+        // borrowed exclusively by `w.heap` (which is cleared before `w.slots` is freed in `close`).
         unsafe {
             let w = self.work_mut()?;
             let gpu = w.gpu.as_ref().ok_or(Error::State)?;
@@ -243,6 +255,9 @@ impl VramOwner {
     }
     fn operation(&self) -> Result<LockedGpuRegisters, Error> {
         let gpu = self.work()?.gpu.as_ref().ok_or(Error::State)?;
+        // SAFETY: This `VramOwner` was admitted by `prepare_after_memory_init` in module context;
+        // callers (`read`/`copy`) run in sleepable context without holding this GPU's operation
+        // mutex and drop the returned guard on the acquiring task.
         unsafe { gpu.lock_register_io() }.map_err(Error::Kernel)
     }
     /// Read an exclusively CPU-mapped allocation. Caller must not already hold
@@ -362,6 +377,9 @@ impl VramOwner {
         if !w.probe.recovery_required() && !w.window.recovery_required() {
             return Ok(());
         }
+        // SAFETY: This `VramOwner` was admitted by `prepare_after_memory_init` in module context;
+        // `recover` runs in sleepable context without holding this GPU's operation mutex, and
+        // `guard` is dropped on this task before returning.
         let mut guard = unsafe { w.gpu.as_ref().ok_or(Error::State)?.lock_register_io() }
             .map_err(Error::Kernel)?;
         if w.window.recovery_required()
@@ -398,12 +416,16 @@ impl VramOwner {
             return Ok(());
         };
         self.recover()?;
+        // SAFETY: `pointer` is the owned, initialized `Workspace` allocation, and `&mut self`
+        // guarantees exclusive access until `nv_rs_clock_store_free` below.
         let w = unsafe { pointer.as_mut() };
         if w.heap.as_ref().is_some_and(|h| !h.empty()) {
             return Err(Error::State);
         }
         w.heap = None;
         if let Some(storage) = w.slots {
+            // SAFETY: `w.heap` was cleared above so no reference borrows `storage`; `storage`
+            // came from `nv_rs_clock_store_alloc` in `discover` and `w.slots` is cleared on 0.
             let code = unsafe { nv_rs_clock_store_free(storage.as_ptr().cast()) };
             if code != 0 {
                 return Err(Error::Kernel(code));
@@ -411,13 +433,20 @@ impl VramOwner {
             w.slots = None;
         }
         let gpu = w.gpu.take().ok_or(Error::State)?;
+        // SAFETY: `w` is no longer used past `w.gpu.take()`, `w.heap` and `w.slots` are
+        // released, and `pointer` was allocated by `nv_rs_clock_store_alloc` in
+        // `prepare_after_memory_init`.
         let code = unsafe { nv_rs_clock_store_free(pointer.as_ptr().cast()) };
         if code != 0 {
+            // SAFETY: Freeing `pointer` failed so the allocation is still live and exclusively
+            // owned by `self`; restore `gpu` so a later retry or Drop retains ownership.
             unsafe { pointer.as_mut() }.gpu = Some(gpu);
             return Err(Error::Kernel(code));
         }
         self.pointer = None;
         let mut gpu = gpu;
+        // SAFETY: `gpu` was moved out of `Workspace` before freeing it and is dropped once
+        // here after all workspace allocations have been released.
         unsafe { ManuallyDrop::drop(&mut gpu) };
         Ok(())
     }

@@ -142,9 +142,9 @@ impl Format {
             out[at + 2] = level.entry_bytes;
             out[at + 3] = u8::from(level.page_table);
             out[at + 4] = level.children;
-            out[at + 8..at + 12].copy_from_slice(&level.tag.to_le_bytes());
+            crate::le::idx::put_u32(&mut out, at + 8, level.tag);
             if level.children != 0 {
-                out[at + 16..at + 24].copy_from_slice(&(base + (i as u64 + 1) * 24).to_le_bytes());
+                crate::le::idx::put_u64(&mut out, at + 16, base + (i as u64 + 1) * 24);
             }
         }
         Ok(out)

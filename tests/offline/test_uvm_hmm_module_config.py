@@ -57,6 +57,7 @@ static int register_module_notifier(struct notifier_block *nb) { (void)nb; retur
 static int unregister_module_notifier(struct notifier_block *nb) { (void)nb; return 0; }
 #define pr_warn(...) ((void)0)
 static int misc_register(struct miscdevice *dev) { (void)dev; return 0; }
+static int nv_rs_uvm_chardev_create(void) { return -1; }
 static int sysfs_create_link_nowarn(struct kobject *parent, struct kobject *target, const char *name)
 {
     (void)parent; (void)target; (void)name;
@@ -98,6 +99,9 @@ KERNELS = {
 }
 
 
+SUBPROCESS_TIMEOUT = 60
+
+
 class UvmHmmModuleConfig(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -111,7 +115,7 @@ class UvmHmmModuleConfig(unittest.TestCase):
         for name, flags in KERNELS.items():
             binary = Path(cls.tmp.name) / f"fixture-{name}"
             subprocess.run([compiler, "-std=c11", "-Wall", "-Wextra", "-Werror", *flags, str(c_source), "-o",
-                            str(binary)], check=True)
+                            str(binary)], check=True, timeout=SUBPROCESS_TIMEOUT)
             cls.binaries[name] = binary
 
     @classmethod
@@ -120,7 +124,7 @@ class UvmHmmModuleConfig(unittest.TestCase):
 
     def run_init(self, enable_va_space_mm, disable_hmm, kernel="none"):
         proc = subprocess.run([str(self.binaries[kernel]), str(enable_va_space_mm), str(int(disable_hmm))],
-                              check=True, capture_output=True, text=True)
+                              check=True, capture_output=True, text=True, timeout=SUBPROCESS_TIMEOUT)
         return {key: int(value) for key, value in (item.split("=") for item in proc.stdout.split())}
 
     def test_kernel_configuration_reaches_its_bits(self):

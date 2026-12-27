@@ -987,12 +987,24 @@ mod tests {
             ),
         ] {
             let end = body(ga10x, f);
-            let lost = end.find("nv_rs_uvm_vid_area_ending(gpu_id)").unwrap();
+            let lost = end.find("    vid_area_ending(gpu_id)").unwrap();
             assert!(
                 lost < end.find("s.gpu.swap(").unwrap() && lost < end.find(teardown).unwrap(),
                 "{f}"
             );
+            // HMM reaches the ending GPU from before its slot leaves ACTIVE (ga10x::get_hmm); a slot that was not
+            // ACTIVE clears the mark after the ending branch
+            let begins = end.find("hmm_end_begins(gpu_id);").unwrap();
+            let cas = end.find(".compare_exchange(ACTIVE, ENDING,").unwrap();
+            let abandoned = end.find("hmm_end_abandoned();").unwrap();
+            assert!(begins < cas && cas < lost && lost < abandoned, "{f}");
         }
+        // the wrapper both teardowns call: HMM keeps the ending GPU until its mappings are retired
+        let begins = body(ga10x, "fn hmm_end_begins(");
+        assert!(begins.contains("HMM_AREA_ENDING.store((1 << 32)"));
+        let ending = body(ga10x, "fn vid_area_ending(");
+        let hook = ending.find("nv_rs_uvm_vid_area_ending(gpu_id)").unwrap();
+        assert!(hook < ending.find("HMM_AREA_ENDING.store(0,").unwrap());
 
         let route = include_str!("../../kernel/gsp_route.rs");
         for f in [
@@ -1001,7 +1013,7 @@ mod tests {
         ] {
             let flush = body(route, f);
             let drain = flush.find("fb_flush()").unwrap();
-            assert!(drain < flush.find("tlb_invalidate(0)").unwrap(), "{f}");
+            assert!(drain < flush.find("tlb_invalidate").unwrap(), "{f}");
         }
         // a timed out flush keeps managed backing pending (uvm_node::managed_tlb_flushed)
         let rmapi = include_str!("../../kernel/rmapi_node.rs");
@@ -1015,6 +1027,12 @@ mod tests {
         let ending = body(adapter, "void nv_rs_uvm_vid_area_ending(u32 gpu_id)");
         let locked = ending.find("mutex_lock(&nv_rs_uvm_lock);").unwrap();
         assert!(locked < ending.find("nv_rs_uvm_vid_area_lost(gpu_id);").unwrap());
+        let stopped = body(adapter, "void nv_rs_uvm_hmm_gpu_quiesced(u32 gpu_id)");
+        let told = stopped
+            .find("nv_rs_uvm_lost_trees_stopped(gpu_id);")
+            .unwrap();
+        assert!(stopped.find("mutex_lock(&nv_rs_uvm_lock);").unwrap() < told);
+        assert!(told < stopped.find("mutex_unlock(&nv_rs_uvm_lock);").unwrap());
     }
 
     #[test]

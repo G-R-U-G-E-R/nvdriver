@@ -13,6 +13,8 @@
 //      quads (near green z=0.25 drawn before far red z=0.75), vkCmdCopyImageToBuffer readback,
 //      and bit-exact pixel + FNV-1a verification.
 //
+// Usage: vulkan_smoke [--no-kms] [/dev/dri/NODE]
+//
 // Zero external header dependencies: loads libvulkan.so.1 dynamically via dlopen.
 // Build: gcc -O2 -Wall -Wextra tools/vm/vulkan_smoke.c -ldl -o target/vk/vulkan_smoke
 
@@ -860,7 +862,7 @@ static int open_nvidia_drm_node(const char *explicit_path, char *out_path, size_
     return -1;
 }
 
-static int check_drm_uapi(const char *explicit_path, struct drm_target_info *out) {
+static int check_drm_uapi(const char *explicit_path, bool no_kms, struct drm_target_info *out) {
     char used[64] = {0};
     int fd = open_nvidia_drm_node(explicit_path, used, sizeof(used));
     if (fd < 0) {
@@ -905,8 +907,8 @@ static int check_drm_uapi(const char *explicit_path, struct drm_target_info *out
            info.supports_alloc, fence_err, dmabuf_err, cap_rc, cap_err, (unsigned long long)cap.value);
 
     if (info.gpu_id == 0 || !cap_ok ||
-        (fence_rc != 0 && fence_err != EOPNOTSUPP) ||
-        (dmabuf_rc != 0 && dmabuf_err != EOPNOTSUPP)) {
+        (fence_rc != 0 && fence_err != EOPNOTSUPP && !(no_kms && fence_err == EINVAL)) ||
+        (dmabuf_rc != 0 && dmabuf_err != EOPNOTSUPP && !(no_kms && dmabuf_err == EINVAL))) {
         fprintf(stderr, "DRM: unexpected UAPI values\n");
         return -1;
     }
@@ -1140,8 +1142,10 @@ static bool same_pci_device(const struct drm_target_info *drm, const VkPhysicalD
 
 int main(int argc, char **argv) {
     struct drm_target_info drm_target = {0};
-    const char *explicit_drm = argc > 1 ? argv[1] : NULL;
-    if (check_drm_uapi(explicit_drm, &drm_target) != 0) {
+    // --no-kms: nvidia-drm loaded with modeset=0, where FENCE_SUPPORTED and DMABUF_SUPPORTED answer EINVAL (as stock does).
+    bool no_kms = argc > 1 && strcmp(argv[1], "--no-kms") == 0;
+    const char *explicit_drm = argc > 1 + no_kms ? argv[1 + no_kms] : NULL;
+    if (check_drm_uapi(explicit_drm, no_kms, &drm_target) != 0) {
         return 1;
     }
 
@@ -1338,32 +1342,33 @@ int main(int argc, char **argv) {
 
     uint32_t qf_count = 0;
     fn_vkGetPhysicalDeviceQueueFamilyProperties(pd, &qf_count, NULL);
-    VkQueueFamilyProperties qfs[16];
-    if (qf_count > 16) qf_count = 16;
-    fn_vkGetPhysicalDeviceQueueFamilyProperties(pd, &qf_count, qfs);
     uint32_t qf_idx = UINT32_MAX;
     bool qf_has_graphics = false;
-    for (uint32_t i = 0; i < qf_count; i++) {
-        if ((qfs[i].queueFlags & (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT)) ==
-            (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT)) {
-            qf_idx = i;
-            qf_has_graphics = true;
-            break;
+    if (qf_count) {
+        VkQueueFamilyProperties *qfs = calloc(qf_count, sizeof(*qfs));
+        if (!qfs) {
+            fprintf(stderr, "Cannot allocate Vulkan queue family properties\n");
+            return 1;
         }
-    }
-    if (qf_idx == UINT32_MAX) {
+        fn_vkGetPhysicalDeviceQueueFamilyProperties(pd, &qf_count, qfs);
         for (uint32_t i = 0; i < qf_count; i++) {
-            if ((qfs[i].queueFlags & VK_QUEUE_COMPUTE_BIT) != 0) {
+            if (!qfs[i].queueCount || !(qfs[i].queueFlags & VK_QUEUE_COMPUTE_BIT)) continue;
+            // Keep the first compute fallback while looking for a family that can also draw.
+            if (qfs[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) {
                 qf_idx = i;
+                qf_has_graphics = true;
                 break;
             }
+            if (qf_idx == UINT32_MAX) qf_idx = i;
         }
+        free(qfs);
     }
     if (qf_idx == UINT32_MAX) {
         fprintf(stderr, "No compute queue family\n");
         return 1;
     }
 
+    printf("VK_QUEUE family=%u graphics=%d\n", qf_idx, qf_has_graphics);
     float prio = 1.0f;
     VkDeviceQueueCreateInfo qci = {
         .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,

@@ -6,7 +6,7 @@ import subprocess
 import tempfile
 import unittest
 
-from test_uninstall_unbind_order import sandbox_works
+from test_uninstall_unbind_order import sandbox_bind_usr_local_sbin_args, sandbox_works
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -16,8 +16,10 @@ DESKTOP_MODULES = (
 )
 
 HOOKS = r'''
-install() { :; }
 depmod() { :; }
+# the modules are fixtures, not ELF files: every pair loads together (tools/check_module_pair.py has its own tests)
+python3() { case "$*" in *check_module_pair.py*) return 0 ;; esac; command python3 "$@"; }
+command -v readelf >/dev/null 2>&1 || readelf() { :; }
 udevadm() { :; }
 systemctl() { :; }
 update-grub() { :; }
@@ -47,7 +49,7 @@ class DesktopBootGrubTests(unittest.TestCase):
             work = Path(tmp)
             for directory in (
                 "tools", "etc/default/grub.d", "etc/grub.d", "etc/udev/rules.d",
-                "etc/systemd/system", "sbin", "boot/grub",
+                "etc/systemd/system", "sbin", "boot/grub", "modules",
             ):
                 (work / directory).mkdir(parents=True)
             for relative in DESKTOP_MODULES:
@@ -72,7 +74,9 @@ class DesktopBootGrubTests(unittest.TestCase):
                  "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64",
                  "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp",
                  "--bind", tmp, "/work", "--bind", str(work / "etc"), "/etc",
-                 "--bind", str(work / "sbin"), "/usr/local/sbin",
+                 *sandbox_bind_usr_local_sbin_args(work / "sbin"),
+                 # the modules are installed into a module tree of their own
+                 "--bind", str(work / "modules"), "/usr/lib/modules",
                  "--ro-bind", str(work / "boot"), "/boot", "--dir", "/run/systemd/system",
                  "--clearenv", "--setenv", "PATH", "/usr/bin:/bin",
                  # Both entries are a 580 fixture, not the host driver release.

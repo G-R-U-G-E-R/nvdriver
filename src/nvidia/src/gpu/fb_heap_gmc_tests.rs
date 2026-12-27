@@ -174,6 +174,7 @@ fn r580_rtx5070_ti_pma_total_matches_stock() {
         gr_ctx_bytes: 2 * mib,
         bar1_pt_bytes,
         has_display: true,
+        stock_reserved_heap: 0,
     })
     .unwrap();
     assert_eq!(bottom.client_base, bottom.int_top);
@@ -360,4 +361,150 @@ fn turing_580_single_region_reply_carves_the_stock_fb_region() {
     let mut zero_total = raw_reply();
     pma.patch_single_region_reply(&mut zero_total, 0, client_last);
     assert_eq!(zero_total, raw_reply());
+}
+
+/// Behavior pin for the `vram_limit_mb` desync: `patch_fb_info_v2_heap` answers
+/// `HEAP_SIZE = max(client extent, min(pma total, limit))`, but the `FB_GET_FB_REGION_INFO`
+/// (0x20801320) carve only ran when the limit was zero, so a limited card answered the region
+/// call with the raw GSP bound. This drives the real `PmaRegions::single_region` +
+/// `patch_single_region_reply` with boot's own client caps (limit, then stock total) and pins
+/// the fixed carve (`min(pma_total, limit)`) to HEAP_SIZE's pma term at every sampled limit,
+/// including limits at or above the card total. The old zero-guarded behavior is asserted
+/// alongside as the regression being fixed. The stock direction under the regkey still belongs
+/// to a capture run.
+#[test]
+fn vram_limit_fb_region_reply_matches_heap_size_pma_term() {
+    use crate::gpu::ga10x_gsp::{wr32, wr64};
+
+    // TU102 Quadro RTX 6000 (10de:1e30) static-info heap, stock 580.178.04.
+    let base = 0x8f4_0000u64;
+    let heap_limit = 0x5_f3b6_ffffu64;
+    let usable = heap_limit - base + 1;
+    let total = turing_total_from_usable(usable, true);
+    let pma = PmaRegions::single_region(base, heap_limit).unwrap();
+
+    let raw_reply = || {
+        let mut raw = [0u8; 0x388];
+        wr32(&mut raw, 0, 1).unwrap();
+        wr64(&mut raw, 8, base).unwrap();
+        wr64(&mut raw, 0x10, heap_limit).unwrap();
+        wr32(&mut raw, 0x20, 12).unwrap();
+        raw[0x24..=0x25].fill(1);
+        raw
+    };
+    let extent_of = |raw: &[u8]| {
+        let limit = u64::from_le_bytes(raw[0x10..0x18].try_into().unwrap());
+        limit - base + 1
+    };
+    let gib = |n: u64| n << 30;
+
+    for limit in [0u64, gib(8), gib(12), gib(16), gib(20), total, gib(24)] {
+        // HEAP_SIZE's own term (gsp_route.rs `patch_fb_info_v2_heap`): pma_total capped by limit.
+        let pma_eff = if limit == 0 { total } else { total.min(limit) };
+        // Boot's client region is capped by the limit (mem.init plans with vram_limit_mb), then by
+        // the stock total (`cap_client_to_stock_total`). Model the same two caps.
+        let stock_client_last = cap_client_extent(base, heap_limit, total);
+        let client_last = if limit == 0 {
+            stock_client_last
+        } else {
+            stock_client_last.min(base + limit - 1)
+        };
+        let client_extent = client_last - base + 1;
+        let heap_size = client_extent.max(pma_eff);
+
+        // The pre-fix behavior: the carve only ran when the limit was zero.
+        let mut pre_fix = raw_reply();
+        if limit == 0 {
+            pma.patch_single_region_reply(&mut pre_fix, total, client_last);
+        }
+        // This change: carve against min(pma_total, limit) under any limit.
+        let mut post_fix = raw_reply();
+        pma.patch_single_region_reply(&mut post_fix, pma_eff, client_last);
+
+        let (pre, post) = (extent_of(&pre_fix), extent_of(&post_fix));
+        if limit == 0 {
+            assert_eq!((pre, post), (total, total));
+        } else {
+            // the desync being fixed: the pre-fix reply left the raw GSP bound
+            assert_eq!(pre, usable);
+            assert_ne!(pre, heap_size);
+            // the carve agrees with HEAP_SIZE: extent == min(total, limit), and boot's own caps
+            // keep client_last at or under the carved limit, so the bottom-placement guard passes
+            assert_eq!(post, pma_eff);
+            assert_eq!(post, heap_size);
+        }
+        // Bottom-placed internal pool (client reaches one byte above any carve limit): the carve
+        // keeps the raw GSP bound for UVM, the safe documented direction.
+        let mut pushed = raw_reply();
+        pma.patch_single_region_reply(&mut pushed, pma_eff, base + pma_eff);
+        assert_eq!(extent_of(&pushed), usable);
+    }
+}
+
+/// The measured RTX 3090 on 580 GSP-RM (heap `[0x6040000, 0x5efadffff]`, 256 MiB BAR1, 0x1ad000 context sets, a
+/// 512 KiB access map): the stock CPU-RM withholds a reserved heap of 0x5e40000 [O], which the model reproduces for
+/// that heap; with it as the headroom the kernel-side area is 106 MiB instead of 126 MiB (SD-177), and the client heap
+/// is 20 MiB larger. Without a model the area keeps its context-set sizing.
+#[test]
+fn the_default_area_withholds_what_the_stock_cpu_rm_reserves() {
+    use crate::gpu::chip_arch::ArchFamily;
+    use crate::gpu::ga10x_gsp::{
+        bar1_usable_and_pt_bytes, plan_internal_vram_split, InternalVramSpec,
+    };
+    let mib = 1u64 << 20;
+    let (heap_base, heap_limit) = (0x604_0000u64, 0x5_efad_ffffu64);
+    let usable = heap_limit + 1 - heap_base;
+    assert_eq!(stock_extra_context(ArchFamily::Ampere, 2, usable), Some(0));
+    let stock = reserved_heap(usable, 0x8_0000, 0);
+    assert_eq!(stock, 0x5e4_0000);
+    let (bar1_usable, bar1_pt_bytes) =
+        bar1_usable_and_pt_bytes(256 * mib, 24 * 1024 * mib, false).unwrap();
+    let spec = InternalVramSpec {
+        heap_base,
+        heap_limit,
+        bar1_usable,
+        vram_limit_mb: 0,
+        gr_global_bytes: 0x9f_5000,
+        gr_global_max_align: 0x1000,
+        gr_ctx_bytes: 0x1a_d000,
+        bar1_pt_bytes,
+        has_display: true,
+        stock_reserved_heap: 0,
+    };
+    let old = plan_internal_vram_split(spec).unwrap();
+    assert_eq!(old.internal_bytes, 126 * mib);
+    let new = plan_internal_vram_split(InternalVramSpec {
+        stock_reserved_heap: stock,
+        ..spec
+    })
+    .unwrap();
+    assert_eq!(new.internal_bytes, 106 * mib);
+    // at the top of the heap in both, the client heap below it
+    assert_eq!((old.client_base, new.client_base), (heap_base, heap_base));
+    assert_eq!(new.client_last - old.client_last, 20 * mib);
+    assert_eq!(new.int_top, old.int_top);
+}
+
+/// Stock's context reserve beyond 32 + 7 MiB: none on Ampere and Ada, 10 MiB on an AD104 below 12 GiB; not modeled on
+/// other families.
+#[test]
+fn stock_extra_context_follows_memmgr_get_max_context_size() {
+    use crate::gpu::chip_arch::ArchFamily;
+    let gib = 1u64 << 30;
+    assert_eq!(
+        stock_extra_context(ArchFamily::Ampere, 0, 80 * gib),
+        Some(0)
+    );
+    assert_eq!(stock_extra_context(ArchFamily::Ada, 2, 24 * gib), Some(0));
+    assert_eq!(
+        stock_extra_context(ArchFamily::Ada, 4, 12 * gib - (1 << 20)),
+        Some(0)
+    );
+    assert_eq!(
+        stock_extra_context(ArchFamily::Ada, 4, 11 * gib),
+        Some(10 << 20)
+    );
+    assert_eq!(stock_extra_context(ArchFamily::Ada, 4, 12 * gib), Some(0));
+    assert_eq!(stock_extra_context(ArchFamily::Turing, 2, 24 * gib), None);
+    assert_eq!(stock_extra_context(ArchFamily::Hopper, 0, 80 * gib), None);
 }

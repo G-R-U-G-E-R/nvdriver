@@ -69,19 +69,18 @@ pub(super) fn write_dmem(
     let protected = open_port(registers, offset, bytes.len(), AUTO_WRITE)?;
     let (words, tail) = bytes.as_chunks::<4>();
     for word in words {
-        registers.write32(DMEM_DATA, u32::from_le_bytes(*word))?;
+        registers.write32(DMEM_DATA, crate::le::idx::u32(word, 0))?;
         check_port(registers, protected)?;
     }
     if !tail.is_empty() {
         // The data read in auto-write mode leaves the address positioned at
         // this same word. Preserve the unrelated upper bytes of that word.
-        let mut word = registers.read32(DMEM_DATA)?.to_le_bytes();
+        let mut word = [0u8; 4];
+        crate::le::idx::put_u32(&mut word, 0, registers.read32(DMEM_DATA)?);
         check_port(registers, protected)?;
         // Bytewise: a kernel build cannot call the compiler's copy routine.
-        for (byte, value) in word.iter_mut().zip(tail) {
-            *byte = core::hint::black_box(*value);
-        }
-        registers.write32(DMEM_DATA, u32::from_le_bytes(word))?;
+        crate::le::idx::copy(&mut word, tail);
+        registers.write32(DMEM_DATA, crate::le::idx::u32(&word, 0))?;
         check_port(registers, protected)?;
     }
     Ok(())
@@ -96,15 +95,14 @@ pub(super) fn read_dmem(
 ) -> Result<(), NvStatus> {
     let protected = open_port(registers, offset, bytes.len(), AUTO_READ)?;
     for chunk in bytes.chunks_mut(4) {
-        let word = registers.read32(DMEM_DATA)?.to_le_bytes();
+        let mut word = [0u8; 4];
+        crate::le::idx::put_u32(&mut word, 0, registers.read32(DMEM_DATA)?);
         if let Ok(full_word) = <&mut [u8; 4]>::try_from(&mut *chunk) {
             *full_word = word;
         }
         check_port(registers, protected)?;
         if chunk.len() != 4 {
-            for (byte, value) in chunk.iter_mut().zip(word) {
-                *byte = value;
-            }
+            crate::le::idx::copy(chunk, &word);
         }
     }
     Ok(())

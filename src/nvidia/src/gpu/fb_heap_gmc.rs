@@ -86,6 +86,27 @@ pub const fn reserved_heap(usable: u64, access_map: u64, extra_context: u64) -> 
     round_up(fast + slow, PAGE_64K)
 }
 
+/// The `extra_context` of [`reserved_heap`] for the stock 620.85.02 Linux CPU-RM of a GPU of `family` with
+/// implementation `boot42_impl` and `usable` bytes of video memory, where it is modeled: `memmgrGetMaxContextSize_GA100`
+/// on Ampere (its 100 MiB is GSP-RM's alone, `RMCFG_FEATURE_PLATFORM_GSP`) and `_AD102` on Ada add nothing to
+/// `_TU102`'s 32 MiB + 7 MiB on Linux; `_AD104` adds 10 MiB below 12 GiB (`fbUsableMemSize` rounded up to a GiB).
+/// `None` elsewhere.
+pub const fn stock_extra_context(
+    family: crate::gpu::chip_arch::ArchFamily,
+    boot42_impl: u8,
+    usable: u64,
+) -> Option<u64> {
+    use crate::gpu::chip_arch::ArchFamily;
+    match family {
+        ArchFamily::Ampere => Some(0),
+        ArchFamily::Ada if boot42_impl == 4 && round_up(usable, 1 << 30) >> 30 < 12 => {
+            Some(10 * MIB)
+        }
+        ArchFamily::Ada => Some(0),
+        _ => None,
+    }
+}
+
 /// `userRegisterAccessMapSize` on Turing (`kgraphicsDoesUcodeSupportPrivAccessMap` is true for TU102..TU117 in
 /// g_kernel_graphics_nvoc.c; the map is the 512 KiB size `memmgrCalcReservedFbSpaceHal_GM107` calls "fairly large").
 pub const TURING_ACCESS_MAP: u64 = 0x8_0000;

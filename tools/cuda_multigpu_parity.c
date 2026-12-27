@@ -10,6 +10,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "cuda_ptx_target.h"
 
 #define MAX_GPUS 16
 
@@ -190,6 +191,12 @@ static void *must_calloc(size_t nmemb, size_t size) {
     return p;
 }
 
+static void record_first_rc(CUresult *dst, CUresult rc) {
+    if (rc != 0 && *dst == 0) {
+        *dst = rc;
+    }
+}
+
 #define LOAD_SYM(handle, name, ret, args) \
     typedef ret (*fn_##name##_t) args; \
     fn_##name##_t p_##name = (fn_##name##_t)dlsym(handle, #name); \
@@ -351,11 +358,15 @@ int main(void) {
     int all_kernels_ok = all_ctx_ok;
     if (all_ctx_ok) {
         for (int g = 0; g < ngpus; g++) {
+            /* One copy per GPU: their architectures can differ. */
+            char ptx[sizeof(PTX_MODULE)];
+            memcpy(ptx, PTX_MODULE, sizeof(ptx));
+            ptx_retarget_for_device(ptx, devs[g]);
             CUresult r = p_cuCtxSetCurrent(ctxs[g]);
             if (r == 0) r = p_cuMemAlloc_v2(&d_in[g], BYTES);
             if (r == 0) r = p_cuMemAlloc_v2(&d_out[g], BYTES);
             if (r == 0) r = p_cuMemcpyHtoD_v2(d_in[g], h_in[g], BYTES);
-            if (r == 0) r = p_cuModuleLoadData(&mods[g], PTX_MODULE);
+            if (r == 0) r = p_cuModuleLoadData(&mods[g], ptx);
             if (r == 0) r = p_cuModuleGetFunction(&fn_transform[g], mods[g], "vec_transform");
             if (r == 0) r = p_cuModuleGetFunction(&fn_add[g], mods[g], "vec_add");
             if (r == 0) r = p_cuModuleGetFunction(&fn_p2p_accum[g], mods[g], "p2p_ring_accum");
@@ -444,6 +455,7 @@ int main(void) {
 
     int all_peer_enabled = 0;
     int all_ring_cpy_ok = 0;
+    CUresult rc_teardown = 0;
 
     if (all_kernels_ok) {
         all_peer_enabled = 1;
@@ -541,8 +553,9 @@ int main(void) {
             if (r == 0) {
                 memcpy_allreduce_ok = 1;
                 for (int g = 0; g < ngpus; g++) {
-                    p_cuCtxSetCurrent(ctxs[g]);
-                    if (p_cuMemcpyDtoH_v2(h_tmp, d_acc[g], BYTES) == 0) {
+                    CUresult vr = p_cuCtxSetCurrent(ctxs[g]);
+                    if (vr == 0) vr = p_cuMemcpyDtoH_v2(h_tmp, d_acc[g], BYTES);
+                    if (vr == 0) {
                         int bad = 0;
                         for (uint32_t i = 0; i < N; i++) {
                             if (h_tmp[i] != h_expected_sum[i]) bad++;
@@ -552,15 +565,21 @@ int main(void) {
                         if (bad != 0) memcpy_allreduce_ok = 0;
                     } else {
                         memcpy_allreduce_ok = 0;
+                        record_first_rc(&rc_memcpy_allreduce, vr);
                     }
                 }
             }
 
             for (int g = 0; g < ngpus; g++) {
-                p_cuCtxSetCurrent(ctxs[g]);
-                if (d_acc[g]) p_cuMemFree_v2(d_acc[g]);
-                if (d_cur[g]) p_cuMemFree_v2(d_cur[g]);
-                if (d_nxt[g]) p_cuMemFree_v2(d_nxt[g]);
+                if (d_acc[g] || d_cur[g] || d_nxt[g]) {
+                    CUresult tr = p_cuCtxSetCurrent(ctxs[g]);
+                    record_first_rc(&rc_teardown, tr);
+                    if (tr == 0) {
+                        if (d_acc[g]) record_first_rc(&rc_teardown, p_cuMemFree_v2(d_acc[g]));
+                        if (d_cur[g]) record_first_rc(&rc_teardown, p_cuMemFree_v2(d_cur[g]));
+                        if (d_nxt[g]) record_first_rc(&rc_teardown, p_cuMemFree_v2(d_nxt[g]));
+                    }
+                }
             }
         }
 
@@ -609,8 +628,9 @@ int main(void) {
             if (r == 0) {
                 direct_p2p_allreduce_ok = 1;
                 for (int g = 0; g < ngpus; g++) {
-                    p_cuCtxSetCurrent(ctxs[g]);
-                    if (p_cuMemcpyDtoH_v2(h_tmp, d_acc[g], BYTES) == 0) {
+                    CUresult vr = p_cuCtxSetCurrent(ctxs[g]);
+                    if (vr == 0) vr = p_cuMemcpyDtoH_v2(h_tmp, d_acc[g], BYTES);
+                    if (vr == 0) {
                         int bad = 0;
                         for (uint32_t i = 0; i < N; i++) {
                             if (h_tmp[i] != h_expected_sum[i]) bad++;
@@ -620,6 +640,7 @@ int main(void) {
                         if (bad != 0) direct_p2p_allreduce_ok = 0;
                     } else {
                         direct_p2p_allreduce_ok = 0;
+                        record_first_rc(&rc_direct_p2p_allreduce, vr);
                     }
                 }
             }
@@ -645,8 +666,9 @@ int main(void) {
                 if (rs == 0) {
                     direct_p2p_store_ok = 1;
                     for (int g = 0; g < ngpus; g++) {
-                        p_cuCtxSetCurrent(ctxs[g]);
-                        if (p_cuMemcpyDtoH_v2(h_tmp, d_store_recv[g], BYTES) == 0) {
+                        CUresult vr = p_cuCtxSetCurrent(ctxs[g]);
+                        if (vr == 0) vr = p_cuMemcpyDtoH_v2(h_tmp, d_store_recv[g], BYTES);
+                        if (vr == 0) {
                             int bad = 0;
                             for (uint32_t i = 0; i < N; i++) {
                                 if (h_tmp[i] != h_expected_sum[i]) bad++;
@@ -656,25 +678,35 @@ int main(void) {
                             if (bad != 0) direct_p2p_store_ok = 0;
                         } else {
                             direct_p2p_store_ok = 0;
+                            record_first_rc(&rc_direct_p2p_store, vr);
                         }
                     }
                 }
             }
 
             for (int g = 0; g < ngpus; g++) {
-                p_cuCtxSetCurrent(ctxs[g]);
-                if (d_acc[g]) p_cuMemFree_v2(d_acc[g]);
-                if (d_buf_a[g]) p_cuMemFree_v2(d_buf_a[g]);
-                if (d_buf_b[g]) p_cuMemFree_v2(d_buf_b[g]);
-                if (d_store_recv[g]) p_cuMemFree_v2(d_store_recv[g]);
+                if (d_acc[g] || d_buf_a[g] || d_buf_b[g] || d_store_recv[g]) {
+                    CUresult tr = p_cuCtxSetCurrent(ctxs[g]);
+                    record_first_rc(&rc_teardown, tr);
+                    if (tr == 0) {
+                        if (d_acc[g]) record_first_rc(&rc_teardown, p_cuMemFree_v2(d_acc[g]));
+                        if (d_buf_a[g]) record_first_rc(&rc_teardown, p_cuMemFree_v2(d_buf_a[g]));
+                        if (d_buf_b[g]) record_first_rc(&rc_teardown, p_cuMemFree_v2(d_buf_b[g]));
+                        if (d_store_recv[g]) record_first_rc(&rc_teardown, p_cuMemFree_v2(d_store_recv[g]));
+                    }
+                }
             }
         }
 
         /* Disable all enabled peer access links cleanly. */
         for (int i = 0; i < ngpus; i++) {
             for (int j = 0; j < ngpus; j++) {
-                if (peer_setup[i][j].enable == 0 && p_cuCtxSetCurrent(ctxs[i]) == 0) {
-                    p_cuCtxDisablePeerAccess(ctxs[j]);
+                if (peer_setup[i][j].enable == 0) {
+                    CUresult tr = p_cuCtxSetCurrent(ctxs[i]);
+                    record_first_rc(&rc_teardown, tr);
+                    if (tr == 0) {
+                        record_first_rc(&rc_teardown, p_cuCtxDisablePeerAccess(ctxs[j]));
+                    }
                 }
             }
         }
@@ -682,20 +714,24 @@ int main(void) {
 
     for (int g = 0; g < ngpus; g++) {
         if (ctxs[g]) {
-            p_cuCtxSetCurrent(ctxs[g]);
-            if (d_in[g]) p_cuMemFree_v2(d_in[g]);
-            if (d_out[g]) p_cuMemFree_v2(d_out[g]);
-            if (mods[g]) p_cuModuleUnload(mods[g]);
-            p_cuCtxDestroy_v2(ctxs[g]);
+            CUresult tr = p_cuCtxSetCurrent(ctxs[g]);
+            record_first_rc(&rc_teardown, tr);
+            if (tr == 0) {
+                if (d_in[g]) record_first_rc(&rc_teardown, p_cuMemFree_v2(d_in[g]));
+                if (d_out[g]) record_first_rc(&rc_teardown, p_cuMemFree_v2(d_out[g]));
+                if (mods[g]) record_first_rc(&rc_teardown, p_cuModuleUnload(mods[g]));
+            }
+            record_first_rc(&rc_teardown, p_cuCtxDestroy_v2(ctxs[g]));
         }
     }
 
     int passed = enum_ok && uuids_distinct && all_kernels_ok && all_peer_enabled &&
                  all_ring_cpy_ok && memcpy_allreduce_ok &&
-                 direct_p2p_allreduce_ok && direct_p2p_store_ok;
+                 direct_p2p_allreduce_ok && direct_p2p_store_ok &&
+                 rc_teardown == 0;
 
-    printf("{\"passed\":%s,\"rc_init\":%d,\"rc_count\":%d,\"device_count\":%d,\"uuids_distinct\":%s,",
-           passed ? "true" : "false", rc_init, rc_count, dev_count,
+    printf("{\"passed\":%s,\"rc_init\":%d,\"rc_count\":%d,\"rc_teardown\":%d,\"device_count\":%d,\"uuids_distinct\":%s,",
+           passed ? "true" : "false", rc_init, rc_count, rc_teardown, dev_count,
            uuids_distinct ? "true" : "false");
 
     printf("\"gpus\":[");

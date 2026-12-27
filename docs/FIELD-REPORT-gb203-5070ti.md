@@ -9,6 +9,8 @@ Blackwell GB203 card and the exact gaps that remain before the card is usable.
 It is field evidence, not a parity claim, and not a statement about the merged
 GB205 work in #416.
 
+For the later measurements on this card, see [Benchmark](#benchmark).
+
 ## Host
 
 | Item | Value |
@@ -212,6 +214,145 @@ sudo udevadm control --start-exec-queue
 sudo systemctl start plasmalogin
 ```
 
+
+## Benchmark
+
+On 2026-12-25 the same RTX 5070 Ti ran the following workloads on bare
+metal with NVIDIA 590.48.01. These scores describe the stock driver only. For
+nvdriver, see the [paired runs](#paired-cuda-runs-2026-12-26).
+
+The [scrubbed capture](../benchmarks/results/blackwell/nvidia-geforce-rtx-5070-ti-20261225-a29d3474.json)
+records an initialized GPU with persistence disabled on Nobara 43, kernel
+`7.0.5-200.nobara.fc43.x86_64`. The capture records the local integration
+commit `6acbb5c2ead9faeccfb00e8ccb300c233430a66c`. To reproduce it, run
+the following at [43ede84b6](https://github.com/nvdriver/nvdriver/commit/43ede84b635844b19fecf1a5f124ad22c3cd04fa).
+Both commits have Git tree `ea4398953c35492a2a4cb65ab1c3f2ea885340fb`.
+
+```sh
+python3 tools/driver_bench.py run --reps 10 --llm --llm-backend both --gpu-state initialized
+```
+
+Median pinned transfers reached 23.8 GB/s host to device and 28.0 GB/s
+device to host. Device-to-device copies reached 407 GB/s. An empty kernel
+launch plus synchronization took 17.9 µs. BAR1 DMA-BUF mapping was
+unavailable. The CUDA and Vulkan llama.cpp runs produced throughput samples
+but no greedy output digest, so both results are partial.
+
+Separate graphics and OpenCL runs:
+
+| Workload | Result |
+|---|---|
+| `glmark2-gbm --off-screen -s 2560x1440` | 37,116 / 37,586 / 37,493 points; all 33 scenes completed in each run, exit 0 |
+| `clpeak`, FP32 `float4` | 49.54 TFLOP/s |
+| `clpeak`, global memory `float4` | 842.44 GB/s |
+
+`vkmark --winsys xcb -s 2560x1440 -p mailbox` under headless Gamescope
+printed 15,569 / 15,590 / 15,548 points across 13 scenes per run. The
+Gamescope command exited with status 139 after each score, so we excluded
+these runs from performance comparisons.
+
+On `67b9fcf712d2`, the strict parity ledger check failed before the
+replacement driver could be tested that day.
+
+### Paired CUDA runs, 2026-12-26
+
+The same card ran the CUDA workloads on NVIDIA's open 580.178.04 modules and
+on `nvidia_rs`, both with the 580.178.04 userspace. Driver allocation, context
+and registration calls are mostly faster on nvdriver. LLM inference and pinned
+PCIe transfers are level with NVIDIA.
+
+Setup:
+
+- nvdriver at `f4c393cdc`, loaded with `pci_target=0000:05:00.0` and defaults
+  otherwise.
+- NVIDIA's open 580.178.04 kernel modules, built from source for this kernel.
+- Desktop stopped, no other GPU work. The benchmark ran on CPUs 7 to 10 with
+  the `performance` governor.
+- The GPU was initialized before every run. NVIDIA ran with persistence mode on.
+- Order: nvdriver, NVIDIA, NVIDIA, nvdriver, with 10 samples per run. The table
+  shows medians of the 20 samples per driver.
+
+| Workload | NVIDIA 580.178.04 | nvdriver | Speed against NVIDIA |
+|---|---:|---:|---:|
+| CUDA init | 44.2 ms | 3.54 ms | 1249 % |
+| CUDA init and first context | 105 ms | 46.1 ms | 228 % |
+| Create and destroy a context | 99.7 ms | 70 ms | 142 % |
+| 64 MiB: allocate | 92.8 µs | 29.8 µs | 312 % |
+| 64 MiB: first touch | 94 µs | 116 µs | 81 % |
+| 64 MiB: free | 61 µs | 31.8 µs | 192 % |
+| 64 MiB: whole cycle | 245 µs | 179 µs | 137 % |
+| 1 GiB: allocate | 1.81 ms | 43.4 µs | 4182 % |
+| 1 GiB: first touch | 1.32 ms | 1.54 ms | 86 % |
+| 1 GiB: free | 485 µs | 40.4 µs | 1199 % |
+| 1 GiB: whole cycle | 3.6 ms | 1.62 ms | 222 % |
+| 3 GiB: allocate | 2.13 ms | 3.37 ms | 63 % |
+| 3 GiB: first touch | 5.27 ms | 4.56 ms | 115 % |
+| 3 GiB: free | 2.52 ms | 57.8 µs | 4359 % |
+| 3 GiB: whole cycle | 9.93 ms | 8.09 ms | 123 % |
+| Small allocation, idle | 41.1 µs | 21.7 µs | 189 % |
+| Small allocation, contended | 83.6 µs | 28.3 µs | 296 % |
+| Register host memory | 354 µs | 63.5 µs | 557 % |
+| Managed memory, GPU first touch | 3.97 M pages/s | 45.7 M pages/s | 1154 % |
+| Managed memory, CPU readback | 11 ms | 7.93 ms | 139 % |
+| Pinned host to device | 23.3 GB/s | 23.3 GB/s | 100 % |
+| Pinned device to host | 27.9 GB/s | 28.2 GB/s | 101 % |
+| Pageable host to device | 14 GB/s | 16.3 GB/s | 117 % |
+| Pageable device to host | 12.2 GB/s | 12.3 GB/s | 101 % |
+| Device to device | 392 GB/s | 450 GB/s | 115 % |
+| Empty stream event sync | 2.58 µs | 2.89 µs | 89 % |
+| Empty kernel submit | 7.8 µs | 7.93 µs | 98 % |
+| Empty kernel launch and sync | 18.8 µs | 17.3 µs | 108 % |
+
+"Whole cycle" adds the allocation, the first touch and the free of each sample.
+Single steps are not directly comparable: NVIDIA spends 2.5 ms in the 3 GiB
+free, while nvdriver returns after 58 µs and a later allocation can wait for
+the memory to be cleared.
+
+The event sync and both empty kernel rows vary widely between runs. nvdriver's
+median event sync was 3.08 µs in one run and 2.29 µs in the other. Treat these
+rows as inconclusive.
+
+llama.cpp with Qwen2.5-1.5B Q4_K_M ran once per driver, with 10 samples each:
+
+| Workload | NVIDIA 580.178.04 | nvdriver |
+|---|---:|---:|
+| Prompt, 512 tokens | 30,182 tokens/s | 30,181 tokens/s |
+| Generation, 128 tokens | 396.2 tokens/s | 396.2 tokens/s |
+
+Captures: [first pair](../benchmarks/results/blackwell/nvidia-geforce-rtx-5070-ti-20261226-1be317ff.json), [second pair](../benchmarks/results/blackwell/nvidia-geforce-rtx-5070-ti-20261226-0586c2d6.json) and
+[llama.cpp](../benchmarks/results/blackwell/nvidia-geforce-rtx-5070-ti-20261226-a5e9541e.json).
+
+```sh
+python3 tools/driver_bench.py run --reps 10 --gpu-state initialized --skip bar1
+python3 tools/driver_bench.py run --reps 10 --gpu-state initialized --only llm --llm --llm-backend cuda --offline
+```
+
+The first nvdriver run kept `bar1` selected. This CUDA version and driver do
+not support that test, so it was skipped.
+
+Limits of this comparison:
+
+- It says nothing about games. No graphics workload ran on nvdriver.
+  `vulkaninfo` crashed on both drivers. Neither side had its modeset module
+  loaded, and we have not confirmed that as the cause.
+- The llama.cpp test failed on both drivers (`llm_failed`). The pp512 and tg128
+  throughput samples were recorded, but `llm_cuda_load_ms` and
+  `llm_cuda_cuda_model_mib` are missing and there is no greedy output digest, so
+  the pair is partial and not ranked.
+- nvdriver does not support the installed 590.48.01 userspace: `cuInit` returned
+  804 with the default settings. `driver_version=590.48.01` is refused.
+- A larger run with 100 samples produced no data. The installed 590.48.01
+  driver was loaded again after the nvdriver runs and started the desktop.
+  When `nvidia_drm` was unloaded for the larger run, `nvidia-modeset` reported
+  `NV_ERR_TIMEOUT` for the display core channel and the unload hung for several
+  minutes. A reboot restored the card. We do not know whether the earlier
+  nvdriver session contributed.
+
+Before the run, `tools/validate_all.sh` passed every step it ran at
+`f4c393cdc`, including the live module test. The strict parity ledger was
+checked separately and had two open entries: `NVKMS_IOCTL_SET_FLIPLOCK_GROUP`
+and the bus-loss check of a poll loop in `gp104_pmu_i2c.rs`. The machine's owner
+approved the test with these two gaps.
 
 ## Appendix A: full bring-up and teardown trail (last run, `ga10x_gsp=1`)
 

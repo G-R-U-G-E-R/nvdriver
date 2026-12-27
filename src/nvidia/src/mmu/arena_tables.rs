@@ -193,7 +193,7 @@ impl<'a, B: Pool> Tree<'a, B> {
             .page;
         let mut bytes = [0; 8];
         self.pool.read(CpuPage { page }, offset, &mut bytes)?;
-        Ok(u64::from_le_bytes(bytes))
+        Ok(crate::le::idx::u64(&bytes, 0))
     }
     fn store_word(&mut self, edit: Edit, restore: bool) -> Result<(), Error> {
         let page = &self
@@ -202,11 +202,9 @@ impl<'a, B: Pool> Tree<'a, B> {
             .and_then(|n| n.node.as_ref())
             .ok_or(Error::Conflict)?
             .page;
-        self.pool.write(
-            CpuPage { page },
-            edit.offset,
-            &if restore { edit.old } else { edit.new }.to_le_bytes(),
-        )?;
+        let mut buf = [0u8; 8];
+        crate::le::idx::put_u64(&mut buf, 0, if restore { edit.old } else { edit.new });
+        self.pool.write(CpuPage { page }, edit.offset, &buf)?;
         Ok(())
     }
     fn allocate_node(&mut self, level: u8, prefix: u64) -> Result<usize, Error> {

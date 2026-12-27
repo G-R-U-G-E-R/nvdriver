@@ -48,7 +48,7 @@ pub fn decode_crashcat_packet(raw: &[u8]) -> Result<CrashCatReport, NvStatus> {
     if raw.len() < 32 {
         return Err(NvStatus(0x25)); // NV_ERR_INVALID_DATA
     }
-    let magic = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+    let magic = crate::le::idx::u32(raw, 0);
     if magic != CRASHCAT_MAGIC {
         return Err(NvStatus(0x25));
     }
@@ -56,15 +56,9 @@ pub fn decode_crashcat_packet(raw: &[u8]) -> Result<CrashCatReport, NvStatus> {
     let cause = CrashCatCause::from_raw(raw[5]);
     let partition_id = raw[6];
     let task_id = raw[7];
-    let faulting_pc = u64::from_le_bytes([
-        raw[8], raw[9], raw[10], raw[11], raw[12], raw[13], raw[14], raw[15],
-    ]);
-    let trap_cause = u64::from_le_bytes([
-        raw[16], raw[17], raw[18], raw[19], raw[20], raw[21], raw[22], raw[23],
-    ]);
-    let trap_val = u64::from_le_bytes([
-        raw[24], raw[25], raw[26], raw[27], raw[28], raw[29], raw[30], raw[31],
-    ]);
+    let faulting_pc = crate::le::idx::u64(raw, 8);
+    let trap_cause = crate::le::idx::u64(raw, 16);
+    let trap_val = crate::le::idx::u64(raw, 24);
     Ok(CrashCatReport {
         version,
         cause,

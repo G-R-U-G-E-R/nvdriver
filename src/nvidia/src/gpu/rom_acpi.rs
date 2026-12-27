@@ -30,12 +30,12 @@ fn checked(a: usize, b: usize) -> Result<usize, Error> {
         .ok_or(Error::Bounds)
 }
 fn put(record: &mut [u8; 88], at: usize, value: u32) {
-    record[at..at + 4].copy_from_slice(&value.to_le_bytes());
+    crate::le::idx::put_u32(record, at, value);
 }
 fn allocation<S: Storage>(storage: &mut S, size: usize) -> Result<Option<S::Buffer>, Error> {
     match storage.allocate(size) {
-        Ok(buffer) => {
-            if buffer.as_ref().len() != size {
+        Ok(mut buffer) => {
+            if buffer.as_ref().len() != size || buffer.as_mut().len() != size {
                 storage.free(buffer);
                 return Err(Error::Storage);
             }
@@ -74,8 +74,10 @@ pub fn acquire<S: Storage, R: Read, T: timeout::Io>(
                 diagnostics[0] = 5;
                 return Ok(NvStatus(0x51));
             };
-            next.as_mut()
-                .copy_from_slice(&output.as_ref().ok_or(Error::Storage)?.as_ref()[..bytes]);
+            crate::le::idx::copy(
+                next.as_mut(),
+                &output.as_ref().ok_or(Error::Storage)?.as_ref()[..bytes],
+            );
             storage.free(output.replace(next).ok_or(Error::Storage)?);
         }
         *declared = bytes;
@@ -174,17 +176,18 @@ fn assemble<S: Storage, R: Read, T: timeout::Io>(
                     return Ok(NvStatus(0x51));
                 };
                 let previous = output.as_ref().ok_or(Error::Storage)?.as_ref();
-                next.as_mut()
-                    .get_mut(..copied)
-                    .ok_or(Error::Bounds)?
-                    .copy_from_slice(previous.get(..copied).ok_or(Error::Bounds)?);
+                crate::le::idx::copy(
+                    next.as_mut().get_mut(..copied).ok_or(Error::Bounds)?,
+                    previous.get(..copied).ok_or(Error::Bounds)?,
+                );
                 storage.free(output.replace(next).ok_or(Error::Storage)?);
                 *declared = needed;
             }
             let data = output.as_mut().ok_or(Error::Storage)?.as_mut();
-            data.get_mut(copied..needed)
-                .ok_or(Error::Bounds)?
-                .copy_from_slice(scratch.get(..consumed).ok_or(Error::Bounds)?);
+            crate::le::idx::copy(
+                data.get_mut(copied..needed).ok_or(Error::Bounds)?,
+                scratch.get(..consumed).ok_or(Error::Bounds)?,
+            );
             let header = checked(
                 copied,
                 rom_validate::word(data, checked(copied, 0x18)? as u32)? as usize,
@@ -245,9 +248,7 @@ fn finalize<B: AsRef<[u8]> + AsMut<[u8]>>(
     )?;
     *data.get_mut(checked(header, 0x15)?).ok_or(Error::Bounds)? |= 0x80;
     if copied < declared {
-        data.get_mut(copied..declared)
-            .ok_or(Error::Bounds)?
-            .fill(0xff);
+        crate::le::idx::fill(data.get_mut(copied..declared).ok_or(Error::Bounds)?, 0xff);
     }
     Ok(if graphics {
         NvStatus::OK
@@ -411,6 +412,88 @@ mod tests {
             assert_eq!(memory.requests, c.requests, "case{index}");
             assert_eq!(memory.freed, c.freed, "case{index}");
             assert_eq!(memory.requests.len() > 1, c.out_changed, "case{index}");
+        }
+    }
+
+    struct SplitBuffer {
+        read: Vec<u8>,
+        write: Vec<u8>,
+    }
+    impl AsRef<[u8]> for SplitBuffer {
+        fn as_ref(&self) -> &[u8] {
+            &self.read
+        }
+    }
+    impl AsMut<[u8]> for SplitBuffer {
+        fn as_mut(&mut self) -> &mut [u8] {
+            &mut self.write
+        }
+    }
+    struct MismatchedStorage {
+        write_len: usize,
+        requests: Vec<usize>,
+        freed: usize,
+    }
+    impl Storage for MismatchedStorage {
+        type Buffer = SplitBuffer;
+        fn allocate(&mut self, size: usize) -> Result<SplitBuffer, NvStatus> {
+            self.requests.push(size);
+            Ok(SplitBuffer {
+                read: vec![0; size],
+                write: vec![0; self.write_len],
+            })
+        }
+        fn free(&mut self, _: SplitBuffer) {
+            self.freed += 1;
+        }
+    }
+
+    #[test]
+    fn allocation_rejects_mismatched_mutable_view_and_frees_once() {
+        for write_len in [511usize, 513] {
+            let mut storage = MismatchedStorage {
+                write_len,
+                requests: Vec::new(),
+                freed: 0,
+            };
+            assert_eq!(allocation(&mut storage, 512).err(), Some(Error::Storage));
+            assert_eq!(storage.requests, [512]);
+            assert_eq!(storage.freed, 1);
+
+            let mut storage = MismatchedStorage {
+                write_len,
+                requests: Vec::new(),
+                freed: 0,
+            };
+            let mut output = Some(SplitBuffer {
+                read: vec![0xaa; 512],
+                write: vec![0xaa; 512],
+            });
+            let mut declared = 256;
+            let mut diagnostics = [0; 88];
+            let mut source = Source {
+                data: Vec::new(),
+                fault: 0,
+                reads: Vec::new(),
+            };
+            let err = acquire(
+                &mut storage,
+                &mut output,
+                &mut declared,
+                Some(512),
+                0x1db510de,
+                false,
+                &mut diagnostics,
+                &mut source,
+                &mut time::session(false),
+                &mut time::NoClockPolicy { reset: false },
+            )
+            .unwrap_err();
+            assert_eq!(err, Error::Storage);
+            assert_eq!(storage.requests, [512]);
+            assert_eq!(storage.freed, 1);
+            assert_eq!(declared, 256);
+            assert_eq!(output.as_ref().unwrap().as_ref(), &[0xaa; 512]);
         }
     }
 }

@@ -20,6 +20,8 @@ pub trait SlotStorage<T>: Sized {
     fn as_slice(&self) -> &[Option<T>];
     fn as_mut_slice(&mut self) -> &mut [Option<T>];
     fn push_none(&mut self) -> Option<usize>;
+    /// Drops the last slot.
+    fn pop_slot(&mut self);
 }
 
 /// Backing contiguous vector storage for `DynVec<T, A>`.
@@ -49,7 +51,6 @@ pub struct NoAlloc;
 
 #[cfg(not(test))]
 pub struct EmptySlots<T>(core::marker::PhantomData<T>);
-#[cfg(not(test))]
 pub struct EmptyVec<T>(core::marker::PhantomData<T>);
 
 #[cfg(not(test))]
@@ -67,9 +68,10 @@ impl<T> SlotStorage<T> for EmptySlots<T> {
     fn push_none(&mut self) -> Option<usize> {
         None
     }
+    #[inline]
+    fn pop_slot(&mut self) {}
 }
 
-#[cfg(not(test))]
 impl<T> VecStorage<T> for EmptyVec<T> {
     const EMPTY: Self = Self(core::marker::PhantomData);
     #[inline]
@@ -157,6 +159,10 @@ impl<T> SlotStorage<T> for std::vec::Vec<Option<T>> {
         self.push(None);
         Some(idx)
     }
+    #[inline]
+    fn pop_slot(&mut self) {
+        self.pop();
+    }
 }
 
 #[cfg(test)]
@@ -233,6 +239,10 @@ impl<T, const N: usize> SlotStorage<T> for LimitedSlots<T, N> {
             return None;
         }
         self.0.push_none()
+    }
+
+    fn pop_slot(&mut self) {
+        self.0.pop();
     }
 }
 
@@ -379,6 +389,13 @@ impl<T, const CAP: usize, A: RmAlloc> Slab<T, CAP, A> {
             self.free_hint = idx;
         }
         taken
+    }
+
+    /// Drops the empty slots at the end, which every scan of the slab would still visit. Their memory stays allocated.
+    pub fn trim_end(&mut self) {
+        while matches!(self.slots.as_slice().last(), Some(None)) {
+            self.slots.pop_slot();
+        }
     }
 
     /// Gives back a slot taken by [`Self::alloc_slot`] and left empty (its insertion failed): it becomes the next slot
@@ -616,12 +633,23 @@ impl<T, A: RmAlloc> IndexMut<usize> for DynVec<T, A> {
 /// Number of hash buckets for [`HandleIndex`] (power of two; 16 KiB lazily heap-allocated).
 const HANDLE_INDEX_BUCKETS: usize = 4096;
 
-/// O(1) chained hash index mapping `(u32, u32) -> slab_slot`, backed by two lazily-allocated
+/// `HandleIndex::prev` of the first slot of a chain.
+const CHAIN_HEAD: u32 = u32::MAX;
+
+/// O(1) chained hash index mapping `(u32, u32) -> slab_slot`, backed by lazily-allocated
 /// [`DynVec`] tables. Zero stack footprint, zero changes to stored entry structs, and seamless
 /// fallback to linear scan if allocation fails.
+///
+/// The chains are doubly linked so [`Self::remove`] is O(1): many entries can share one key (every
+/// virtual allocation of a VA space is under that space's key), and a singly linked unlink walked the
+/// whole chain to free the oldest of them.
 pub struct HandleIndex<A: RmAlloc = DefaultAlloc> {
     buckets: DynVec<u32, A>,
     next: DynVec<u32, A>,
+    /// Per slot: `0` not linked, [`CHAIN_HEAD`] first of its chain, else `previous slot + 1`.
+    prev: DynVec<u32, A>,
+    /// Per slot: the bucket of the chain it was linked into.
+    home: DynVec<u32, A>,
     disabled: bool,
 }
 
@@ -636,6 +664,8 @@ impl<A: RmAlloc> HandleIndex<A> {
         Self {
             buckets: DynVec::new(),
             next: DynVec::new(),
+            prev: DynVec::new(),
+            home: DynVec::new(),
             disabled: false,
         }
     }
@@ -669,7 +699,7 @@ impl<A: RmAlloc> HandleIndex<A> {
             }
         }
         while self.next.len() <= slot {
-            if !self.next.try_push(0) {
+            if !self.next.try_push(0) || !self.prev.try_push(0) || !self.home.try_push(0) {
                 self.disabled = true;
                 return;
             }
@@ -677,38 +707,43 @@ impl<A: RmAlloc> HandleIndex<A> {
         let b = Self::bucket(k0, k1);
         let head = self.buckets[b];
         self.next[slot] = head;
+        self.prev[slot] = CHAIN_HEAD;
+        self.home[slot] = b as u32;
+        if head != 0 {
+            self.prev[(head - 1) as usize] = (slot as u32) + 1;
+        }
         self.buckets[b] = (slot as u32) + 1;
     }
 
-    /// Unlinks `slot` from bucket `(k0, k1)`.
+    /// Unlinks `slot` from bucket `(k0, k1)`; nothing when it is not linked there.
     pub fn remove(&mut self, k0: u32, k1: u32, slot: usize) {
         if !self.is_active() || slot >= self.next.len() {
             return;
         }
         let b = Self::bucket(k0, k1);
         let target = (slot as u32) + 1;
-        let head = self.buckets[b];
-        if head == target {
-            self.buckets[b] = self.next[slot];
-            self.next[slot] = 0;
+        let prev = self.prev[slot];
+        if prev == 0 || self.home[slot] != b as u32 {
             return;
         }
-        let mut cur = head;
-        let mut guard = self.next.len() + 1;
-        while cur != 0 && guard > 0 {
-            guard -= 1;
-            let idx = (cur - 1) as usize;
-            if idx >= self.next.len() {
-                break;
-            }
-            let nxt = self.next[idx];
-            if nxt == target {
-                self.next[idx] = self.next[slot];
-                self.next[slot] = 0;
+        let nxt = self.next[slot];
+        if prev == CHAIN_HEAD {
+            if self.buckets[b] != target {
                 return;
             }
-            cur = nxt;
+            self.buckets[b] = nxt;
+        } else {
+            let p = (prev - 1) as usize;
+            if p >= self.next.len() || self.next[p] != target {
+                return;
+            }
+            self.next[p] = nxt;
         }
+        if nxt != 0 && ((nxt - 1) as usize) < self.prev.len() {
+            self.prev[(nxt - 1) as usize] = prev;
+        }
+        self.next[slot] = 0;
+        self.prev[slot] = 0;
     }
 
     /// Walks the chain for `(k0, k1)` and returns the first slot where `matches(slot)` is true.
@@ -731,11 +766,113 @@ impl<A: RmAlloc> HandleIndex<A> {
         }
         None
     }
+
+    /// The lowest slot under `(k0, k1)` where `matches(slot)` is true: the one a scan of the backing `Slab` in slot
+    /// order finds first. Caller must check `self.is_active()` first.
+    pub fn lowest(
+        &self,
+        k0: u32,
+        k1: u32,
+        mut matches: impl FnMut(usize) -> bool,
+    ) -> Option<usize> {
+        let mut lowest: Option<usize> = None;
+        self.find(k0, k1, |slot| {
+            if lowest.is_none_or(|l| slot < l) && matches(slot) {
+                lowest = Some(slot);
+            }
+            false
+        });
+        lowest
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The slots `index` holds under `(k0, k1)`, in the order [`HandleIndex::find`] visits them.
+    fn chain(index: &HandleIndex, k0: u32, k1: u32) -> std::vec::Vec<usize> {
+        let mut seen = std::vec::Vec::new();
+        index.find(k0, k1, |slot| {
+            seen.push(slot);
+            false
+        });
+        seen
+    }
+
+    #[test]
+    fn index_removes_any_slot_of_a_shared_key_and_keeps_the_order() {
+        // Every virtual allocation of a VA space shares the space's key: newest first.
+        let mut index: HandleIndex = HandleIndex::new();
+        for slot in 0..8 {
+            index.insert(7, 9, slot);
+        }
+        assert_eq!(chain(&index, 7, 9), [7, 6, 5, 4, 3, 2, 1, 0]);
+        // oldest (tail), middle, newest (head)
+        for (slot, left) in [
+            (0, &[7, 6, 5, 4, 3, 2, 1][..]),
+            (4, &[7, 6, 5, 3, 2, 1]),
+            (7, &[6, 5, 3, 2, 1]),
+        ] {
+            index.remove(7, 9, slot);
+            assert_eq!(chain(&index, 7, 9), left, "after removing {slot}");
+        }
+        index.insert(7, 9, 4);
+        assert_eq!(chain(&index, 7, 9), [4, 6, 5, 3, 2, 1]);
+        for slot in [1, 2, 3, 4, 5, 6] {
+            index.remove(7, 9, slot);
+        }
+        assert!(chain(&index, 7, 9).is_empty());
+        assert!(index.buckets.iter().all(|&head| head == 0));
+    }
+
+    #[test]
+    fn index_removes_nothing_that_is_not_linked_under_the_key() {
+        let mut index: HandleIndex = HandleIndex::new();
+        let (other, _) = (1..)
+            .map(|k| (k, HandleIndex::<DefaultAlloc>::bucket(k, 0)))
+            .find(|&(_, b)| b != HandleIndex::<DefaultAlloc>::bucket(5, 0))
+            .unwrap();
+        for slot in 0..4 {
+            index.insert(5, 0, slot);
+        }
+        index.insert(other, 0, 4);
+        // a slot of another chain, under the wrong key
+        index.remove(5, 0, 4);
+        assert_eq!(chain(&index, other, 0), [4]);
+        // a chain's slots under the other chain's key
+        for slot in 0..4 {
+            index.remove(other, 0, slot);
+        }
+        assert_eq!(chain(&index, 5, 0), [3, 2, 1, 0]);
+        // removed twice, and never inserted
+        index.remove(5, 0, 2);
+        index.remove(5, 0, 2);
+        index.remove(5, 0, 9);
+        assert_eq!(chain(&index, 5, 0), [3, 1, 0]);
+        assert_eq!(chain(&index, other, 0), [4]);
+    }
+
+    #[test]
+    fn index_leaves_links_that_do_not_agree_alone() {
+        // `prev` says where a slot is; when the chain does not say so too, the unlink would cut another chain.
+        let mut index: HandleIndex = HandleIndex::new();
+        for slot in 0..3 {
+            index.insert(5, 0, slot);
+        }
+        let b = HandleIndex::<DefaultAlloc>::bucket(5, 0);
+        // a head whose bucket names another slot
+        index.buckets[b] = 2; // slot 1
+        index.remove(5, 0, 2);
+        assert_eq!(index.buckets[b], 2);
+        assert_eq!(chain(&index, 5, 0), [1, 0]);
+        // a slot whose predecessor does not point at it
+        index.buckets[b] = 3;
+        index.next[2] = 1; // slot 2 -> slot 0, past slot 1
+        index.remove(5, 0, 1);
+        assert_eq!(chain(&index, 5, 0), [2, 0]);
+        assert_eq!(index.next[1], 1);
+    }
 
     #[test]
     fn slots_cleared_in_place_are_reused() {

@@ -195,24 +195,40 @@ pub struct HardwareEngine {
     pub pbdmas: Pbdmas,
 }
 #[derive(Clone, Copy)]
-pub(super) struct Chain {
-    pub(super) enumeration: Option<u32>,
-    pub(super) device_type: Option<u32>,
-    pub(super) data: Option<u32>,
+pub(crate) struct Chain {
+    pub(crate) enumeration: Option<u32>,
+    pub(crate) device_type: Option<u32>,
+    pub(crate) data: Option<u32>,
 }
 /// Splits the 64 device-info words into chains. A chain ends at the first valid
 /// word with bit 31 clear; table end inside a chain is one `IncompleteChain`.
-pub(super) struct Chains<'a> {
+pub(crate) struct Chains<'a> {
     words: &'a [u32; 64],
     index: usize,
     chain: Chain,
 }
 impl<'a> Chains<'a> {
-    pub(super) fn new(words: &'a [u32; 64]) -> Self {
+    pub(crate) fn new(words: &'a [u32; 64]) -> Self {
         Self {
             words,
             index: 0,
             chain: Chain::EMPTY,
+        }
+    }
+}
+impl Chain {
+    pub(crate) fn push(&mut self, raw: u32) -> Option<Self> {
+        match raw & 3 {
+            0 => return None,
+            1 => self.data = Some(raw),
+            2 => self.enumeration = Some(raw),
+            3 => self.device_type = Some((raw >> 2) & 0x1fffffff),
+            _ => unreachable!(),
+        }
+        if raw & 0x80000000 == 0 {
+            Some(core::mem::replace(self, Self::EMPTY))
+        } else {
+            None
         }
     }
 }
@@ -222,15 +238,8 @@ impl Iterator for Chains<'_> {
         while self.index < 64 {
             let raw = self.words[self.index];
             self.index += 1;
-            match raw & 3 {
-                0 => continue,
-                1 => self.chain.data = Some(raw),
-                2 => self.chain.enumeration = Some(raw),
-                3 => self.chain.device_type = Some((raw >> 2) & 0x1fffffff),
-                _ => unreachable!(),
-            }
-            if raw & 0x80000000 == 0 {
-                return Some(Ok(core::mem::replace(&mut self.chain, Chain::EMPTY)));
+            if let Some(chain) = self.chain.push(raw) {
+                return Some(Ok(chain));
             }
         }
         if self.chain.empty() {
@@ -242,12 +251,12 @@ impl Iterator for Chains<'_> {
     }
 }
 impl Chain {
-    const EMPTY: Self = Self {
+    pub(crate) const EMPTY: Self = Self {
         enumeration: None,
         device_type: None,
         data: None,
     };
-    fn empty(&self) -> bool {
+    pub(crate) fn empty(&self) -> bool {
         self.enumeration.is_none() && self.device_type.is_none() && self.data.is_none()
     }
 }
@@ -382,22 +391,22 @@ impl EngineRecord {
     };
     pub(super) fn from_hardware(engine: HardwareEngine) -> Self {
         let mut row = Self::EMPTY;
-        row.words[..11].copy_from_slice(&[
-            engine.descriptor,
-            u32::from(engine.fifo_tag),
-            engine.rm_type,
-            u32::from(engine.runlist),
-            u32::from(engine.mmu_fault_id),
-            engine.rc_mask,
-            u32::from(engine.reset_bit),
-            u32::from(engine.interrupt_bit),
-            engine.mc_index,
-            engine.device_type,
-            u32::from(engine.instance),
-        ]);
+        row.words[0] = engine.descriptor;
+        row.words[1] = u32::from(engine.fifo_tag);
+        row.words[2] = engine.rm_type;
+        row.words[3] = u32::from(engine.runlist);
+        row.words[4] = u32::from(engine.mmu_fault_id);
+        row.words[5] = engine.rc_mask;
+        row.words[6] = u32::from(engine.reset_bit);
+        row.words[7] = u32::from(engine.interrupt_bit);
+        row.words[8] = engine.mc_index;
+        row.words[9] = engine.device_type;
+        row.words[10] = u32::from(engine.instance);
         row.words[12] = 1;
-        row.words[16..18].copy_from_slice(&engine.pbdmas.ids);
-        row.words[18..20].copy_from_slice(&engine.pbdmas.fault_ids);
+        row.words[16] = engine.pbdmas.ids[0];
+        row.words[17] = engine.pbdmas.ids[1];
+        row.words[18] = engine.pbdmas.fault_ids[0];
+        row.words[19] = engine.pbdmas.fault_ids[1];
         row.words[20] = u32::from(engine.pbdmas.count);
         row.name = engine.name;
         row
@@ -409,14 +418,16 @@ impl EngineRecord {
             row.words[7] = staged.interrupt_bit;
             row.words[9] = staged.device_type;
             row.words[10] = staged.instance;
-            row.words[18..20].copy_from_slice(&staged.pbdma_fault_ids);
+            row.words[18] = staged.pbdma_fault_ids[0];
+            row.words[19] = staged.pbdma_fault_ids[1];
         }
         row.words[0] = 0x95a6f500;
         row.words[1] = u32::MAX;
         row.words[2] = 0x2d;
         row.words[3] = source.words[3];
         row.words[4] = u32::MAX;
-        row.words[16..18].copy_from_slice(&source.words[16..18]);
+        row.words[16] = source.words[16];
+        row.words[17] = source.words[17];
         row.words[20] = source.words[20];
         row.name = *b"SOFTWARE\0\0\0\0\0\0\0\0";
         row
@@ -427,22 +438,22 @@ impl EngineRecord {
             return Err(Error::Length);
         }
         let mut words = [0; 21];
-        for (word, bytes) in words.iter_mut().zip(bytes[..84].as_chunks::<4>().0) {
-            *word = u32::from_le_bytes(*bytes);
+        for (i, word) in words.iter_mut().enumerate() {
+            *word = crate::le::idx::u32(bytes, i * 4);
         }
         if words[20] > 2 {
             return Err(Error::PbdmaCount);
         }
         let mut name = [0; 16];
-        name.copy_from_slice(&bytes[84..]);
+        crate::le::idx::copy(&mut name, &bytes[84..]);
         Ok(Self { words, name })
     }
     pub fn to_bytes(&self) -> [u8; 100] {
         let mut bytes = [0; 100];
-        for (word, out) in self.words.iter().zip(bytes[..84].as_chunks_mut::<4>().0) {
-            *out = word.to_le_bytes();
+        for (i, &word) in self.words.iter().enumerate() {
+            crate::le::idx::put_u32(&mut bytes, i * 4, word);
         }
-        bytes[84..].copy_from_slice(&self.name);
+        crate::le::idx::copy(&mut bytes[84..], &self.name);
         bytes
     }
     pub fn descriptor(&self) -> u32 {

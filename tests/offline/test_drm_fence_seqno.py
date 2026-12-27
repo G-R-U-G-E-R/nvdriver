@@ -14,7 +14,7 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from test_drm_master_lifecycle import DRM_SOURCE, cc_cmd, extract_function  # noqa: E402
+from test_drm_master_lifecycle import DRM_SOURCE, cc_cmd, extract_function, run_probe  # noqa: E402
 
 STUBS = r"""
 #include <assert.h>
@@ -84,7 +84,7 @@ static void dma_fence_signal(struct dma_fence *f) { f->signaled = true; }
 /* Only the function of the kernel that is built for exists. */
 #ifdef NV_RS_HAVE_DMA_FENCE_INIT64
 static void dma_fence_init64(struct dma_fence *f, const struct dma_fence_ops *ops, spinlock_t *lock, u64 context,
-			     u64 seqno)
+	u64 seqno)
 {
 	(void)ops;
 	(void)lock;
@@ -92,7 +92,7 @@ static void dma_fence_init64(struct dma_fence *f, const struct dma_fence_ops *op
 }
 #else
 static void dma_fence_init(struct dma_fence *f, const struct dma_fence_ops *ops, spinlock_t *lock, u64 context,
-			   u64 seqno)
+	u64 seqno)
 {
 	(void)lock;
 	*f = (struct dma_fence){ .refs = 1, .seqno64 = ops->use_64bit_seqno, .context = context, .seqno = seqno };
@@ -105,13 +105,13 @@ static void nv_rs_fence_release(struct dma_fence *f) { (void)f; }
 static void nv_rs_fence_release_work(struct work_struct *w) { (void)w; }
 static void nv_rs_semsurf_timeout_work(struct work_struct *w) { (void)w; abort(); }
 static void nv_rs_prime_poll_work(struct work_struct *w) { (void)w; }
-static void nv_rs_semsurf_waiter_fired(void *ctx) { (void)ctx; }
+static void nv_rs_semsurf_waiter_fired(void *ctx, int err) { (void)ctx; (void)err; }
 static void *nv_rs_fence_wq = &nv_rs_fence_wq;
 static spinlock_t nv_rs_active_fences_lock;
 static struct list_head nv_rs_active_fences;
 
-static int register_waiter(struct nv_rs_kms_semsurf *ss, u64 index, u64 value, void (*fn)(void *), void *ctx,
-			   struct nv_rs_kms_semsurf_waiter **out)
+static int register_waiter(struct nv_rs_kms_semsurf *ss, u64 index, u64 value, void (*fn)(void *, int), void *ctx,
+	struct nv_rs_kms_semsurf_waiter **out)
 {
 	static struct nv_rs_kms_semsurf_waiter waiter;
 
@@ -206,7 +206,7 @@ class DrmFenceSeqnoTest(unittest.TestCase):
                 src.write_text(code, encoding="utf-8")
                 build = [*cc_cmd(), "-std=gnu11", "-Wall", "-Wextra", "-Werror", *define]
                 subprocess.run([*build, str(src), "-o", str(binary)], check=True, timeout=60)
-                subprocess.run([str(binary)], check=True, timeout=60)
+                run_probe(binary, f"drm_fence_seqno ({' '.join(define) or 'default'})", timeout=60)
 
 
 if __name__ == "__main__":

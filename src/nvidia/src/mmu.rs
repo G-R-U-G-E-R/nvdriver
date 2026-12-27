@@ -591,7 +591,17 @@ pub mod gv100_channel;
 
 #[path = "mmu/engine_discovery.rs"]
 pub mod engine_discovery;
+pub mod kepler_big_page;
+pub mod kepler_bus_aperture;
+pub mod kepler_dma_mapping;
 pub mod kepler_engine_table;
+pub mod kepler_fault_unit;
+pub mod kepler_fb_mask;
+pub mod kepler_ltc;
+pub mod kepler_ltc_methods;
+pub mod kepler_page_table;
+pub mod kepler_pte;
+pub mod kepler_tlb;
 
 #[path = "mmu/engine_cache.rs"]
 pub mod engine_cache;
@@ -640,3 +650,39 @@ pub mod arena_tables;
 pub mod pramin;
 pub mod v2_map;
 pub mod vram;
+
+/// Element-wise copy matching `copy_from_slice`'s equal-length contract without
+/// calling `copy_from_slice`.
+pub(crate) fn copy_slice<T: Copy>(dst: &mut [T], src: &[T]) {
+    assert_eq!(dst.len(), src.len());
+    for (slot, &value) in dst.iter_mut().zip(src) {
+        *slot = value;
+    }
+}
+
+/// Element-wise fill matching `slice::fill`'s contract without lowering to `memset`.
+pub(crate) fn fill_slice<T: Copy>(dst: &mut [T], value: T) {
+    for slot in dst {
+        // hygiene-allow: prevents LLVM from lowering element-wise slice fill to memset
+        *slot = core::hint::black_box(value);
+    }
+}
+
+#[cfg(test)]
+mod slice_helper_tests {
+    use super::fill_slice;
+
+    #[test]
+    fn fill_slice_updates_only_target_subslice() {
+        let mut flags = [true; 10];
+        fill_slice(&mut flags[2..7], false);
+        assert_eq!(
+            flags,
+            [true, true, false, false, false, false, false, true, true, true]
+        );
+
+        let mut opts = [Some(1u32), Some(2), Some(3), Some(4)];
+        fill_slice(&mut opts[1..3], None);
+        assert_eq!(opts, [Some(1), None, None, Some(4)]);
+    }
+}

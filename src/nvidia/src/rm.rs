@@ -250,7 +250,7 @@ impl<const N: usize, B: ResourceBackend> PerFileRm<N, B> {
             }
             self.objects[slot] = Some(object);
             if params.len() == 4 {
-                params.copy_from_slice(&root.to_le_bytes());
+                crate::le::idx::put_u32(params, 0, root);
             }
             return Ok(());
         }
@@ -398,7 +398,7 @@ impl<const N: usize, B: ResourceBackend> RmBackend for PerFileRm<N, B> {
             if p.len() != 12 {
                 return NvStatus::INVALID_ARGUMENT;
             }
-            let queried = u32::from_le_bytes(p[..4].try_into().unwrap());
+            let queried = crate::le::idx::u32(p, 0);
             let Some(target) = self.object(r.h_client, queried) else {
                 return NvStatus(0x57);
             };
@@ -411,14 +411,14 @@ impl<const N: usize, B: ResourceBackend> RmBackend for PerFileRm<N, B> {
             if p.len() != 16 {
                 return NvStatus::INVALID_ARGUMENT;
             }
-            let queried = u32::from_le_bytes(p[..4].try_into().unwrap());
-            let index = u32::from_le_bytes(p[4..8].try_into().unwrap());
+            let queried = crate::le::idx::u32(p, 0);
+            let index = crate::le::idx::u32(p, 4);
             let Some(target) = self.object(r.h_client, queried) else {
                 return NvStatus(0x57);
             };
             match index {
-                1 => p[8..12].copy_from_slice(&target.parent.to_le_bytes()),
-                2 => p[8..16].copy_from_slice(&u64::from(target.class).to_le_bytes()),
+                1 => crate::le::idx::put_u32(p, 8, target.parent),
+                2 => crate::le::idx::put_u64(p, 8, u64::from(target.class)),
                 _ => return NvStatus::INVALID_ARGUMENT,
             }
             return NvStatus::OK;

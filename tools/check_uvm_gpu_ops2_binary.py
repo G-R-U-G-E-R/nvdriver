@@ -29,8 +29,7 @@ def _require(condition, message=None):
     if not condition:
         raise AssertionError(message if message is not None else 'check failed')
 
-from unicorn import UC_HOOK_CODE
-from unicorn.x86_const import UC_X86_REG_RAX, UC_X86_REG_RSP
+from unicorn.x86_const import UC_X86_REG_RSP
 
 import check_rmapi_binary as R
 import check_uvm_gpu_ops_binary as S1
@@ -1364,8 +1363,8 @@ def channel_cases(world):
             E.wd(retained + offset, handle)
             if handle:
                 API.canned_handles.add(handle)
-        status = world.call("rm_gpu_ops_release_channel", retained, canned={},
-                            lock_fail=lock_fail)
+        world.call("rm_gpu_ops_release_channel", retained, canned={},
+                   lock_fail=lock_fail)
         run.op(f"release_channel 0 {count:x} {tsg:x} {share:x} {retainer:x}", 0)
 
     device, space = start("chan-release")

@@ -9,7 +9,8 @@ run_vfio_guest.py guests default to the guest's /usr/lib/x86_64-linux-gnu and /u
 and checks, against whichever driver owns the GPU:
 
   nvml_*      NVML identity/PCI/PCIe/memory/clocks/pstate/util/fan/thermal/power
-              telemetry plus SetPowerManagementLimit round trip (original restored)
+              telemetry plus SetPowerManagementLimit round trip (original restored;
+              opt-in via --allow-power-limit-test or GA10X_ALLOW_POWER_LIMIT_TEST=1)
   cuda_*      vec_add + FP64/INT32 + warp shuffle, pinned memory + multi-stream +
               events, stream-ordered alloc, managed memory + advise + prefetch,
               CUDA graph capture/replay/update, VMM, cross-process IPC (memory + event)
@@ -23,7 +24,8 @@ Prints GA10X_CORE_PARITY_PASS and exits 0 only if no non-optional check FAILs an
 requested lane ran: the power-limit opt-in (flag or GA10X_ALLOW_POWER_LIMIT_TEST=1) needs a power PASS.
 Suspend/resume lanes (pm_test, rtcwake, RAM staging) were removed from this suite and live on a separate branch.
 SKIP means a check did not run: the capability is absent (NOT_SUPPORTED, missing symbol) or
-an opt-in is off (the power-limit round trip needs GA10X_ALLOW_POWER_LIMIT_TEST=1). A SKIP is not a PASS.
+an opt-in is off (the power-limit round trip needs --allow-power-limit-test or
+GA10X_ALLOW_POWER_LIMIT_TEST=1). A SKIP is not a PASS.
 """
 import argparse
 import array
@@ -467,7 +469,7 @@ def check_streams_pinned(g):
         return f"{S} streams, event_ms={ms.value:.3f}"
     finally:
         cleanup_errors = []
-        for st in ([final] if final is not None else []) + streams:
+        for st in ([final] if final is not None and final.value else []) + streams:
             _cleanup_cuda(cleanup_errors, c, "cuStreamSynchronize", st)
             _cleanup_cuda(cleanup_errors, c, "cuStreamDestroy_v2", st)
         for ev in evs:
@@ -662,7 +664,7 @@ def check_graph(g):
         return note
     finally:
         errs = []
-        if st is not None:
+        if st is not None and st.value:
             _cleanup_cuda(errs, c, "cuStreamSynchronize", st)
         if ex is not None and ex.value:
             _cleanup_cuda(errs, c, "cuGraphExecDestroy", ex)
@@ -719,8 +721,13 @@ def check_vmm(g):
 
 
 def run_child(args, timeout=120):
-    return subprocess.run([sys.executable, os.path.abspath(__file__), "--child"] + args,
-                          capture_output=True, text=True, timeout=timeout)
+    return subprocess.run(
+        [sys.executable, os.path.abspath(__file__), "--child"] + args,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=timeout,
+    )
 
 
 def tail(cp):
@@ -985,10 +992,12 @@ def check_nvml_clocks_pstate_util(nv, st):
     else:
         missing.append("pstate")
     u = NvmlUtil()
-    nv.call("nvmlDeviceGetUtilizationRates", nv.h, ctypes.byref(u))
-    if u.gpu > 100 or u.memory > 100:
-        raise RuntimeError(f"utilization out of range gpu={u.gpu} mem={u.memory}")
-    parts.append(f"util gpu={u.gpu}% mem={u.memory}%")
+    if nv.opt("nvmlDeviceGetUtilizationRates", nv.h, ctypes.byref(u)):
+        if u.gpu > 100 or u.memory > 100:
+            raise RuntimeError(f"utilization out of range gpu={u.gpu} mem={u.memory}")
+        parts.append(f"util gpu={u.gpu}% mem={u.memory}%")
+    else:
+        missing.append("utilization")
     fan = nv.uint("nvmlDeviceGetFanSpeed", required=False)
     # nvmlDeviceGetFanSpeed is relative to the noise target and may exceed 100%.
     if fan == 0xFFFFFFFF:  # NVML_VALUE_NOT_AVAILABLE in an unsigned int
@@ -1173,6 +1182,8 @@ def check_hwmon(nv, st):
 class ProcView:
     """Yields a directory whose driver/nvidia tree shows the module's real procfs entries."""
 
+    MOUNT_TIMEOUT = 30
+
     def __enter__(self):
         self.mnt = None
         if os.path.isfile("/proc/driver/nvidia/version"):
@@ -1180,11 +1191,20 @@ class ProcView:
             return self
         self.mnt = tempfile.mkdtemp(prefix="procview.")
         try:
-            r = subprocess.run(["mount", "-t", "proc", "proc", self.mnt], capture_output=True, text=True)
-        except OSError as e:  # mount missing: __exit__ never runs after a failed __enter__
+            r = subprocess.run(
+                ["mount", "-t", "proc", "proc", self.mnt],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=self.MOUNT_TIMEOUT,
+            )
+        except (OSError, subprocess.TimeoutExpired) as e:  # mount missing/timed out: __exit__ never runs
             r = subprocess.CompletedProcess([], 127, "", str(e))
         if r.returncode:
-            os.rmdir(self.mnt)
+            try:
+                os.rmdir(self.mnt)
+            except OSError:
+                pass
             self.mnt = None
             raise RuntimeError(f"/proc/driver/nvidia missing and fresh proc mount failed: {r.stderr.strip()}")
         self.root = self.mnt
@@ -1193,8 +1213,14 @@ class ProcView:
     def __exit__(self, *exc):
         if self.mnt:
             try:
-                u = subprocess.run(["umount", self.mnt], capture_output=True, text=True)
-            except OSError as e:
+                u = subprocess.run(
+                    ["umount", self.mnt],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    timeout=self.MOUNT_TIMEOUT,
+                )
+            except (OSError, subprocess.TimeoutExpired) as e:
                 u = subprocess.CompletedProcess([], 127, "", str(e))
             if u.returncode:
                 # still mounted: do not rmdir under a live mount; always report it

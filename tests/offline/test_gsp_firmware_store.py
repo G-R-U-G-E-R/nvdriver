@@ -28,6 +28,7 @@ STORE_LOCK = Path("usr/lib/firmware/nvdriver/.install.lock")
 INCOMPLETE_MARKER = ".install-incomplete"
 REAL_FSTAT = os.fstat
 REAL_EUID = os.geteuid()
+SUBPROCESS_TIMEOUT = 60
 
 
 def install_and_report(source, destination, report, directory_fd):
@@ -99,7 +100,7 @@ class FirmwareStoreTests(unittest.TestCase):
         subprocess.run([
             os.environ.get("CC", "cc"), "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
             str(ROOT / "tests/firmware-store/request.c"), "-o", str(cls.loader),
-        ], check=True)
+        ], check=True, timeout=SUBPROCESS_TIMEOUT)
 
     def setUp(self):
         old_umask = os.umask(0o022)
@@ -144,7 +145,8 @@ class FirmwareStoreTests(unittest.TestCase):
 
     def request(self, name, error=0, private_error=0):
         output = subprocess.check_output(
-            [self.loader, self.firmware, name, str(error), str(private_error)], text=True)
+            [self.loader, self.firmware, name, str(error), str(private_error)],
+            text=True, timeout=SUBPROCESS_TIMEOUT)
         return tuple(map(int, output.split()))
 
     def test_stock_precedes_private_store_for_both_families_and_abis(self):
@@ -773,7 +775,7 @@ class FirmwareStoreTests(unittest.TestCase):
                 manifest_path.write_text(json.dumps(value))
                 result = subprocess.run(
                     [sys.executable, INSTALLER, "--destdir", self.dest, source],
-                    capture_output=True, text=True,
+                    capture_output=True, text=True, check=False, timeout=SUBPROCESS_TIMEOUT,
                 )
                 self.assertEqual(result.returncode, 2, result.stderr)
                 self.assertIn(diagnostic, result.stderr)
@@ -798,8 +800,10 @@ class FirmwareStoreTests(unittest.TestCase):
     def test_cli_reinstall_preserves_other_releases(self):
         first, second = self.archive("580.178.04"), self.archive("620.73.04")
         for sources in ([first, second], [first]):
-            result = subprocess.run([sys.executable, INSTALLER, "--destdir", self.dest, *sources],
-                                    capture_output=True, text=True)
+            result = subprocess.run(
+                [sys.executable, INSTALLER, "--destdir", self.dest, *sources],
+                capture_output=True, text=True, check=False, timeout=SUBPROCESS_TIMEOUT,
+            )
             self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.request("nvidia/620.73.04/gsp_ga10x.bin")[:3], (0, 1, 1))
 
@@ -812,12 +816,13 @@ class FirmwareStoreTests(unittest.TestCase):
         dropin.write_text(source)
         return dropin
 
-    def initramfs_result(self):
+    def initramfs_result(self, files_declaration="FILES=(/unrelated)"):
         return subprocess.run(
-            ["bash", "-c", 'FILES=(/unrelated); source "$1"; status=$?; '
+            ["bash", "-c", files_declaration + '; source "$1"; status=$?; '
              'printf "%s\\n" "${FILES[@]}"; exit "$status"',
              "bash", str(self.initramfs_dropin())],
-            env=dict(os.environ, KERNELVERSION="none"), capture_output=True, text=True, timeout=10,
+            env=dict(os.environ, KERNELVERSION="none"), capture_output=True, text=True,
+            check=False, timeout=10,
         )
 
     def initramfs_files(self):
@@ -827,6 +832,18 @@ class FirmwareStoreTests(unittest.TestCase):
 
     def test_initramfs_preserves_entries_without_private_store(self):
         self.assertEqual(self.initramfs_files(), ["/unrelated"])
+
+    def test_initramfs_preserves_exported_indexed_files(self):
+        image = str(self.write("nvdriver/580.178.04/gsp_ga10x.bin", b"image"))
+        (self.dest / STORE_LOCK).touch(mode=0o600)
+        for declaration, expected in (
+            ('declare -ax FILES=(/unrelated "/another file")', ["/unrelated", "/another file"]),
+            ('FILES="/unrelated /another"', ["/unrelated", "/another"]),
+        ):
+            with self.subTest(declaration=declaration):
+                result = self.initramfs_result(declaration)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.splitlines(), expected + [image])
 
     def test_initramfs_accepts_trusted_empty_store_after_first_install_stops(self):
         source = self.archive("580.178.04")

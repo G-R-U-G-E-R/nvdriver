@@ -683,12 +683,7 @@ fn prepare_image<'a, S: Services>(
 }
 
 pub(super) fn put(target: &mut [u8], offset: usize, value: u32) {
-    for (destination, source) in target[offset..offset + 4]
-        .iter_mut()
-        .zip(value.to_le_bytes())
-    {
-        *destination = core::hint::black_box(source);
-    }
+    crate::le::idx::put_u32_opaque(target, offset, value);
 }
 
 /// OBJACR+110, _nv016753rm on its CPU branch, for the one region: fills
@@ -882,12 +877,17 @@ pub(super) fn dmem<S: Services>(
     }
     flcn::wr(io, falcon, flcn::DMEMC, control)?;
     for word in source.as_chunks::<4>().0 {
-        flcn::wr(io, falcon, flcn::DMEMD, u32::from_le_bytes(*word))?;
+        flcn::wr(io, falcon, flcn::DMEMD, crate::le::idx::u32(word, 0))?;
         if checked && flcn::rd(io, falcon, flcn::DMEMC)? & 0xe000_0000 != 0 {
             return Ok(DMEM_FAULT);
         }
     }
     Ok(NvStatus::OK)
+}
+
+pub(super) fn put_u64(target: &mut [u8], offset: usize, value: u64) {
+    put(target, offset, value as u32);
+    put(target, offset + 4, (value >> 32) as u32);
 }
 
 /// OBJMC+198, _nv043581rm. Compared by execution only for a 0x80 value whose
@@ -1007,17 +1007,9 @@ fn launch<S: Services>(
         Ok(address) => address,
         Err(status) => return Ok(status),
     };
-    for (offset, value) in address.to_le_bytes().into_iter().enumerate() {
-        descriptor[0x24 + offset] = core::hint::black_box(value);
-    }
-    let mut data = [0u8; 8];
-    for (destination, source) in data.iter_mut().zip(&descriptor[0x40..0x48]) {
-        *destination = core::hint::black_box(*source);
-    }
-    let data = u64::from_le_bytes(data).wrapping_add(address);
-    for (offset, value) in data.to_le_bytes().into_iter().enumerate() {
-        descriptor[0x40 + offset] = core::hint::black_box(value);
-    }
+    put_u64(descriptor, 0x24, address);
+    let data = crate::le::idx::u64(descriptor, 0x40).wrapping_add(address);
+    put_u64(descriptor, 0x40, data);
     if space {
         bind(
             io,
@@ -1406,7 +1398,7 @@ pub const PMU_WAIT_CHECK_LINE: u32 = 0x101;
 
 /// `_nv028552rm(gpu, PMU Falcon)`: test the configured GV100 halt register.
 /// As in stock, only bit 4 counts: an all-ones word ends the PREOS wait. The release of the Devinit
-/// DMA uses `devinit_bringup::pmu_cpuctl_is_halted`, which refuses error words.
+/// DMA uses `flcn::cpuctl_is_halted`, which refuses error words.
 pub fn pmu_falcon_halted<I: RegisterIo>(io: &mut I) -> Result<bool, NvStatus> {
     Ok(io.read32(PMU_HALT_STATUS_REGISTER)? & PMU_HALT_STATUS_BIT != 0)
 }

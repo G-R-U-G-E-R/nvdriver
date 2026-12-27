@@ -75,9 +75,9 @@ def publish_at(dfd, name, result, verify=lambda: None):
             if not owned(name) or not owned(temp):
                 raise RuntimeError('summary staging or final inode changed')
             verify()
-        except BaseException:
+        except BaseException as exc:
             if not owned(name):
-                raise PublicationUncertain('final result identity changed; inspect existing artifacts')
+                raise PublicationUncertain('final result identity changed; inspect existing artifacts') from exc
             try:
                 os.unlink(name, dir_fd=dfd)
                 linked = False
@@ -188,7 +188,7 @@ def sweep(sizes, repeats, capture, on_record=None):
             phases = {p["name"]: p for p in e["phases"]}
             if set(phases) != {"h2d", "d2h", "d2d"} or len(e["phases"]) != 3:
                 raise ValueError("invalid phases")
-            for name, p in phases.items():
+            for _name, p in phases.items():
                 if p["bytes_per_copy"] != size or not p["samples"]:
                     raise ValueError("invalid sample size")
                 for sample in p["samples"]:

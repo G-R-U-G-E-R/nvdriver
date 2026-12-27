@@ -6,7 +6,7 @@ use crate::le::{get, idx, set};
 use super::gv100_pmu_tables::{contiguous_count, pmu_rom_offset};
 use super::pmu_pmgr::write_boardobjgrp_e32_header;
 use super::pmu_surface_size::GV100_SUPER_SURFACE_BYTES;
-use super::rom_bit::{self, BitClockPtrs, BitTokenId};
+use super::rom_bit::{self, BitClockPtrs};
 
 pub const UNIT_CLK: u8 = 0x0d;
 
@@ -154,10 +154,6 @@ pub struct ClkTables<'a> {
 impl<'a> ClkTables<'a> {
     /// Table pointers above the legacy image length (`base`) are adjusted by `expansion`.
     pub fn parse(rom: &'a [u8], bit: u32, base: u32, expansion: u32) -> Option<Self> {
-        if !rom_bit::is_valid_bit_header_at(rom, bit as usize) {
-            return None;
-        }
-        let token = rom_bit::find_bit_token(rom, bit, BitTokenId::Clock).ok()??;
         let BitClockPtrs::V2 {
             clocks_table_ptr,
             clock_programming_ptr,
@@ -165,7 +161,7 @@ impl<'a> ClkTables<'a> {
             adc_table_ptr,
             freq_controller_table_ptr,
             ..
-        } = rom_bit::parse_bit_clock_ptrs(rom, &token).ok()?
+        } = rom_bit::parse_last_bit_clock_v2_ptrs(rom, bit)?
         else {
             return None;
         };
@@ -300,6 +296,11 @@ impl<'a> ClkTables<'a> {
         Some(())
     }
 
+    /// The program that the VBIOS names for the GPC domain.
+    pub fn gpc_program(&self) -> usize {
+        usize::from(self.vf_programs[0])
+    }
+
     fn vf_program_ids(&self) -> Option<[u8; VF_PROGRAM_COUNT]> {
         let mut ids = [0; VF_PROGRAM_COUNT];
         let mut seen = 0u32;
@@ -416,7 +417,9 @@ impl<'a> ClkTables<'a> {
                     set::u16(entry, offset + 2, get::u16(bios, 1).unwrap() & 0x3fff);
                 }
             }
-            // The initial zero-fill covers Falcon-unread alignment pads.
+            // Zero-filled here; on captured GV100 starts, stock `_nv052695rm` copies in
+            // `_nv020771rm` (`0x1a87e2..0x1a87f4`) and `_nv020773rm` (`0x1abe43..0x1abe56`)
+            // differ at pad offsets `+0x0f`, `+0x63`, `+0x67`, and on some boards `+0x5f`.
         }
         let mut first = 0;
         for (i, &program) in self.vf_programs.iter().enumerate() {
@@ -587,4 +590,4 @@ fn hardware_id_mask(ids: impl Iterator<Item = u8>) -> u16 {
 
 #[cfg(test)]
 #[path = "pmu_clk_groups_tests.rs"]
-mod tests;
+pub(super) mod tests;

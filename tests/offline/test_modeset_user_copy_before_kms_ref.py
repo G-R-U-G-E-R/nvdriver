@@ -10,9 +10,16 @@ nv_rs_modeset_owner_lock and f->lock around that copy.
 
 from pathlib import Path
 import re
+import subprocess
+import sys
+import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
+if str(ROOT / "tests/vm") not in sys.path:
+    sys.path.insert(0, str(ROOT / "tests/vm"))
+from cc_helper import cc_cmd, run_probe  # noqa: E402
+
 MODESET_SOURCE = ROOT / "kernel-open/nvidia-modeset/nvidia_rs_modeset.c"
 
 
@@ -42,6 +49,97 @@ class UserCopyBeforeKmsRefTests(unittest.TestCase):
         body = function_body(self.source, "static long nv_rs_modeset_flip(")
         header = body.index("copy_from_user(fh_hdr,")
         self.assertLess(header, body.index("nv_rs_modeset_get_device_info("))
+
+    def test_flip_validates_all_heads_on_one_snapshot(self) -> None:
+        body = function_body(self.source, "static long nv_rs_modeset_flip(")
+        preamble = r"""
+#include <assert.h>
+#include <errno.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+typedef uint8_t u8;
+typedef uint32_t u32;
+typedef uint64_t u64;
+#define __user
+#define NV_RS_KMS_MAX_HEADS 4
+#define GFP_KERNEL 0
+#define BIT(n) (1UL << (n))
+struct nv_rs_modeset_file { int lock; };
+struct nv_rs_kms_ioctl_params { u64 address; u32 size; };
+struct nv_rs_kms_device_slot { u32 rm_device_id; };
+struct nv_rs_kms_device { bool disp_bar0, hw_channels_ready; struct { bool cpu_va; } core_pb; };
+static struct nv_rs_kms_device_slot slot;
+static struct nv_rs_kms_device kms = {true, true, {true}};
+static int refs, gets, locks, allocated, fail_alloc;
+static size_t readable;
+static u32 records[4][4488 / 4];
+#define mutex_lock(p) (++locks)
+#define mutex_unlock(p) (--locks)
+#define nv_rs_modeset_find_device_locked(f, h) (&slot)
+#define nv_rs_modeset_is_owner_locked(f, dev) true
+#define nv_rs_nvkms_perm_has(...) false
+#define nv_rs_nvkms_validate_flip_580(...) 0
+#define nv_rs_modeset_get_device_info(f, h, id, n, heads, dev) \
+    (++gets, ++refs, *(heads) = 3, *(dev) = &kms, true)
+#define kms_close_device(dev) (--refs)
+#define kvzalloc(n, flags) (fail_alloc ? NULL : (++allocated, calloc(1, n)))
+#define kvfree(ptr) do { --allocated; free(ptr); } while (0)
+static int copy_from_user(void *dst, const void *src, size_t size)
+{
+    assert(!refs && !locks);
+    if (src == records && size > readable)
+        return 1;
+    memcpy(dst, src, size);
+    return 0;
+}
+"""
+        cases = r"""
+static void check(u32 count, int commit, int expected)
+{
+    /* NvKmsFlipRequest, 580.178.04: pFlipHead at +8, count at +16. */
+    struct { u32 device, pad; u64 ptr; u32 count; u8 commit; u8 reserved[3]; } req =
+        {1, 0, (uintptr_t)records, count, commit, {0}};
+    struct nv_rs_kms_ioctl_params params = { (uintptr_t)&req, 3112 };
+    struct nv_rs_modeset_file f = {0};
+    assert(nv_rs_modeset_flip(&f, &params) == expected);
+    assert(!refs && !locks && !allocated);
+}
+int main(void)
+{
+    readable = sizeof(records);
+    records[0][1] = 2;
+    records[1][1] = 0;
+    records[2][1] = 1;
+    check(1, 0, 0);
+    check(3, 0, 0);
+    check(3, 1, -ENODEV);
+    records[2][1] = 2;
+    check(3, 0, -EINVAL);
+    check(3, 1, -EINVAL);
+    records[2][1] = 3;
+    check(3, 0, -EINVAL);
+    records[2][1] = UINT32_MAX;
+    check(3, 0, -EINVAL);
+    records[2][1] = 1;
+    records[1][0] = 1;
+    check(3, 0, -EINVAL);
+    records[1][0] = 0;
+    gets = 0;
+    readable = sizeof(records[0]) * 3 - 1;
+    check(3, 0, -EFAULT);
+    fail_alloc = 1;
+    check(1, 0, -ENOMEM);
+    assert(!gets);
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            probe = Path(tmp) / "flip"
+            subprocess.run([*cc_cmd(), "-Wall", "-Werror", "-x", "c", "-", "-o", str(probe)],
+                           input=preamble + body + cases, text=True, check=True)
+            run_probe(probe, "nvkms_flip_heads", cwd=tmp)
 
     def test_enable_vblank_sem_copies_the_handle_outside_the_modeset_locks(self) -> None:
         body = function_body(self.source, "static long nv_rs_modeset_enable_vblank_sem_control(")

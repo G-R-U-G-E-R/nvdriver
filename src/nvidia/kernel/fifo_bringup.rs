@@ -170,6 +170,151 @@ pub(crate) trait Between {
         records: &[EngineRecord],
         heap: &placement::InternalHeap<4>,
     );
+
+    /// Returns `true` when the nested level retained a live runtime whose
+    /// engine retirement was refused, so host FIFO unload must be deferred.
+    fn defer_fifo_unload(&self) -> bool {
+        false
+    }
+
+    /// Captures the deferred host FIFO unload state so deferred runtime recovery
+    /// can replay `fifo::load::unload` once IRQ quiescence and engine teardown succeed.
+    #[cfg(not(nv_rs_edu_guest))]
+    fn record_deferred_fifo_unload(&mut self, _unload: DeferredFifoUnload) {}
+}
+
+/// Host FIFO unload state preserved when RMAPI refuses engine retirement
+/// (e.g. IRQ quiescence fails), replayed once by `bar1_bringup::retire_engine_and_bar2`
+/// after engine retirement succeeds and before BAR2 unbind / BAR1 release.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) struct DeferredFifoUnload {
+    cache: Storage,
+    owners: Storage,
+    runlists: usize,
+    attached_915: bool,
+    flags: load::GpuFlags,
+    clock: clock_gating::Inputs,
+    wait_timeout_us: u32,
+    gpu_99f: bool,
+    words: providers::FeatureWords,
+    timer: delay::GpuState,
+    default_us: u32,
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+impl DeferredFifoUnload {
+    /// Replays `KernelFifo+208(0, 0)` + `fifo::load::unload` over `pci`.
+    #[inline(never)]
+    pub(crate) fn run_on_pci(&mut self, pci: *mut core::ffi::c_void) -> Result<(), i32> {
+        if pci.is_null() {
+            return Err(-19);
+        }
+        if crate::rmapi_engine::pci_is_removed(pci) {
+            return Ok(());
+        }
+        // SAFETY: `self.cache` was initialized and published as a valid `Cache` by `engine_table`.
+        let cache = unsafe { &*self.cache.pointer.cast::<Cache>().as_ptr() };
+        let records = cache
+            .published(cache.owner())
+            .map_err(|_| -5)?
+            .into_records();
+        // SAFETY: `self.owners` was initialized as `[Option<load::Owner>; MAX_RUNLISTS]` by `build_owners`.
+        let owners = unsafe {
+            &(&*self
+                .owners
+                .pointer
+                .cast::<[Option<load::Owner>; MAX_RUNLISTS]>()
+                .as_ptr())[..self.runlists]
+        };
+        let notes = Notes(pci);
+        let mut regs = PciFifoRegs(crate::rmapi_engine::PciCheckedIo(pci));
+        let mut io = FifoIo {
+            registers: &mut regs,
+            notes: Notes(pci),
+            words: self.words,
+            record: providers::FeatureRecord::default(),
+            timer: self.timer,
+            default_us: self.default_us,
+            deadline_ns: 0,
+            observed: Observed::new(),
+        };
+        let unloaded = run_unload(
+            &mut io,
+            &load::UnloadInputs {
+                records,
+                attached_915: self.attached_915,
+                gpu: self.flags,
+                clock: self.clock,
+                wait_timeout_us: self.wait_timeout_us,
+                flags: 0,
+                memory_manager_498: false,
+            },
+            owners,
+            &mut self.gpu_99f,
+        );
+        notes.note(NOTE_UNLOAD, status_code(unloaded));
+        if let Some(pending) = io.observed.unload_pending {
+            notes.note(NOTE_UNLOAD_PENDING, pending);
+        }
+        if io.observed.stop != 0 {
+            notes.note(NOTE_STOP, io.observed.stop);
+        }
+        if unloaded.is_err() {
+            let _ = RegisterIo::write32(&mut io, load::INTERRUPT_ENABLE, 0);
+            let _ = RegisterIo::write32(&mut io, 0x2528, 0);
+        }
+        notes.registers(io.registers, &AFTER_UNLOAD, NOTE_AFTER_UNLOAD);
+        match unloaded {
+            Ok(NvStatus::OK) => Ok(()),
+            _ if crate::rmapi_engine::pci_is_removed(pci) => Ok(()),
+            _ => Err(-5),
+        }
+    }
+}
+
+trait FifoRegisters: RegisterIo {
+    fn delay_us(&mut self, microseconds: u32) -> Result<(), NvStatus>;
+    fn bus_slot_220(&mut self) -> Result<ExecutedStatus, NvStatus>;
+}
+
+impl FifoRegisters for LockedGpuRegisters {
+    fn delay_us(&mut self, microseconds: u32) -> Result<(), NvStatus> {
+        mc_reset::Services::delay_us(&mut McReset(self), microseconds)
+    }
+    fn bus_slot_220(&mut self) -> Result<ExecutedStatus, NvStatus> {
+        mc_reset::Services::bus_slot_220(&mut McReset(self))
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+struct PciFifoRegs(crate::rmapi_engine::PciCheckedIo);
+
+#[cfg(not(nv_rs_edu_guest))]
+impl RegisterIo for PciFifoRegs {
+    fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+        self.0.read32(offset)
+    }
+    fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+        self.0.write32(offset, value)
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+impl FifoRegisters for PciFifoRegs {
+    fn delay_us(&mut self, microseconds: u32) -> Result<(), NvStatus> {
+        mc_reset::Services::delay_us(&mut McReset(&mut self.0), microseconds)
+    }
+    fn bus_slot_220(&mut self) -> Result<ExecutedStatus, NvStatus> {
+        mc_reset::Services::bus_slot_220(&mut McReset(&mut self.0))
+    }
+}
+
+#[cfg(all(test, not(nv_rs_edu_guest)))]
+pub(crate) fn test_pci_fifo_regs_services(
+    pci: *mut core::ffi::c_void,
+) -> (Result<(), NvStatus>, Result<ExecutedStatus, NvStatus>) {
+    let mut regs = PciFifoRegs(crate::rmapi_engine::PciCheckedIo(pci));
+    (regs.delay_us(1), regs.bus_slot_220())
 }
 
 /// What the retained software graph supplies.
@@ -196,6 +341,8 @@ struct Software {
 #[inline(never)]
 fn software(lease: &GpuLease, guard: &mut LockedGpuRegisters) -> Result<Software, i32> {
     let pci = guard.pci_token();
+    // SAFETY: caller holds `guard` (the GPU operation mutex) and the callback only reads
+    // retained software/registry views without re-acquiring the GPU operation mutex.
     unsafe {
         device_software::with(lease, guard, |mut view| {
             let default_us = view
@@ -203,13 +350,9 @@ fn software(lease: &GpuLease, guard: &mut LockedGpuRegisters) -> Result<Software
                 .map_err(|_| -95)?;
             let gpu = view.timeout_key();
             let mut software = view.parent.with_image(|image| {
-                let dword = |at: usize| {
-                    image
-                        .get(at..at + 4)
-                        .map(|bytes| u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
-                };
+                let dword = |at: usize| nv_rs_core::le::get::u32(image, at);
                 let byte = |at: usize| image.get(at).is_some_and(|value| *value != 0);
-                let word_918 = u16::from_le_bytes([image[0x918], image[0x919]]);
+                let word_918 = nv_rs_core::le::idx::u16(image, 0x918);
                 Software {
                     default_us,
                     gpu,
@@ -271,8 +414,21 @@ struct Observed {
     stop: u32,
 }
 
-struct FifoIo<'a> {
-    registers: &'a mut LockedGpuRegisters,
+impl Observed {
+    fn new() -> Self {
+        Self {
+            // hygiene-allow: black_box (prevent LLVM memset lowering for Option<u32> array in kernel object)
+            first: core::array::from_fn(|_| black_box(None)),
+            preempt_reads: 0,
+            preempt_pending: 0,
+            unload_pending: None,
+            stop: 0,
+        }
+    }
+}
+
+struct FifoIo<'a, R = LockedGpuRegisters> {
+    registers: &'a mut R,
     notes: Notes,
     words: providers::FeatureWords,
     record: providers::FeatureRecord,
@@ -281,14 +437,14 @@ struct FifoIo<'a> {
     deadline_ns: u64,
     observed: Observed,
 }
-impl FifoIo<'_> {
+impl<R> FifoIo<'_, R> {
     fn stop<T>(&mut self, reason: u32) -> Result<T, NvStatus> {
         self.observed.stop = reason;
         Err(NvStatus::NOT_SUPPORTED)
     }
 }
 
-impl RegisterIo for FifoIo<'_> {
+impl<R: RegisterIo> RegisterIo for FifoIo<'_, R> {
     fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
         let value = RegisterIo::read32(self.registers, offset)?;
         if let Some(index) = WATCHED.iter().position(|&watched| watched == offset) {
@@ -338,9 +494,9 @@ impl delay::Io for ZeroDelay<'_> {
     }
 }
 
-impl mc_reset::Services for FifoIo<'_> {
+impl<R: FifoRegisters> mc_reset::Services for FifoIo<'_, R> {
     fn delay_us(&mut self, microseconds: u32) -> Result<(), NvStatus> {
-        mc_reset::Services::delay_us(&mut McReset(self.registers), microseconds)
+        self.registers.delay_us(microseconds)
     }
     /// Asked only for a listed copy engine; the load lists engine 4 alone.
     fn fifo_engine_reset_bit(
@@ -364,7 +520,7 @@ impl mc_reset::Services for FifoIo<'_> {
     }
     /// As at level 3: _nv018640rm on the bus object its constructor leaves.
     fn bus_slot_220(&mut self) -> Result<ExecutedStatus, NvStatus> {
-        mc_reset::Services::bus_slot_220(&mut McReset(self.registers))
+        self.registers.bus_slot_220()
     }
     fn log_status(
         &mut self,
@@ -381,7 +537,7 @@ impl mc_reset::Services for FifoIo<'_> {
     }
 }
 
-impl clock_gating::Services for FifoIo<'_> {
+impl<R: RegisterIo> clock_gating::Services for FifoIo<'_, R> {
     /// _nv031034rm on the registry words (reports/
     /// gpu-clock-gating-providers-validation.json, item 1).
     fn feature_state(&mut self, feature: u32, descriptor: u32) -> Result<u32, NvStatus> {
@@ -432,7 +588,7 @@ impl clock_gating::Services for FifoIo<'_> {
     }
 }
 
-impl lpwr::Services for FifoIo<'_> {
+impl<R: RegisterIo> lpwr::Services for FifoIo<'_, R> {
     /// Lpwr+271 is set by the GV100 property initializer (reports/
     /// gv100-engine-hal-bindings.json). The engine mask at +e0 of the +11c0
     /// child is taken as zero: no LPWR engine exists in this graph, and the
@@ -459,7 +615,7 @@ impl lpwr::Services for FifoIo<'_> {
     }
 }
 
-impl load::Services for FifoIo<'_> {
+impl<R: FifoRegisters> load::Services for FifoIo<'_, R> {
     /// As at levels 4 and 5: the interval on the Linux monotonic clock,
     /// without the thread-state timeout and the flags of _nv059509rm.
     fn timeout_start(&mut self, microseconds: u32) -> Result<(), NvStatus> {
@@ -534,9 +690,9 @@ fn engine_table<'a>(
     if !storage.aligned_for::<Cache>() || !topology.aligned_for::<Topology>() {
         return None;
     }
-    // Both allocations are exclusively owned, large enough and live for 'a.
-    // The allocator's zeroes are a valid topology and a valid empty cache
-    // (the contract stated at `EngineCache`).
+    // SAFETY: `storage` and `topology` are distinct, exclusively owned zeroed allocations sized
+    // for `Cache` and `Topology` and aligned (checked above) for lifetime `'a`; all-zeroes is a
+    // valid `Topology` and empty `EngineCache`.
     let (cache, scratch) = unsafe {
         (
             &mut *storage.pointer.cast::<Cache>().as_ptr(),
@@ -566,8 +722,9 @@ fn build_owners(
     for owner in owners.iter_mut() {
         owner.write(None);
     }
-    // Initialized by the loop above.
     let owners =
+        // SAFETY: every element of `owners` (`[MaybeUninit<Option<load::Owner>>; MAX_RUNLISTS]`)
+        // was initialized to `None` in the loop above, and `MaybeUninit<T>` is `#[repr(transparent)]`.
         unsafe { &mut *(owners as *mut Owners as *mut [Option<load::Owner>; MAX_RUNLISTS]) };
     let engines = hardware_engine_count(records).map_err(|_| MISSING_ENGINE_TABLE)?;
     let mut runlists = 0;
@@ -632,16 +789,16 @@ pub(crate) fn run(
 
 /// The core calls on their own frames.
 #[inline(never)]
-fn run_load(
-    io: &mut FifoIo<'_>,
+fn run_load<R: FifoRegisters>(
+    io: &mut FifoIo<'_, R>,
     inputs: &load::Inputs<'_>,
     state: &mut load::State<'_>,
 ) -> Result<NvStatus, NvStatus> {
     load::load(io, inputs, state)
 }
 #[inline(never)]
-fn run_unload(
-    io: &mut FifoIo<'_>,
+fn run_unload<R: FifoRegisters>(
+    io: &mut FifoIo<'_, R>,
     inputs: &load::UnloadInputs<'_>,
     owners: &[Option<load::Owner>],
     gpu_99f: &mut bool,
@@ -681,9 +838,10 @@ fn level(
     }
     let cache = Storage::zeroed(core::mem::size_of::<Cache>());
     let topology = Storage::zeroed(core::mem::size_of::<Topology>());
-    let owners = Storage::zeroed(core::mem::size_of::<Owners>())
+    let owners_storage = Storage::zeroed(core::mem::size_of::<Owners>())
         .filter(|storage| storage.aligned_for::<Owners>());
-    let (Some(cache), Some(topology), Some(owners)) = (cache, topology, owners) else {
+    let (Some(cache), Some(topology), Some(owners_storage)) = (cache, topology, owners_storage)
+    else {
         notes.note(NOTE_MISSING, MISSING_STORAGE);
         notes.note(NOTE_STAGE, STAGE_REFUSED);
         return Err(-12);
@@ -709,9 +867,10 @@ fn level(
         notes.note(NOTE_STAGE, STAGE_REFUSED);
         return Err(-95);
     };
-    // Exclusively owned, large enough and aligned (checked above) until the
-    // end of this function; `build_owners` writes every element.
-    let owners = unsafe { &mut *owners.pointer.cast::<Owners>().as_ptr() };
+    // SAFETY: `owners_storage` is an exclusively owned allocation sized and aligned for `Owners`
+    // (checked above) that lives until moved into `DeferredFifoUnload` or dropped at function end;
+    // `MaybeUninit` elements require no prior initialization and `build_owners` initializes every element.
+    let owners = unsafe { &mut *owners_storage.pointer.cast::<Owners>().as_ptr() };
     let runlists = match build_owners(records, &mut heap, channels, owners, notes) {
         Ok(runlists) => runlists,
         Err(input) => {
@@ -720,8 +879,9 @@ fn level(
             return Err(-95);
         }
     };
-    // `build_owners` initialized every element.
     let owners =
+        // SAFETY: `build_owners` succeeded and initialized every `MaybeUninit` element of `owners`
+        // before returning, and `MaybeUninit<T>` is `#[repr(transparent)]`.
         unsafe { &mut *(owners as *mut Owners as *mut [Option<load::Owner>; MAX_RUNLISTS]) };
     let engines = records.len().saturating_sub(1);
     notes.note(
@@ -785,13 +945,7 @@ fn level(
         timer: software.timer,
         default_us: software.default_us,
         deadline_ns: 0,
-        observed: Observed {
-            first: core::array::from_fn(|_| black_box(None)),
-            preempt_reads: 0,
-            preempt_pending: 0,
-            unload_pending: None,
-            stop: 0,
-        },
+        observed: Observed::new(),
     };
     let started = crate::clock::LinuxClock.monotonic_ns();
     let outcome = run_load(&mut io, &inputs, &mut state);
@@ -820,8 +974,46 @@ fn level(
         notes.note(NOTE_USERD_BASE, status_code(written));
     }
     notes.registers(io.registers, &READBACK, NOTE_READBACK);
-    if let (Some(between), Ok(NvStatus::OK)) = (between, outcome) {
-        between.run(io.registers, records, &heap);
+    let mut defer_unload = false;
+    let mut between = between;
+    if let (Some(between_ref), Ok(NvStatus::OK)) = (between.as_deref_mut(), outcome) {
+        between_ref.run(io.registers, records, &heap);
+        defer_unload = between_ref.defer_fifo_unload();
+    }
+    if defer_unload {
+        // RMAPI refused engine retirement (for example IRQ quiescence failed):
+        // keep host FIFO loaded while retained channels/runlists remain live, and
+        // hand ownership of the unload inputs to the deferred runtime hold so
+        // recovery replays host FIFO unload once engine retirement succeeds.
+        #[cfg(not(nv_rs_edu_guest))]
+        {
+            let gpu_99f = state.gpu_99f;
+            drop(state);
+            drop(inputs);
+            drop(io);
+            let deferred = DeferredFifoUnload {
+                cache,
+                owners: owners_storage,
+                runlists,
+                attached_915: software.attached_915,
+                flags: software.flags,
+                clock,
+                wait_timeout_us: config.wait_timeout_us,
+                gpu_99f,
+                words: overrides.words,
+                timer: software.timer,
+                default_us: software.default_us,
+            };
+            if let Some(between_ref) = between {
+                between_ref.record_deferred_fifo_unload(deferred);
+            }
+        }
+        notes.note(
+            NOTE_UNLOAD,
+            status_code(Err(nv_rs_core::rmapi::status::BUSY_RETRY)),
+        );
+        notes.note(NOTE_STAGE, STAGE_FAILED);
+        return Err(-16);
     }
 
     // What the original's teardown of the early load runs (_nv028321rm):

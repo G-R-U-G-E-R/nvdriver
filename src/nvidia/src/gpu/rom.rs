@@ -212,7 +212,7 @@ impl PromSelection {
     ) -> Result<(), NvStatus> {
         for (index, chunk) in destination.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             let value = io.read32(PROM_BASE + offset + (index as u32) * 4)?;
-            chunk.copy_from_slice(&value.to_le_bytes());
+            crate::le::idx::put_u32(chunk, 0, value);
         }
         Ok(())
     }
