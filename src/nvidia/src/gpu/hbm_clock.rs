@@ -3472,6 +3472,7 @@ pub(crate) mod tests {
         raw_gr: u32,
         raw_combined: u32,
         raw_fb: u32,
+        fb_after_start: u32,
         boot0: u32,
         coeff: [u32; FBPA_COUNT],
         cfg: [u32; FBPA_COUNT],
@@ -3495,6 +3496,7 @@ pub(crate) mod tests {
                 raw_gr: 0,
                 raw_combined: 0,
                 raw_fb: 0,
+                fb_after_start: 0,
                 boot0: BOOT0_GV100,
                 coeff: [c; FBPA_COUNT],
                 cfg: [CFG_PLL_LOCK; FBPA_COUNT],
@@ -3527,7 +3529,7 @@ pub(crate) mod tests {
                 0x10_a528 => return Ok(self.raw_combined),
                 0x10_a544 => return Ok(self.mask4),
                 0x10_a54c => return Ok(self.ctrl4),
-                0x10_a548 if self.ctrl4 == 2 => return Ok(self.raw_fb),
+                0x10_a548 => return Ok(self.raw_fb),
                 _ => {}
             }
             if is_forbidden_read(offset) {
@@ -3565,9 +3567,13 @@ pub(crate) mod tests {
                 0x10_a548 => {
                     assert_eq!(value, 0x8000_0000);
                     self.resets += 1;
-                    if self.ctrl4 == 0 {
-                        self.raw_fb = 0;
-                    }
+                    // Inject traffic only after the active window's reset.
+                    // Stopping the slot leaves its last count readable.
+                    self.raw_fb = if self.ctrl4 == 2 {
+                        core::mem::take(&mut self.fb_after_start)
+                    } else {
+                        0
+                    };
                 }
                 _ => self.writes += 1,
             }
@@ -3825,6 +3831,27 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn sxm2_stopped_slot_keeps_its_count_until_cleanup_resets_it() {
+        use crate::gpu::pmu_pmgr::{IdleLease, Sxm2IdleWindow};
+        let mut gpu = MockGv100::new(65);
+        let mut lease = IdleLease::Free;
+        gpu.fb_after_start = 26166;
+        let mut window = Sxm2IdleWindow::begin(&mut gpu, &mut lease).unwrap();
+        assert_eq!(window.busy(&mut gpu), Some(2));
+        gpu.fail_after = Some((0x10_a54c, 0));
+        assert!(Sxm2IdleWindow::release(&mut gpu, &mut lease).is_none());
+        assert_eq!(gpu.ctrl4, 0);
+        assert_eq!(gpu.read32(0x10_a548), Ok(26166));
+        Sxm2IdleWindow::release(&mut gpu, &mut lease).unwrap();
+        assert_eq!(gpu.read32(0x10_a548), Ok(0));
+        assert_eq!(gpu.resets, 2);
+        assert_eq!(Sxm2IdleWindow::free(&mut gpu), Some(true));
+        gpu.raw_fb = 1;
+        assert_eq!(Sxm2IdleWindow::free(&mut gpu), Some(false));
+        assert_eq!(gpu.resets, 2);
+    }
+
+    #[test]
     fn sxm2_rollback_cannot_reuse_target_reference_progress() {
         use crate::gpu::pmu_pmgr::{IdleLease, Sxm2IdleWindow};
         let mut gpu = MockGv100::new(65);
@@ -3863,12 +3890,13 @@ pub(crate) mod tests {
             let mut gpu = MockGv100::new(65);
             gpu.mask4 = mask;
             gpu.raw_gr = gr;
-            gpu.raw_fb = fb;
+            gpu.fb_after_start = fb;
             let mut mem = Sxm2Memory::survey(&mut gpu, &Sxm2Boot::new()).unwrap();
             let high = mem.factory().unwrap().with_ndiv(74);
             assert!(mem.change(&mut gpu, high, |_, _| true, |_| {}).is_none());
             assert_eq!(mem.busy_mask(), reason);
             assert_eq!((gpu.writes, gpu.mask4, gpu.ctrl4), (0, mask, 0));
+            assert_eq!(gpu.raw_fb, 0);
         }
     }
 
@@ -3878,11 +3906,11 @@ pub(crate) mod tests {
             let mut gpu = MockGv100::new(65);
             let mut mem = Sxm2Memory::survey(&mut gpu, &Sxm2Boot::new()).unwrap();
             let high = mem.factory().unwrap().with_ndiv(74);
-            gpu.raw_fb = raw;
+            gpu.fb_after_start = raw;
             assert!(mem.change(&mut gpu, high, |_, _| true, |_| {}).is_none());
             assert_eq!(mem.busy_before_raise(), raw == 1);
             assert_eq!((gpu.mask4, gpu.ctrl4), (0, 0));
-            gpu.raw_fb = 0;
+            assert_eq!(gpu.raw_fb, 0);
             assert!(mem.change(&mut gpu, high, |_, _| true, |_| {}).is_none());
             assert_eq!(gpu.writes, 0);
         }
@@ -3980,11 +4008,11 @@ pub(crate) mod tests {
         assert!(mem.change(&mut gpu, base, |_, _| false, |_| {}).is_none());
         assert!(mem.restore_due());
         assert_eq!(gpu.writes, 1);
-        gpu.raw_fb = 1;
+        gpu.fb_after_start = 1;
         assert!(mem.change(&mut gpu, base, |_, _| true, |_| {}).is_none());
         assert!(mem.restore_due());
         assert_eq!((gpu.writes, gpu.mask4, gpu.ctrl4), (1, 0, 0));
-        gpu.raw_fb = 0;
+        assert_eq!(gpu.raw_fb, 0);
         mem.change(&mut gpu, base, |_, _| true, |_| {}).unwrap();
         assert!(!mem.restore_due());
         assert!(mem.change(&mut gpu, high, |_, _| true, |_| {}).is_none());

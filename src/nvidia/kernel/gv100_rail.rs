@@ -241,13 +241,14 @@ fn change_memory(io: &mut PmuIo<'_, '_>, transport: &mut pmu_fbq::Transport, pro
         // Finish BAR2 traffic before measuring the strict GR/FB idle window.
         // The exclusive transport cannot publish another VF request here.
         None
-    } else if let (false, status, fault) = drain_pg503(io.registers).or_else(|| {
-        // Lost bus: retain the pause and forbid even a subsequent cleanup write.
+    } else if let (false, status) = drain_pg503(io.registers).or_else(|| {
+        // SD-192: a failed PGRAPH read (including PRI) retains the pause
+        // and prevents even a subsequent cleanup write by this worker.
         field!(io, rail_live).as_mut()?.contact_lost = true;
         None
     })? {
         io.parts.notes.note(0x5050_6038, status);
-        (generation.is_some() && !fault).then_some(())
+        generation.is_some().then_some(())
     } else if rpc::ready(transport, io) {
         program_memory(io, promotion.map(|p| p.1), activity)
     } else {
@@ -421,8 +422,11 @@ fn watch_memory(io: &mut PmuIo<'_, '_>, force: bool) -> Option<()> {
     report_factory(io)
 }
 
-fn drain_pg503(regs: &mut LockedGpuRegisters) -> Option<(bool, u32, bool)> {
-    drain_hbm_work(regs, 500, |regs| { pmu_pmgr::reset_hw_idle_counters(regs); })
+fn drain_pg503(regs: &mut LockedGpuRegisters) -> Option<(bool, u32)> {
+    let (quiet, status, fault) = drain_hbm_work(regs, 500, |regs| {
+        pmu_pmgr::reset_hw_idle_counters(regs);
+    })?;
+    (!fault).then_some((quiet, status))
 }
 
 /// Called under RM admission only after positive factory readback.
