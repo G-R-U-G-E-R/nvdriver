@@ -280,7 +280,7 @@ pub fn build_ptes(
         for (index, address) in addresses[..chunk].iter().enumerate() {
             let entry = &mut out[(done as usize + index) * entry_size..][..entry_size];
             crate::le::idx::zero(entry);
-            entry[..8].copy_from_slice(&(template | (address >> 12) << 8).to_le_bytes());
+            crate::le::idx::put_u64(entry, 0, template | (address >> 12) << 8);
         }
         done += chunk as u64;
     }
@@ -384,8 +384,8 @@ fn fill_memory_info(
     view: &MemoryView,
     out: &mut MemoryInfo,
 ) -> Result<NvStatus, Unavailable> {
-    out.0[info::PAGE_SIZE..info::PAGE_SIZE + 8].copy_from_slice(&view.page_size.to_le_bytes());
-    out.0[info::SIZE..info::SIZE + 8].copy_from_slice(&view.size.to_le_bytes());
+    crate::le::idx::put_u64(&mut out.0, info::PAGE_SIZE, view.page_size);
+    crate::le::idx::put_u64(&mut out.0, info::SIZE, view.size);
     out.0[info::CONTIGUOUS] = u8::from(view.contiguous);
     out.0[info::EGM] = u8::from(view.egm);
     #[cfg(nv_rs_uvm_abi_620)]
@@ -396,16 +396,15 @@ fn fill_memory_info(
         // The first address, encoded for the aperture (no change without a fabric).
         let mut address = [0u64; 1];
         memory.page_addresses(view.descriptor, 0, 0, &mut address)?;
-        out.0[info::PHYSICAL_ADDRESS..info::PHYSICAL_ADDRESS + 8]
-            .copy_from_slice(&address[0].to_le_bytes());
+        crate::le::idx::put_u64(&mut out.0, info::PHYSICAL_ADDRESS, address[0]);
     }
-    out.0[info::KIND..info::KIND + 4].copy_from_slice(&view.pte_kind.to_le_bytes());
+    crate::le::idx::put_u32(&mut out.0, info::KIND, view.pte_kind);
     out.0[info::SYSMEM] = u8::from(view.space == MemorySpace::System);
     out.0[info::DEVICE_DESCENDANT] = u8::from(view.device_descendant);
     if view.device_descendant {
         // fillMIGGiUUID fails without MIG; then the GPU's own UUID is reported.
         match memory.gpu_uuid(view.descriptor)? {
-            Ok(uuid) => out.0[info::UUID..info::UUID + 16].copy_from_slice(&uuid),
+            Ok(uuid) => crate::le::idx::copy(&mut out.0[info::UUID..info::UUID + 16], &uuid),
             Err(result) => return Ok(result),
         }
     }

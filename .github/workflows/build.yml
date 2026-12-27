@@ -22,9 +22,10 @@ permissions:
   contents: read
 
 concurrency:
-  # A newer push to the same PR supersedes its run. Every other run gets its own
-  # group (keyed by the commit), so no master run can ever replace another.
-  group: build-gate-${{ (github.event_name == 'workflow_dispatch' && github.run_id) || (github.event_name == 'pull_request' && github.ref || github.sha) }}
+  # One group per PR and one for master. A newer push to a PR cancels its run.
+  # On master the started run finishes and only the newest waiting one is kept,
+  # so frequent merges neither queue stale commits nor cancel every result.
+  group: build-gate-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:

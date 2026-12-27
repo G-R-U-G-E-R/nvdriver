@@ -172,7 +172,6 @@ def leaf(name):
         full = [emu.reg_read(register) for register in (
             UC_X86_REG_RDI, UC_X86_REG_RSI, UC_X86_REG_RDX, UC_X86_REG_RCX, UC_X86_REG_R8,
             UC_X86_REG_R9)]
-        low = [value & 0xffffffff for value in full]
         value = 0
         if name in ("_nv047869rm", "_nv047868rm", "_nv046745rm", "_nv046747rm"):
             case["diagnostics"] += 1

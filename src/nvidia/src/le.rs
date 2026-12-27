@@ -33,28 +33,28 @@ pub(crate) fn u64(bytes: &[u8], offset: usize) -> u64 {
 
 /// Bounds-checked little-endian reads for decoders that reject a short buffer:
 /// `None` when the value does not lie wholly inside `bytes`.
-pub(crate) mod get {
+pub mod get {
     /// The `N` bytes at `off`.
     #[inline]
-    pub(crate) fn array<const N: usize>(bytes: &[u8], off: usize) -> Option<[u8; N]> {
+    pub fn array<const N: usize>(bytes: &[u8], off: usize) -> Option<[u8; N]> {
         bytes.get(off..)?.first_chunk().copied()
     }
 
     /// Read a `u16` at `off`.
     #[inline]
-    pub(crate) fn u16(bytes: &[u8], off: usize) -> Option<u16> {
+    pub fn u16(bytes: &[u8], off: usize) -> Option<u16> {
         array(bytes, off).map(u16::from_le_bytes)
     }
 
     /// Read a `u32` at `off`.
     #[inline]
-    pub(crate) fn u32(bytes: &[u8], off: usize) -> Option<u32> {
+    pub fn u32(bytes: &[u8], off: usize) -> Option<u32> {
         array(bytes, off).map(u32::from_le_bytes)
     }
 
     /// Read a `u64` at `off`.
     #[inline]
-    pub(crate) fn u64(bytes: &[u8], off: usize) -> Option<u64> {
+    pub fn u64(bytes: &[u8], off: usize) -> Option<u64> {
         array(bytes, off).map(u64::from_le_bytes)
     }
 }
@@ -220,19 +220,27 @@ pub mod idx {
         }
     }
 
-    /// Zero every byte of `dst`, 8 at a time. The zero word comes from `black_box`, so the loop
-    /// never becomes a `memset` call; a loop of equal bytes would, so each byte of the tail has its
-    /// own. Not inlined, like [`copy`].
+    /// Fill every byte of `dst` with `value`, 8 at a time. The fill word comes from `black_box`,
+    /// so the loop never becomes a `memset` call; a loop of equal bytes would, so each byte of
+    /// the tail has its own. Not inlined, like [`copy`].
     #[inline(never)]
-    pub fn zero(dst: &mut [u8]) {
-        let zero = core::hint::black_box(0u64).to_ne_bytes();
+    pub fn fill(dst: &mut [u8], value: u8) {
+        // hygiene-allow: prevents LLVM from lowering le::idx::fill word loop to memset
+        let word = core::hint::black_box(u64::from_ne_bytes([value; 8])).to_ne_bytes();
         let (words, tail) = dst.as_chunks_mut::<8>();
-        for word in words {
-            *word = zero;
+        for chunk in words {
+            *chunk = word;
         }
         for byte in tail {
-            *byte = core::hint::black_box(0);
+            // hygiene-allow: prevents LLVM from lowering le::idx::fill tail loop to memset
+            *byte = core::hint::black_box(value);
         }
+    }
+
+    /// Zero every byte of `dst` via [`fill`], never lowering to `memset`.
+    #[inline]
+    pub fn zero(dst: &mut [u8]) {
+        fill(dst, 0);
     }
 }
 
@@ -268,6 +276,27 @@ mod tests {
                         src[i]
                     };
                     assert_eq!(byte, want, "zero of {len} at {to}, byte {i}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fill_writes_every_byte_in_range_and_no_other() {
+        let base: [u8; 64] = core::array::from_fn(|i| i as u8 + 1);
+        for value in [0x00u8, 0x5a, 0xff] {
+            for len in 0..=40 {
+                for to in [0, 1, 3, 7, 8] {
+                    let mut dst = base;
+                    idx::fill(&mut dst[to..to + len], value);
+                    for (i, &byte) in dst.iter().enumerate() {
+                        let want = if (to..to + len).contains(&i) {
+                            value
+                        } else {
+                            base[i]
+                        };
+                        assert_eq!(byte, want, "fill {value:#x} of {len} at {to}, byte {i}");
+                    }
                 }
             }
         }

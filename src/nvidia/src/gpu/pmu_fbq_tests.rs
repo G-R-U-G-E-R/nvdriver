@@ -47,6 +47,10 @@ struct Model {
     published_lpq: Vec<(u8, u8, u8)>,
     /// Optional inspection of an LPQ element before a reply can overwrite it.
     inspect_lpq_post: Option<fn(&[u8])>,
+    /// One-shot `(register, result)` overrides consumed in order on matching `read32` calls.
+    read_overrides: std::collections::VecDeque<(u32, Result<u32, NvStatus>)>,
+    /// One-shot failure of the next `MSGQ_TAIL` store; no store is issued.
+    fail_tail_write: bool,
 }
 
 impl Model {
@@ -73,6 +77,8 @@ impl Model {
             fail_init_done: None,
             published_lpq: Vec::new(),
             inspect_lpq_post: None,
+            read_overrides: std::collections::VecDeque::new(),
+            fail_tail_write: false,
         }
     }
 
@@ -149,6 +155,17 @@ impl Io for Model {
         {
             return Err(NvStatus(0x999));
         }
+        if self
+            .read_overrides
+            .front()
+            .is_some_and(|&(reg, _)| reg == offset)
+        {
+            let (_, result) = self.read_overrides.pop_front().unwrap();
+            if let Ok(value) = result {
+                self.trace.push(format!("r:{offset:x}:{value:x}"));
+            }
+            return result;
+        }
         let value = *self
             .registers
             .get(&offset)
@@ -165,6 +182,9 @@ impl Io for Model {
             }
             self.published_lpq
                 .push((elem[0x15], elem[0x16], elem[0x24]));
+        }
+        if offset == MSGQ_TAIL && core::mem::take(&mut self.fail_tail_write) {
+            return Err(NvStatus(0x999));
         }
         self.trace.push(format!("w:{offset:x}:{value:x}"));
         self.registers.insert(offset, value);
@@ -404,6 +424,14 @@ fn perf_fixture() -> (Model, Transport, [u8; PERF_BYTES]) {
 }
 
 impl crate::gpu::gv100_sxm2::rpc::Board for Model {
+    fn memory_budget(&mut self, request: u32, mw: u32, celsius: Option<u8>) -> (u32, bool) {
+        let sim = self.rail_replay.as_mut().unwrap();
+        assert_eq!(mw, crate::le::idx::u32(&sim.monitor, 28));
+        sim.published = celsius;
+        let limit = sim.thermal.tick(request, Some(mw), celsius);
+        (limit, sim.thermal.permits_memory_raise(celsius))
+    }
+
     fn owns_clocks(&self) -> bool {
         self.rail_board.is_some()
     }
@@ -458,6 +486,9 @@ impl crate::gpu::gv100_sxm2::rpc::Board for Model {
 // Test-only scripted PMU. These are stored stock *inputs* to the host
 // state machine, including status independent of the last SET image.
 struct RailReplay {
+    thermal: crate::gpu::thermal_power::ThermalPowerLimit,
+    stacks: [u32; 4],
+    published: Option<u8>,
     advance: bool,
     target: u8,
     busy: bool,
@@ -505,6 +536,18 @@ impl Model {
         let class = self.surface[at + 16];
         let get = self.surface[at + 17];
         let (base, src) = match (unit, func, class, get) {
+            (20, 0, 0x23, 1) => {
+                let base = power::THERM_BASE as usize;
+                let window = &mut self.surface[base..base + power::THERM_BYTES];
+                assert_eq!(idx::u32(window, 0), 0x0023_0102);
+                assert_eq!(idx::u32(window, 4), 29);
+                assert_eq!(idx::u32(window, 8), 0x0f00_0000);
+                assert!(window[12..].iter().all(|&b| b == 0));
+                for (i, temp) in sim.stacks.iter().enumerate() {
+                    idx::put_u32(window, 48 + (i + 24) * 64 + 12, *temp);
+                }
+                return;
+            }
             (4, 0, _, _) => {
                 idx::put_u32(&mut self.surface, at + 16, 4);
                 return;
@@ -573,6 +616,24 @@ fn sxm2_owner_replay() {
         let bit = rom_bit::locate(&rom, 0).unwrap().offset;
         let vb = Vbios::new(&rom, bit, base, expansion).unwrap();
         let groups = Sxm2Groups::checked(&vb).unwrap();
+        use crate::rmapi::nvml_ctrl::{
+            try_read_prom_vbios_thermal_policy_into, VbiosThermalPolicy,
+        };
+        let mut rows = VbiosThermalPolicy::EMPTY;
+        assert!(try_read_prom_vbios_thermal_policy_into(
+            false,
+            false,
+            |offset| {
+                let at = offset.checked_sub(crate::gpu::rom::PROM_BASE.into())? as usize;
+                crate::le::get::u32(&rom, at)
+            },
+            &mut rows,
+        ));
+        let thermal = crate::gpu::thermal_power::ThermalPowerLimit::new(
+            Some(rows.memory_power_policy().unwrap()),
+            *groups.power_bounds().start(),
+            *groups.power_bounds().end(),
+        );
         use crate::gpu::{fan_cooler::VbiosCoolingConfig, gv100_pmu_tables as pm};
         let mut words = pm::Gv100FanCoolerWords::ASSUMED;
         let cooling = VbiosCoolingConfig::from_summary(vb.gv100_fan_table_summary(&mut words));
@@ -669,6 +730,9 @@ fn sxm2_owner_replay() {
             };
             io.rail_board = Some(r);
             io.rail_replay = Some(RailReplay {
+                thermal,
+                stacks: [42 << 8, 41 << 8, 44 << 8, 40 << 8],
+                published: None,
                 advance: false,
                 target: requested,
                 busy,
@@ -733,6 +797,7 @@ fn sxm2_owner_replay() {
             }
             let mut buf = [0; 216];
             let (limit, initial) = owner.arm(&mut transport, &mut io, &mut buf).unwrap();
+            assert_eq!(io.rail_replay.as_ref().unwrap().published, Some(44));
             let active = if busy || tuning {
                 65
             } else {
@@ -762,6 +827,40 @@ fn sxm2_owner_replay() {
             assert_eq!(restored.0, 300_000);
             assert!(io.rail_board.unwrap().ndiv[3] > 74);
             if tuning {
+                let before = io.rail_board.unwrap().ndiv[3];
+                let sim = io.rail_replay.as_mut().unwrap();
+                sim.advance = true;
+                sim.stacks[2] = 87 << 8;
+                idx::put_u32(&mut sim.monitor, 28, 250_000);
+                let (request, _) = owner
+                    .tick(&mut transport, &mut io, &mut buf, 300_000)
+                    .unwrap();
+                assert_eq!(request, 300_000);
+                assert!(io.rail_board.unwrap().ndiv[3] < before);
+                assert_eq!(io.rail_replay.as_ref().unwrap().published, Some(87));
+                for temp in [0, u32::MAX, 0x2a01, 128 << 8] {
+                    let sim = io.rail_replay.as_mut().unwrap();
+                    sim.stacks[2] = temp;
+                    idx::put_u32(&mut sim.monitor, 28, 100_000);
+                    owner
+                        .tick(&mut transport, &mut io, &mut buf, 300_000)
+                        .unwrap();
+                    let sim = io.rail_replay.as_ref().unwrap();
+                    assert_eq!(sim.published, None);
+                    assert!(sim.advance);
+                    assert_eq!(io.rail_board.unwrap().memory.ndiv(), 65);
+                }
+                io.rail_replay.as_mut().unwrap().stacks[2] = 42 << 8;
+                for c in [70, 75, 82] {
+                    io.rail_board.as_mut().unwrap().temperature_c = c;
+                    owner
+                        .tick(&mut transport, &mut io, &mut buf, 300_000)
+                        .unwrap();
+                    assert!(io.rail_replay.as_ref().unwrap().advance);
+                    assert_eq!(io.rail_board.unwrap().memory.ndiv(), 65);
+                }
+                assert_eq!(io.rail_board.unwrap().ndiv[3], 74);
+                io.rail_board.as_mut().unwrap().temperature_c = 69;
                 for n in extras {
                     io.rail_replay.as_mut().unwrap().advance = true;
                     owner
@@ -883,6 +982,7 @@ fn sxm2_claim_excludes_ordinary_writers_and_keeps_timeout_scopes() {
         (14, 0x12, false, 0x50, FixedSurface::VoltRailSet),
         (20, 0x22, false, 0x20, FixedSurface::ThermDeviceSet),
         (20, 0x23, false, 0x30, FixedSurface::ThermChannelSet),
+        (20, 0x23, true, 0x40, FixedSurface::ThermChannelStatus),
     ] {
         let (mut io, mut t) = ready();
         let id = t.claim_sxm2().unwrap();
@@ -3090,7 +3190,7 @@ fn voltage_authority_lost_on_dirty_shutdown_stays_lost_on_same_transport() {
             transport.shut_down();
             assert_eq!(transport.cancelled_mask, 0);
             assert_eq!(transport.pending, None);
-            assert_eq!(transport.fixed_surface_owners, u64::MAX);
+            assert_eq!(transport.fixed_surface_owners, u128::MAX);
             assert!(!transport.has_unretired_voltage_set() && !transport.has_failed());
             assert_eq!(transport.has_lost_voltage_authority(), lost);
             assert_eq!(
@@ -4210,6 +4310,33 @@ fn gv100_vf_output_copy_requires_clean_retirement() {
             assert!(out.iter().all(|&byte| byte == 0));
             assert!(!model.trace.contains(&output_read));
         }
+    }
+}
+
+#[test]
+fn seq_script_holds_surface_on_retire_error_and_irregular_reply() {
+    for (checksum_error, fail_retire, expected) in [
+        (0, false, Ok(NvStatus::OK)),
+        (1, false, Err(INVALID_STATE)),
+        (0, true, Err(NvStatus(0x999))),
+    ] {
+        let (mut model, mut transport) = ready();
+        model.replies = vec![(1, 1, 1, 0, 0, checksum_error, 4)];
+        model.fail_head_after_successful_copy = fail_retire;
+        let mut rpc = [0u8; 0x20];
+        rpc[1] = 0x02;
+        let out = transport.execute_with_scratch_outcome(
+            &mut model,
+            Queue::Low,
+            &mut rpc,
+            0,
+            Some(FixedSurface::SeqScript),
+        );
+        assert_eq!(out.status, expected);
+        assert_eq!(
+            transport.is_fixed_surface_held(FixedSurface::SeqScript),
+            fail_retire || checksum_error != 0
+        );
     }
 }
 
@@ -5780,4 +5907,204 @@ fn completed_commands_advance_sequence_cursor() {
         assert_eq!(model.element(slot)[0xb], expected_seq);
         assert_eq!(transport.last_sequence, expected_seq);
     }
+}
+
+#[test]
+fn receive_rejects_invalid_queue_index_without_advancing_tail_or_replaying() {
+    let push_event = |model: &mut Model, number: u16| {
+        enqueue_raw(
+            model,
+            &message_element(0x13, 24, 20, 0x13, 1, 0, 0, number, 0),
+        );
+    };
+
+    for bad_head in [u32::MAX, ELEMENTS] {
+        let (model, mut transport) = ready();
+        let mut io = EventModel::new(model);
+        for num in 1..=17u16 {
+            push_event(&mut io.inner, num);
+            assert_eq!(transport.receive(&mut io, &mut []), Ok(()));
+        }
+        push_event(&mut io.inner, 18);
+        let head = io.inner.registers[&MSGQ_HEAD];
+        // Genuine event takes 3 MSGQ_HEAD reads (entry, post-tail, body); 4th read is empty-ring check.
+        io.inner.read_overrides.extend([
+            (MSGQ_HEAD, Ok(head)),
+            (MSGQ_HEAD, Ok(head)),
+            (MSGQ_HEAD, Ok(head)),
+            (MSGQ_HEAD, Ok(bad_head)),
+        ]);
+        assert_eq!(transport.receive(&mut io, &mut []), Err(INVALID_STATE));
+        assert_eq!(
+            io.inner.registers[&MSGQ_TAIL],
+            io.inner.registers[&MSGQ_HEAD]
+        );
+        assert_eq!(io.events.len(), 18);
+    }
+
+    // Out-of-range tail, discordant second MSGQ_TAIL, or invalid/empty MSGQ_HEAD refuses cleanly.
+    for overrides in [
+        vec![(MSGQ_HEAD, Ok(ELEMENTS)), (MSGQ_TAIL, Ok(ELEMENTS))],
+        vec![(MSGQ_TAIL, Ok(u32::MAX))],
+        vec![(MSGQ_TAIL, Ok(1)), (MSGQ_TAIL, Ok(5))],
+        vec![(MSGQ_HEAD, Ok(2)), (MSGQ_HEAD, Ok(ELEMENTS))],
+        vec![(MSGQ_HEAD, Ok(2)), (MSGQ_HEAD, Ok(1))],
+        vec![
+            (MSGQ_HEAD, Ok(2)),
+            (MSGQ_HEAD, Ok(2)),
+            (MSGQ_HEAD, Ok(u32::MAX)),
+        ],
+    ] {
+        let (model, mut transport) = ready();
+        let mut io = EventModel::new(model);
+        push_event(&mut io.inner, 1);
+        let tail = io.inner.registers[&MSGQ_TAIL];
+        io.inner.read_overrides.extend(overrides);
+        assert_eq!(transport.receive(&mut io, &mut []), Err(INVALID_STATE));
+        assert_eq!(io.inner.registers[&MSGQ_TAIL], tail);
+        assert_eq!(io.events.len(), 0);
+    }
+
+    // Advancing MSGQ_HEAD (2, 3, 4) across the three reads with a stable tail succeeds.
+    let (model, mut transport) = ready();
+    let mut io = EventModel::new(model);
+    for num in 1..=3u16 {
+        push_event(&mut io.inner, num);
+    }
+    io.inner
+        .read_overrides
+        .extend([(MSGQ_HEAD, Ok(2)), (MSGQ_HEAD, Ok(3)), (MSGQ_HEAD, Ok(4))]);
+    assert_eq!(transport.receive(&mut io, &mut []), Ok(()));
+    assert_eq!(io.inner.registers[&MSGQ_TAIL], 4);
+    assert_eq!(io.events.len(), 3);
+}
+
+#[test]
+fn failed_third_head_read_or_tail_store_preserves_sequence_bookkeeping() {
+    for (fault, want) in [
+        (Some(Ok(u32::MAX)), INVALID_STATE),
+        (Some(Err(NvStatus(0x999))), NvStatus(0x999)),
+        (None, NvStatus(0x999)),
+    ] {
+        let (mut model, mut transport) = ready();
+        model.replies.push((1, 1, 1, 0, 0, 0, 4));
+        if let Some(third_head) = fault {
+            model.read_overrides.extend([
+                (MSGQ_HEAD, Ok(2)),
+                (MSGQ_HEAD, Ok(2)),
+                (MSGQ_HEAD, third_head),
+            ]);
+        } else {
+            model.fail_tail_write = true;
+        }
+        let mut rpc = [0u8; 0x18];
+        rpc[1] = pmu_volt::UNIT_VOLT;
+        rpc[2] = pmu_volt::FUNC_VOLT_SET_VOLTAGE;
+        assert_eq!(transport.execute(&mut model, &mut rpc), Err(want));
+        assert_eq!(model.registers[&MSGQ_TAIL], 1);
+        assert!(transport.has_unretired_voltage_set());
+        assert_eq!(
+            (transport.next_number, transport.irregular_messages),
+            (1, 0)
+        );
+
+        assert_eq!(transport.receive(&mut model, &mut []), Ok(()));
+        assert_eq!(model.registers[&MSGQ_TAIL], 2);
+        assert!(!transport.has_unretired_voltage_set());
+        assert_eq!(
+            (transport.next_number, transport.irregular_messages),
+            (2, 0)
+        );
+    }
+
+    // An event with the wrong number: an empty queue at the third head, then a failed tail store
+    // for a rejected event, one longer than its size, and one that would be taken.
+    for (size, length, third_head, want) in [
+        (24, 20, 1, INVALID_STATE),
+        (24, 60, 2, NvStatus(0x999)),
+        (8, 20, 2, NvStatus(0x999)),
+        (24, 20, 2, NvStatus(0x999)),
+    ] {
+        let (mut model, mut transport) = ready();
+        enqueue_raw(
+            &mut model,
+            &message_element(0x13, size, length, 0x13, 1, 0, 0, 9, 0),
+        );
+        transport.irregular_messages = 5;
+        model.read_overrides.extend([
+            (MSGQ_HEAD, Ok(2)),
+            (MSGQ_HEAD, Ok(2)),
+            (MSGQ_HEAD, Ok(third_head)),
+        ]);
+        model.fail_tail_write = third_head == 2;
+        assert_eq!(transport.receive(&mut model, &mut []), Err(want));
+        assert_eq!(
+            (
+                transport.next_number,
+                transport.irregular_messages,
+                transport.execute_irregular,
+                transport.rejected_messages,
+                model.registers[&MSGQ_TAIL],
+            ),
+            (1, 5, false, 0, 1)
+        );
+    }
+}
+
+#[test]
+fn publish_rejects_a_discordant_occupied_or_out_of_range_command_head() {
+    for case in [0usize, 1, 2, 3] {
+        let (mut model, mut transport) = ready();
+        model.checks = vec![TIMEOUT.0, TIMEOUT.0];
+        let mut first = [0u8; 0x18];
+        first[1] = 0x18;
+        first[2] = 0x16;
+        let held = model.registers[&LPQ_HEAD];
+        assert_eq!(transport.execute(&mut model, &mut first), Ok(TIMEOUT));
+        let next = (held + 1) % ELEMENTS;
+        assert_eq!(model.registers[&LPQ_HEAD], next);
+        let original = model.element(held).to_vec();
+        match case {
+            0 => model.read_overrides.extend([
+                (LPQ_HEAD, Ok(next)),
+                (LPQ_HEAD, Ok(held)),
+                (LPQ_HEAD, Ok(next)),
+            ]), // second != index (isolated from third != index)
+            1 => model.read_overrides.extend([
+                (LPQ_HEAD, Ok(next)),
+                (LPQ_HEAD, Ok(next)),
+                (LPQ_HEAD, Ok(held)),
+            ]), // third != index
+            2 => model.read_overrides.extend([
+                (LPQ_HEAD, Ok(held)),
+                (LPQ_HEAD, Ok(held)),
+                (LPQ_HEAD, Ok(held)),
+            ]), // occupied
+            _ => model.read_overrides.extend([(LPQ_HEAD, Ok(ELEMENTS))]), // out-of-range
+        }
+        let mut second = [0u8; 0x18];
+        second[1] = 0x18;
+        second[2] = 0x17;
+        assert_eq!(
+            transport.execute(&mut model, &mut second),
+            Err(INVALID_STATE)
+        );
+        assert_eq!(model.element(held), original.as_slice());
+        assert_eq!(model.registers[&LPQ_HEAD], next);
+    }
+
+    // Three equal out-of-range HPQ_HEAD reads (ELEMENTS) isolate index >= ELEMENTS
+    // without aliasing a busy slot or panicking the model (without the bound, HPQ_OFFSET +
+    // 16 * COMMAND_ELEMENT lands on LPQ slot 0).
+    let (mut model, mut transport) = ready();
+    model.registers.insert(HPQ_HEAD, ELEMENTS);
+    model.checks = vec![TIMEOUT.0];
+    let low0 = model.element(0).to_vec();
+    let mut rpc = hshub_update();
+    assert_eq!(
+        transport.execute_on(&mut model, Queue::High, &mut rpc),
+        Err(INVALID_STATE)
+    );
+    assert_eq!(model.element(0), low0.as_slice());
+    assert_eq!(model.registers[&HPQ_HEAD], ELEMENTS);
 }

@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Reversible normal-boot desktop integration for nvidia_rs on Ubuntu (systemd, UEFI Secure Boot + MOK) and on
 # Void Linux (runit; modules signed only when a key is there or the kernel requires it).
-# - NEVER overwrites the installed stock driver's modules (580: /lib/modules/$(uname -r)/kernel/nvidia-580-open/*)
+# - NEVER overwrites the installed stock driver's modules (580: /lib/modules/$(uname -r)/kernel/nvidia-580-open/*,
+#   or the DKMS build in updates/dkms)
 # - Keeps the distribution's entry with the stock nvidia as permanent default GRUB entry 0
 # - Adds GRUB entries for Stage 1 and (580 only) Stage 2: one-shot via `sudo grub-reboot` on Ubuntu, picked in the
 #   GRUB menu elsewhere (GRUB_DEFAULT stays as it is and nothing writes grubenv)
@@ -418,7 +419,8 @@ EOF
     # the shared rules, copied from tools/desktop_release.sh
     declare -f nv_rs_release_args nv_rs_stock_deps nv_rs_load_stock_deps
     if [ "${NV_RS_FORM}" = 580 ]; then
-        declare -f nv_rs_stock_580_ko nv_rs_stock_580_pair_ko nv_rs_fw_suffixes fw_file_exists nv_rs_gsp_image_present
+        declare -f nv_rs_stock_580_dkms_ko nv_rs_stock_580_ko nv_rs_stock_580_pair_ko nv_rs_fw_suffixes fw_file_exists \
+            nv_rs_gsp_image_present
         cat <<'EOF'
 if [ "$STAGE" = "stage2" ]; then
     STOCK_MODESET="$(nv_rs_stock_580_ko "$KVER" nvidia-modeset)"

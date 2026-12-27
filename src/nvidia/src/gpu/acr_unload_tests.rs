@@ -588,6 +588,33 @@ fn acr_stop_requires_usable_halt_after_confirmed_reset() {
 }
 
 #[test]
+fn gp104_scrub_rechecks_only_timeout_after_an_all_ones_read() {
+    // Words returned by the MMIO layer, after _nv031155rm. _nv059506rm
+    // calls _nv055400rm once more on 0x65, never on another error.
+    for (check, last, expected, polls) in [
+        (0, 0, ResetStep::Confirmed, "tc:56:0 r:10a10c:0"),
+        (0x65, 0, ResetStep::Confirmed, "tc:56:65 r:10a10c:0"),
+        (
+            0x65,
+            u32::MAX,
+            ResetStep::Failed(flcn::TIMEOUT),
+            "tc:56:65 r:10a10c:ffffffff",
+        ),
+        (0x40, 0, ResetStep::Failed(NvStatus(0x40)), "tc:56:40"),
+    ] {
+        let mut io = gp104_cold_pmu();
+        let gpu = inputs_of(&io).gpu;
+        io.reads.insert(0x10a10c, vec![u32::MAX, last]);
+        io.checks.push(check);
+        assert_eq!(scrub_wait(&mut io, &pmu(), gpu), Ok(expected));
+        assert_eq!(
+            io.trace.join(" "),
+            format!("gs:1 r:10a040:300 w:10a040:300 ts:0:0 r:10a10c:ffffffff {polls} gs:0")
+        );
+    }
+}
+
+#[test]
 fn gv100_reset_fallback_requires_hardware_evidence_to_release_dma() {
     use crate::gpu::level_guard::{dma_release, Reach, Release};
 
@@ -602,6 +629,7 @@ fn gv100_reset_fallback_requires_hardware_evidence_to_release_dma() {
         ("false stall ack", NvStatus::OK, false),
         ("false already held", NvStatus::OK, false),
         ("false scrub done", NvStatus::OK, false),
+        ("invalid final scrub read", NvStatus::OK, false),
         ("scrub done at timeout", NvStatus::OK, true),
         ("scrub timeout", flcn::TIMEOUT, false),
         ("false idle", NvStatus::OK, false),
@@ -633,6 +661,11 @@ fn gv100_reset_fallback_requires_hardware_evidence_to_release_dma() {
             }
             "false scrub done" => {
                 io.reads.insert(0x10a10c, vec![0xbad0_0000]);
+            }
+            "invalid final scrub read" => {
+                // The mask passes, but a PRI fault cannot confirm DMA is safe.
+                io.reads.insert(0x10a10c, vec![u32::MAX, 0xbad0_0000]);
+                io.checks.push(flcn::TIMEOUT.0);
             }
             "scrub done at timeout" | "scrub timeout" => {
                 let final_word = if case == "scrub timeout" { 6 } else { 0 };

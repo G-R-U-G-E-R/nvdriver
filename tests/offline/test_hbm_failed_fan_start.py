@@ -16,15 +16,30 @@ def item(source: str, marker: str) -> str:
     return source[start:source.index("\n}", start) + 2]
 
 
+def clock_model() -> list[str]:
+    core = (ROOT / "src/nvidia/src/gpu/hbm_clock.rs").read_text(encoding="utf-8")
+    core = "\n".join(line.removeprefix("    ") for line in core[core.index("mod tests {"):].splitlines())
+    return [item(core, marker) for marker in (
+        "struct MockGv100 {", "impl MockGv100 {", "impl RegisterIo for MockGv100 {")]
+
+
 class HbmFailedFanStartTests(unittest.TestCase):
     def test_memory_clock_writes(self):
         bringup = BRINGUP_RS.read_text(encoding="utf-8")
         chunks = [item(bringup, f"fn {name}(") for name in FUNCTIONS]
+        admission = item(bringup, "fn runtime_prepare_ce_and_video(")
+        admission = admission.split(") -> bool {", 1)[1].split("\n    if nvlink_ready", 1)[0]
+        chunks.append(
+            "#[allow(unused_variables)]\n"
+            "fn hbm_work_allowed_with_fan(hbm_session: &HbmSession, regs: &LockedGpuRegisters, fan_alive: bool, "
+            "runtime_result: &mut Result<(), bar1_bringup::RuntimeHoldError>) -> bool {"
+            + "\n    let hbm_verified = hbm_session.is_clock_verified(UNKNOWN.get()) && regs.retained_gv100_hbm().is_none();" + admission + "\n    true\n}\n"
+            "fn hbm_work_allowed(hbm_session: &HbmSession, regs: &LockedGpuRegisters, "
+            "runtime_result: &mut Result<(), bar1_bringup::RuntimeHoldError>) -> bool {\n"
+            "    hbm_work_allowed_with_fan(hbm_session, regs, true, runtime_result)\n}"
+        )
         # Reuse the core's model of the memory clock registers.
-        core = (ROOT / "src/nvidia/src/gpu/hbm_clock.rs").read_text(encoding="utf-8")
-        core = "\n".join(line.removeprefix("    ") for line in core[core.index("mod tests {"):].splitlines())
-        chunks += [item(core, marker) for marker in (
-            "struct MockGv100 {", "impl MockGv100 {", "impl RegisterIo for MockGv100 {")]
+        chunks += clock_model()
         harness = Path(__file__).with_suffix(".rs").read_text(encoding="utf-8")
         compile_and_run(
             harness.replace("/* PRODUCTION */", "\n\n".join(chunks)),
@@ -32,18 +47,46 @@ class HbmFailedFanStartTests(unittest.TestCase):
             test_args=("--test-threads=1",),
         )
 
+    def test_slot_reservation_and_reuse(self):
+        source = (ROOT / "src/nvidia/kernel/rmapi_node.rs").read_text(encoding="utf-8")
+        start = source.index("struct HbmInstabilitySlot")
+        end = source.index("#[inline]\npub(crate) fn take_hbm_instability_reasons", start)
+        fixture = Path(__file__).with_name("test_hbm_slot.rs").read_text(encoding="utf-8")
+        helpers = [item(source, marker) for marker in (
+            'pub unsafe extern "C" fn nv_rs_rmapi_hbm_slot_reclaim(',
+            "pub(crate) fn hbm_clock_unknown(",
+            "pub(crate) fn set_hbm_clock_unknown(",
+        )]
+        helpers += [source[source.index("pub(crate) fn hbm_sched_pause_mask("):
+                           source.index("/// Hands every running channel group", start)]]
+        helpers += clock_model()
+        helpers += [item(BRINGUP_RS.read_text(encoding="utf-8"), "pub(crate) fn restore_hbm_pfifo_sched("),
+                    item(BRINGUP_RS.with_name("gv100_rail.rs").read_text(encoding="utf-8"), "fn release_scheduler(")]
+        compile_and_run(fixture.replace("/* SLOTS */", source[start:end] + "\n".join(helpers)),
+                        "hbm_slot", test_args=("--test-threads=1",))
+
     def test_the_published_state_ends_also_when_the_runtime_did_not_start(self):
         runtime = item(BRINGUP_RS.read_text(encoding="utf-8"), "fn run_runtime_engines(")
         # Both owners can fail before the hold loop, including CE setup.
         hold = runtime.index("let mut hold =")
         gate = runtime.index("if ce_ready {", hold)
         self.assertLess(gate, runtime.index("crate::bar1_bringup::run_runtime_hold(", hold))
-        for marker in ("if !sxm2::run(", "hold(io, &mut on_tick, runtime_result)"):
+        for marker in ("if !sxm2::run(", "hold(io, &mut on_tick, hbm_verified, runtime_result)"):
             with self.subTest(owner=marker):
                 start = runtime.index(marker, gate)
                 indent = runtime[runtime.rindex("\n", 0, start):start]
-                end = runtime.index("runtime_video_unload(", start)
+                end = runtime.index("return;", start) if marker.startswith("if") else len(runtime)
                 self.assertIn(indent + "crate::rmapi_node::end_live_state(", runtime[start:end])
+                self.assertIn("crate::rmapi_node::clear_live_ecc(io.registers.pci_token())", runtime[start:end])
+        # The runtime, and with it the first client, starts only if the clock check of this start passed.
+        check = runtime.index("let ce_ready = runtime_prepare_ce_and_video(")
+        self.assertIn("hbm_verified,", runtime[check:gate])
+        self.assertLess(runtime.index("let hbm_verified = tick_aux.hbm_session.is_clock_verified("),
+                        runtime.index("hold(io, &mut on_tick, hbm_verified,"))
+        self.assertLess(runtime.index("let verified = sxm2::ready_for_clients(io);"),
+                        runtime.index("hold(io, tick, verified,"))
+        self.assertIn("&& io.registers.retained_gv100_hbm().is_none();", runtime)
+        self.assertIn("let precharged = goes_on && io.registers.device_id().is_ok_and(|id| runtime_hbm_precharge(io, id));", BRINGUP_RS.read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

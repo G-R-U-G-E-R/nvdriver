@@ -52,9 +52,7 @@ def resolve_llama_paths() -> tuple[Path, Path, str]:
     model_path = _pick_path("LLAMA_MODEL", "target/models/smollm2-135m-instruct-q4_k_m.gguf")
     cuda_lib = os.environ.get("CUDA_LIB_DIR", "/usr/local/cuda-12.9/lib64")
     ld_parts = [str(bin_path.parent)]
-    if cuda_lib and Path(cuda_lib).is_dir():
-        ld_parts.append(cuda_lib)
-    elif cuda_lib:
+    if cuda_lib:
         ld_parts.append(cuda_lib)
     return bin_path, model_path, ":".join(ld_parts)
 
@@ -98,18 +96,31 @@ def _bench_gemm(torch, dev, dtype, warmup: int, iters: int) -> float:
 
 
 def _bench_launch_and_graph(torch, dev, graph_breakdown=False) -> dict:
-    # 4. Eager small-kernel launch latency (2000 tiny ops)
-    tiny = torch.ones(1024, dtype=torch.float32, device=dev)
-    for _ in range(100):
+    elements = 1024
+    tiny = torch.ones(elements, dtype=torch.float32, device=dev)
+    expected = 1
+
+    def verify_launch_batch(name, additions):
+        # Adding one stays exact in FP32 for the whole run. Read back only
+        # after timing, so a dropped launch cannot look like a faster batch.
+        nonlocal expected
+        expected += additions
+        if tiny.tolist() != [expected] * elements:
+            raise RuntimeError(f"{name}: expected {expected} in every element after CUDA launches")
+
+    warmup, iters = 100, 2000
+    for _ in range(warmup):
         tiny.add_(1.0)
     torch.cuda.synchronize()
     t0 = time.perf_counter()
-    for _ in range(2000):
+    for _ in range(iters):
         tiny.add_(1.0)
     torch.cuda.synchronize()
-    launch_us = (time.perf_counter() - t0) / 2000.0 * 1e6
+    launch_us = (time.perf_counter() - t0) / iters * 1e6
+    verify_launch_batch("eager_launch", warmup + iters)
 
     results = {"eager_launch_us": round(launch_us, 2)}
+    warmup, iters = 10, 200
     for ops in ((50, 1) if graph_breakdown else (50,)):
         key = f"cuda_graph_{ops}ops" if ops != 1 else "cuda_graph_1op"
         g = torch.cuda.CUDAGraph()
@@ -117,20 +128,21 @@ def _bench_launch_and_graph(torch, dev, graph_breakdown=False) -> dict:
         with torch.cuda.graph(g):
             for _ in range(ops):
                 tiny.add_(1.0)
-        for _ in range(10):
+        for _ in range(warmup):
             g.replay()
         torch.cuda.synchronize()
-        iters = 200
         t0 = time.perf_counter()
         for _ in range(iters):
             g.replay()
         submitted = time.perf_counter() if graph_breakdown else None
         torch.cuda.synchronize()
         results[key + "_us"] = round((time.perf_counter() - t0) * 1e6 / iters, 2)
+        verify_launch_batch(key, ops * (warmup + iters))
         if submitted is not None:
             results[key + "_submit_us"] = round((submitted - t0) * 1e6 / iters, 2)
             seconds = cuda_event_bench(g.replay, warmup=0, iters=iters)
             results[key + "_event_us"] = round(seconds * 1e6, 2)
+            verify_launch_batch(key + "_event", ops * iters)
     return results
 
 
@@ -217,7 +229,7 @@ def bench_llama_cpp() -> dict:
     env = os.environ.copy()
     env["LD_LIBRARY_PATH"] = ld + (":" + env["LD_LIBRARY_PATH"] if env.get("LD_LIBRARY_PATH") else "")
     cmd = [str(bin_path), "-m", str(model_path), "-ngl", "99", "-p", "512", "-n", "128", "-r", "3", "-o", "json", "--verbose"]
-    proc = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=120)
+    proc = subprocess.run(cmd, check=False, env=env, capture_output=True, text=True, timeout=120)
     if proc.returncode != 0:
         raise RuntimeError(f"llama-bench failed rc={proc.returncode}: {proc.stderr[-500:]}")
     try:

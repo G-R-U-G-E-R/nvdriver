@@ -1668,8 +1668,19 @@ static void nv_rs_semsurf_force_complete(struct nv_rs_semsurf_fence *nf, bool ex
 {
 	struct nv_rs_kms_semsurf_waiter *w;
 	unsigned long flags;
-	bool do_signal;
+	bool do_signal, reached;
+	u64 value = 0;
+	int rc = -ENODEV;
 
+	/* The GPU may have finished while its callback is still queued. Stock
+	 * __nv_drm_semsurf_ctx_process_completed checks the value before the
+	 * deadline. The work reference keeps the context alive during this
+	 * best-effort read. Never take the RM locks under the fence lock. */
+	if (expired && nf->semsurf && !READ_ONCE(nf->done))
+		rc = nv_kms.semsurf_read(nf->semsurf, nf->sem_index, &value);
+	reached = !rc && value >= nf->wait_value;
+
+	/* A callback that won during the read owns the result. */
 	spin_lock_irqsave(&nf->lock, flags);
 	do_signal = !nf->done;
 	w = do_signal ? nf->waiter : NULL;
@@ -1680,16 +1691,14 @@ static void nv_rs_semsurf_force_complete(struct nv_rs_semsurf_fence *nf, bool ex
 	if (w && nf->semsurf && nv_kms.semsurf_cancel_waiter(nf->semsurf, w))
 		dma_fence_put(&nf->base); /* Waiter unlinked before firing: drop waiter ref. */
 	if (do_signal) {
-		dma_fence_set_error(&nf->base, -ETIMEDOUT);
+		if (!reached)
+			dma_fence_set_error(&nf->base, -ETIMEDOUT);
 		dma_fence_signal(&nf->base);
 	}
-	if (do_signal && !expired)
+	if (do_signal && (!expired || reached))
 		nv_rs_trace_semsurf(NV_RS_SEMSURF_FENCE_SIGNAL, nf->base.context, nf->sem_index,
-				    nf->wait_value, nf->base.seqno, -ECANCELED);
-	if (do_signal && expired) {
-		/* After signaling: a best-effort read that does not wait for the RM locks. */
-		u64 value = 0;
-		int rc = nf->semsurf ? nv_kms.semsurf_read(nf->semsurf, nf->sem_index, &value) : -ENODEV;
+				    nf->wait_value, nf->base.seqno, reached ? 0 : -ECANCELED);
+	if (do_signal && expired && !reached) {
 		char held[24] = "unknown";
 
 		if (!rc)
@@ -4431,17 +4440,32 @@ static int nv_rs_plane_atomic_check(struct drm_plane *plane,
 		return 0;
 	if (to_nv_fb(new_state->fb)->has_unscannable_import)
 		return -EINVAL;
-	/* A commit takes the cursor image from NVKMS memory only and would show no cursor for an import. Stock refuses
-	 * it too (nvidia-drm-crtc.c:299-302). */
-	if (plane->type == DRM_PLANE_TYPE_CURSOR &&
-	    nv_rs_has_window(to_nv_drm_dev(plane->dev)) &&
-	    to_nv_fb(new_state->fb)->nv_gem->kind != NV_RS_GEM_NVKMS)
-		return -EINVAL;
-	if (plane->type == DRM_PLANE_TYPE_CURSOR &&
-	    (new_state->crtc_w > 256 || new_state->crtc_h > 256))
-		return -EINVAL;
+	if (plane->type == DRM_PLANE_TYPE_CURSOR) {
+		const struct drm_framebuffer *fb = new_state->fb;
+		const struct nv_rs_gem_object *gem = to_nv_fb(new_state->fb)->nv_gem;
+		u32 w = fb->width;
+
+		if (new_state->crtc_w > 256 || new_state->crtc_h > 256)
+			return -EINVAL;
+		if (nv_rs_has_window(to_nv_drm_dev(plane->dev))) {
+			/* The cursor uses the whole NVKMS image. R580
+			 * nvEvoGetHeadSetControlCursorValueC3 requires a square
+			 * hardware size and 256-byte rows even for 32x32. */
+			if (gem->kind != NV_RS_GEM_NVKMS || w != fb->height ||
+			    (w != 32 && w != 64 && w != 128 && w != 256) ||
+			    new_state->crtc_w != w || new_state->crtc_h != w ||
+			    gem->base.size < (w == 32 ? 8192 : w * w * 4))
+				return -EINVAL;
+		}
+	}
 	if (plane->type == DRM_PLANE_TYPE_PRIMARY) {
-		if (!nv_rs_pitch_aligned_64b(new_state->fb->pitches[0]))
+		u32 pitch = new_state->fb->pitches[0];
+
+		/* R580 ValidateSurfaceSize checks the byte pitch against
+		 * maxWidthInBytes. SET_PLANAR_STORAGE.PITCH has 13 bits
+		 * in units of 64 bytes, including block-linear GOBs. */
+		if (!nv_rs_pitch_aligned_64b(pitch) ||
+		    (nv_rs_has_window(to_nv_drm_dev(plane->dev)) && pitch > (0x1fffU << 6)))
 			return -EINVAL;
 		if (((new_state->src_x | new_state->src_y |
 		      new_state->src_w | new_state->src_h) & 0xffffU) != 0U)

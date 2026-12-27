@@ -114,6 +114,7 @@ pub(super) struct SessionState {
 struct Check<'a> {
     view: &'a Snapshot<'a>,
     sample: MonitorSample,
+    requested_mw: u32,
     profile: Sxm2Profile,
 }
 
@@ -127,7 +128,7 @@ impl Check<'_> {
         r.generation == self.view.generation
             && r.memory == self.view.memory
             && r.rail_uv == self.view.rail_uv
-            && r.limit_mw == self.sample.limit_mw
+            && r.limit_mw == self.requested_mw
             && r.requested_ndiv == self.sample.requested_ndiv
             && (1..125).contains(&r.temperature_c)
             && (r.temperature_c < warm) == (self.sample.temperature_c < warm)
@@ -145,7 +146,7 @@ impl<L: ClockLink> Session<L> {
     }
 
     pub fn tick(&mut self, view: &Snapshot<'_>, s: MonitorSample) -> Result<Outcome, Fault> {
-        self.state.tick(&mut self.link, view, s)
+        self.state.tick(&mut self.link, view, s, s.limit_mw)
     }
 }
 
@@ -175,11 +176,12 @@ impl SessionState {
         link: &mut impl ClockLink,
         view: &Snapshot<'_>,
         s: MonitorSample,
+        requested_mw: u32,
     ) -> Result<Outcome, Fault> {
         if self.fenced {
             return Err(Fault::RecoveryRequired);
         }
-        if s.stamp <= self.attempted {
+        if s.stamp <= self.attempted || s.limit_mw > requested_mw {
             return Err(Fault::Replan);
         }
         if s.applied != self.confirmed {
@@ -190,6 +192,7 @@ impl SessionState {
         let check = Check {
             view,
             sample: s,
+            requested_mw,
             profile: self.governor.profile,
         };
         self.attempted = s.stamp;
@@ -222,6 +225,7 @@ impl SessionState {
         let check = Check {
             profile,
             view,
+            requested_mw: r.limit_mw,
             sample: MonitorSample {
                 stamp: self.attempted,
                 measured_mw: 0,

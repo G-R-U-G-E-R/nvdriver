@@ -50,7 +50,7 @@ static int closes;
 /* the real one takes both locks */
 static void kms_close_device(struct nv_rs_kms_device *d) { (void)d; assert(!nv_rs_kms_lock && !nv_rs_modeset_owner_lock); closes++; }
 static bool nv_rs_modeset_get_device_info(struct nv_rs_modeset_file *f, u32 h, void *a, void *b, void *c,
-					  struct nv_rs_kms_device **out)
+	struct nv_rs_kms_device **out)
 {
 	(void)a; (void)b; (void)c;
 	if (h != 1 || freed) return false;

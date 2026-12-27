@@ -4528,8 +4528,8 @@ def check_gsp_msgq_transport_unicorn_oracle() -> dict:
     # Set up a 4-page ring shared between TX and RX with real msgq state
     ring_pages = 4
     ring_mem = emu.allocate(ring_pages * 0x1000)
-    tx_hdr = emu.allocate(0x100)
-    rx_hdr = emu.allocate(0x100)
+    emu.allocate(0x100)  # tx_hdr
+    emu.allocate(0x100)  # rx_hdr
     tx_ptr = emu.allocate(0x10)
     rx_ptr = emu.allocate(0x10)
     msgq_ctx = emu.allocate(0x100)

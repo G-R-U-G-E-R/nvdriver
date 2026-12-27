@@ -61,10 +61,10 @@ pub struct RamfcCompletion {
     pub flush_status: NvStatus,
 }
 fn put(memory: &mut [u8], offset: usize, value: u32) {
-    memory[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    crate::le::idx::put_u32(memory, offset, value);
 }
 fn get(memory: &[u8], offset: usize) -> u32 {
-    u32::from_le_bytes(memory[offset..offset + 4].try_into().unwrap())
+    crate::le::idx::u32(memory, offset)
 }
 fn service(result: Result<NvStatus, NvStatus>) -> Result<NvStatus, Error> {
     result.map_err(Error::Unavailable)

@@ -142,11 +142,7 @@ pub fn version_check(file: &mut File, bytes: &mut [u8]) -> i32 {
     let _ver_guard = crate::rmapi_node::VersionLockGuard::acquire();
     let cur_len = usize::from(file.negotiated_version_len).min(63);
     let mut cur_buf = [0u8; 64];
-    let mut i = 0usize;
-    while i < cur_len {
-        cur_buf[i] = core::hint::black_box(file.negotiated_version[i]);
-        i += 1;
-    }
+    nv_rs_core::le::idx::copy(&mut cur_buf[..cur_len], &file.negotiated_version[..cur_len]);
     let per_file = (cur_len > 0).then_some(&cur_buf[..cur_len]);
     nv_rs_core::rmapi::client::global_version_store().perform_version_check(
         bytes,
@@ -156,11 +152,7 @@ pub fn version_check(file: &mut File, bytes: &mut [u8]) -> i32 {
             if len == 0 {
                 return false;
             }
-            let mut j = 0usize;
-            while j < len {
-                file.negotiated_version[j] = core::hint::black_box(negotiated[j]);
-                j += 1;
-            }
+            nv_rs_core::le::idx::copy(&mut file.negotiated_version[..len], &negotiated[..len]);
             file.negotiated_version[len] = 0;
             file.negotiated_version_len = len as u8;
             true

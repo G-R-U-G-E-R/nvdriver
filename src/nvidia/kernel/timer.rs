@@ -177,6 +177,8 @@ impl<'a> DeadlineTimer<'a> {
         register_read_limit: NonZeroU32,
         diagnostic: &'a mut dyn FnMut(DeadlineDiagnostic),
     ) -> Result<Self, NvStatus> {
+        // SAFETY: Caller upholds the `# Safety` contract above (admitted direct BAR route and live
+        // policy/state for this GV100 PF while `DeadlineTimer` is used).
         unsafe {
             if state.time.runtime != RuntimeVariant::PfMonolithic {
                 return Err(NvStatus::NOT_SUPPORTED);
@@ -243,6 +245,8 @@ pub(crate) unsafe fn service_interrupt<F: FnOnce()>(
     kind: interrupt::Kind,
     callback: Option<F>,
 ) -> Result<bool, NvStatus> {
+    // SAFETY: Caller upholds the `# Safety` contract above (live D0/BAR lease, teardown excluded,
+    // and timer lock serialization for `pci.irq_registers()`).
     unsafe { interrupt::service_legacy(&mut pci.irq_registers(), kind, callback) }
 }
 
@@ -259,6 +263,8 @@ pub(crate) unsafe fn service_fifo_interrupt(
     fifo: &mut impl deadline::Owner,
     mode: deadline::Mode,
 ) -> Result<Option<Result<(), NvStatus>>, NvStatus> {
+    // SAFETY: Caller upholds the `# Safety` contract above, satisfying `service_interrupt`'s
+    // preconditions while `fifo` and `mode` remain pinned to `pci`.
     unsafe {
         let mut expiry = None;
         service_interrupt(
@@ -310,6 +316,8 @@ impl<D: Diagnostics> InitBackend<D> {
         runtime: RuntimeVariant,
         diagnostics: D,
     ) -> Result<Self, i32> {
+        // SAFETY: Caller upholds the `# Safety` contract above (same preconditions as
+        // `GpuLease::lock_register_io`), and GV100 PF identity is checked before locking.
         unsafe {
             if runtime != RuntimeVariant::PfMonolithic || gpu.identity()? != (0x14, 0) {
                 return Err(-95);

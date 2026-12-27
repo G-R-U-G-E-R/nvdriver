@@ -1,0 +1,149 @@
+#![allow(dead_code)] // The production slot contains more state than these cases need.
+use core::ffi::c_void;
+use core::sync::atomic::{AtomicU32, Ordering};
+use nv_rs_abi::NvStatus;
+use nv_rs_core::fifo::load::SCHEDULING_DISABLE;
+use nv_rs_core::gpu::{hbm_clock::{self, *}, registers::RegisterIo};
+use crate as rm;
+use crate as rmapi_node;
+
+const NOTE_HBM_PFIFO_RESTORE_FAIL: u32 = 0x504d_001d;
+unsafe fn nv_rs_os_busy_us(_: u32) {}
+unsafe fn nv_rs_bringup_note(_: *mut c_void, _: u32, _: u32) {}
+unsafe fn hbm_other_sched_held_mask(_: u32) -> u32 { 4 }
+
+struct LockedGpuRegisters {
+    gpu: MockGv100,
+    disabled: u32,
+    refuse: bool,
+    attempts: usize,
+}
+impl LockedGpuRegisters {
+    fn pci_token(&self) -> *mut c_void { core::ptr::null_mut() }
+}
+impl RegisterIo for LockedGpuRegisters {
+    fn read32(&mut self, reg: u32) -> Result<u32, NvStatus> {
+        if reg == SCHEDULING_DISABLE { return Ok(self.disabled); }
+        self.gpu.read32(reg)
+    }
+    fn write32(&mut self, reg: u32, value: u32) -> Result<(), NvStatus> {
+        assert_eq!(reg, SCHEDULING_DISABLE, "scheduler-only recovery wrote another register");
+        assert_eq!(value, 4, "released another owner's hold");
+        self.attempts += 1;
+        if !self.refuse { self.disabled = value; }
+        Ok(())
+    }
+}
+
+// Monotonic time for the production trial submission entry point in this fixture.
+mod clock {
+    pub struct LinuxClock;
+    impl LinuxClock {
+        pub fn monotonic_ns(&self) -> u64 { 1 }
+    }
+}
+
+struct Gpus { live: Option<u32> }
+impl Gpus {
+    fn facts(&self, gpu_id: u32) -> Option<()> {
+        (self.live == Some(gpu_id)).then_some(())
+    }
+}
+pub struct Node {
+    gpus: Gpus,
+}
+fn valid(node: *mut Node) -> bool {
+    !node.is_null()
+}
+
+/* SLOTS */
+
+#[test]
+fn a_zero_pci_key_owns_a_slot_and_reclaims_it_on_removal() {
+    assert!(reserve_hbm_instability_slot(0));
+    signal_hbm_instability(0, HbmBackoffReason::EccDbe);
+    assert_eq!(hbm_instability_epoch(0), 1);
+    assert_eq!(hbm_instability_epoch(1), 0);
+    for id in 1..HBM_INSTABILITY_SLOTS as u32 {
+        assert!(reserve_hbm_instability_slot(id));
+    }
+    assert!(!reserve_hbm_instability_slot(HBM_INSTABILITY_SLOTS as u32));
+    let mut node = Node { gpus: Gpus { live: Some(0) } };
+    // SAFETY: the fixture owns the node and all test operations use one thread.
+    unsafe { nv_rs_rmapi_hbm_slot_reclaim(&mut node, 0) };
+    assert_eq!(hbm_instability_epoch(0), 1);
+    assert!(!reserve_hbm_instability_slot(HBM_INSTABILITY_SLOTS as u32));
+
+    set_hbm_clock_unknown(0, true);
+    // SAFETY: the fixture owns the node and all test operations use one thread.
+    unsafe { nv_rs_rmapi_hbm_slot_reclaim(&mut node, 0) };
+    assert!(hbm_clock_unknown(0));
+    assert_eq!(hbm_instability_epoch(0), 1);
+
+    node.gpus.live = None;
+    // SAFETY: the fixture owns the node and all test operations use one thread.
+    unsafe { nv_rs_rmapi_hbm_slot_reclaim(&mut node, 0) };
+    assert!(hbm_clock_unknown(0));
+    assert_eq!(hbm_instability_epoch(0), 0);
+    assert!(!reserve_hbm_instability_slot(HBM_INSTABILITY_SLOTS as u32));
+
+    set_hbm_clock_unknown(0, false);
+    // SAFETY: the fixture owns the node and all test operations use one thread.
+    unsafe { nv_rs_rmapi_hbm_slot_reclaim(&mut node, 0) };
+    assert_eq!(hbm_instability_epoch(0), 0);
+    assert!(reserve_hbm_instability_slot(HBM_INSTABILITY_SLOTS as u32));
+    assert!(!reserve_hbm_instability_slot(0));
+    for id in 1..=HBM_INSTABILITY_SLOTS as u32 {
+        reset_hbm_instability_slot(id);
+    }
+}
+
+#[test]
+fn a_missing_pci_token_does_not_get_a_slot() {
+    assert!(!reserve_hbm_instability_slot(u32::MAX));
+}
+
+#[test]
+fn cancelled_trial_owns_scheduler_until_a_verified_successor_clears_it() {
+    use nv_rs_core::gpu::gv100_sxm2::trial::Lease;
+    let (a, b) = (1000, 1001);
+    assert!(reserve_hbm_instability_slot(a) && reserve_hbm_instability_slot(b));
+    let mut trial = Lease::open(trial_slot(a).unwrap(), 1 << 16).unwrap();
+    let peer = Lease::open(trial_slot(b).unwrap(), 2 << 16).unwrap();
+    let next = |gpu| nv_rs_sxm2_trial(gpu, (nv_rs_sxm2_trial(gpu, 0) & !0xff00) | 2 << 8);
+    assert_eq!(next(a), 1);
+    assert!(trial.observe(65, 2) && trial.applied(65, 70, 3));
+    assert_eq!(nv_rs_sxm2_trial(a, 1 << 16 | 6 << 8 | 70), 1);
+    trial.retain_recovery(70);
+    let mut regs = LockedGpuRegisters { gpu: MockGv100::new(65), disabled: 7, refuse: true, attempts: 0 };
+    let mem = Sxm2Memory::survey(&mut regs, &Sxm2Boot::new()).unwrap();
+    let base = mem.factory().unwrap();
+    assert!(sxm2_factory_guard(a, 0, base.0));
+    assert!(or_hbm_sched_pause_mask(a, 5) && or_hbm_sched_pause_mask(a, 2));
+    set_hbm_sched_guard_mask(a, 0x1fff);
+    assert!(release_scheduler(&mut regs, a, base).is_none());
+    assert_eq!((regs.attempts, hbm_sched_held_mask(a)), (4, 3));
+    let saved = mem.recovery(70, true).unwrap();
+    reset_hbm_instability_slot(a);
+    assert_eq!(next(b), 0);
+    let mut resumed = saved.resume(&mut regs).unwrap();
+    assert!(resumed.verified() && !resumed.restore_due() && !resumed.cleanup_due());
+    resumed.retry_cleanup(&mut regs).unwrap();
+    regs.refuse = false;
+    assert!(hold_sched_for_fault(a));
+    assert!(release_scheduler(&mut regs, a, base).is_none());
+    assert!(clear_sched_fault_hold(a));
+    regs.gpu.cfg[15] = 0;
+    assert!(release_scheduler(&mut regs, a, base).is_none());
+    assert_eq!(regs.attempts, 4);
+    regs.gpu.cfg[15] = CFG_PLL_LOCK;
+    release_scheduler(&mut regs, a, base).unwrap();
+    assert_eq!((regs.disabled, hbm_sched_held_mask(a)), (4, 0));
+    assert!(sxm2_factory_guard(a, 0, 0));
+    assert_eq!(next(b), 0); // Successor still owes its boot PERF.
+    trial_slot(a).unwrap().close();
+    assert_eq!(next(b), 1);
+    peer.close();
+    assert!(!regs.gpu.read_forbidden);
+    for gpu in [a, b] { reset_hbm_instability_slot(gpu); }
+}

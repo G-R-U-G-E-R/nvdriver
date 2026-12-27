@@ -25,6 +25,7 @@ from __future__ import annotations
 import argparse
 import ctypes as C
 import json
+import math
 import os
 import statistics
 import sys
@@ -395,7 +396,7 @@ def main(argv: list[str] | None = None) -> int:
         def fma_verify():
             ck(d2h(host_out, a, C.sizeof(host_out)), "d2h fma output")
             nonzero = all(v != 0.0 for v in host_out)
-            finite = all(v == v and abs(v) != float("inf") for v in host_out)
+            finite = all(math.isfinite(v) for v in host_out)
             result["fma_nonzero"], result["fma_finite"] = nonzero, finite
             return nonzero and finite
 

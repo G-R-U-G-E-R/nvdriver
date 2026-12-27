@@ -80,12 +80,17 @@ pub fn encode_tlb_invalidate_all(
             0
         }
         | if membar != Membar::None { 1 << 5 } else { 0 };
-    out[..5].copy_from_slice(&[MEM_OP_HEADER, 0, 0, c, (9 << 27) | hi]);
+    let mut write_words = |base: usize, src: [u32; 5]| {
+        for (j, word) in src.into_iter().enumerate() {
+            out[base + j] = word;
+        }
+    };
+    write_words(0, [MEM_OP_HEADER, 0, 0, c, (9 << 27) | hi]);
     if membar != Membar::None {
         for i in 0..hshub_gpu_membars as usize {
-            out[(i + 1) * 5..(i + 2) * 5].copy_from_slice(&membar_words(Membar::Gpu));
+            write_words((i + 1) * 5, membar_words(Membar::Gpu));
         }
-        out[words - 5..words].copy_from_slice(&membar_words(membar));
+        write_words(words - 5, membar_words(membar));
     }
     Ok(words)
 }
@@ -118,7 +123,7 @@ impl SetPageDirectory {
         if self.physical_address & 4095 != 0 {
             return Err(Error::Unaligned);
         }
-        out[..8].copy_from_slice(&self.physical_address.to_le_bytes());
+        crate::le::idx::put_u64(out, 0, self.physical_address);
         for (i, value) in [
             self.entries,
             self.flags,
@@ -130,7 +135,7 @@ impl SetPageDirectory {
         .iter()
         .enumerate()
         {
-            out[8 + i * 4..12 + i * 4].copy_from_slice(&value.to_le_bytes());
+            crate::le::idx::put_u32(out, 8 + i * 4, *value);
         }
         Ok(())
     }

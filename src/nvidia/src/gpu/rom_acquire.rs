@@ -242,7 +242,7 @@ pub fn supplied<const N: usize, S: Storage, B: RegisterIo, D: RegisterIo>(
     };
     // Actual capacitygetter059975 precedes diagnostics and prehook. Pmu300
     // selected052404 is pure NV_OK; early-owned return still resets diagnostics.
-    state.diagnostics.fill(0);
+    crate::le::idx::zero(&mut state.diagnostics);
     for i in 0..8 {
         state.diagnostics[4 + i * 0x58] = 0x34;
     }
@@ -309,7 +309,7 @@ pub fn supplied<const N: usize, S: Storage, B: RegisterIo, D: RegisterIo>(
         result.decision = Decision::Safety(Error::StorageBounds);
         return result;
     }
-    data[..provided.len()].copy_from_slice(provided);
+    crate::le::idx::copy(&mut data[..provided.len()], provided);
     temporary.bytes = provided.len();
     state.diagnostics[0] = 3;
     temporary.source = 3;
@@ -491,7 +491,10 @@ impl<S: Storage> Attempt<S> {
         )
         .map_err(Error::Bounds)?;
         self.observed.prom_validation = Some(validation.status);
-        state.diagnostics[0x10c..0x164].copy_from_slice(&validation.diagnostics);
+        crate::le::idx::copy(
+            &mut state.diagnostics[0x10c..0x164],
+            &validation.diagnostics,
+        );
         if validation.status != NvStatus::OK {
             return Ok(self.prom_failed(state));
         }
@@ -568,7 +571,7 @@ impl<S: Storage> Attempt<S> {
             session,
             time,
         );
-        state.diagnostics[0x164..0x1bc].copy_from_slice(&diagnostics);
+        crate::le::idx::copy(&mut state.diagnostics[0x164..0x1bc], &diagnostics);
         temporary.bytes = declared;
         let status = match result {
             Ok(status) => status,
@@ -653,7 +656,7 @@ impl<S: Storage> Attempt<S> {
                 .as_chunks::<4>()
                 .0
                 .iter()
-                .fold(0u32, |sum, b| sum.wrapping_add(u32::from_le_bytes(*b)));
+                .fold(0u32, |sum, b| sum.wrapping_add(crate::le::idx::u32(b, 0)));
             self.observed.cache_checksum_valid = Some(actual == checksum);
             if actual == checksum {
                 let temporary = self.temporary.as_mut().ok_or(Error::InvalidContinuation)?;
@@ -679,7 +682,7 @@ impl<S: Storage> Attempt<S> {
                     self.decision = Decision::Safety(Error::StorageBounds);
                     return Err(Error::StorageBounds);
                 }
-                target[..bytes].copy_from_slice(image);
+                crate::le::idx::copy(&mut target[..bytes], image);
                 temporary.bytes = bytes;
                 temporary.source = 4;
                 state.diagnostics[0] = 4;

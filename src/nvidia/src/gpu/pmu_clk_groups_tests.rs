@@ -91,6 +91,18 @@ fn controller_workaround_depends_on_board_sku_and_strict_changelist_bound() {
         }
     }
     assert!(parse(&bios[..0x75f]).is_none());
+    bios.resize(0x860, 0);
+    bios[10] += 1;
+    bios[11] -= 1;
+    bios[24..30].copy_from_slice(&[b'i', 2, 0x60, 0, 0, 8]);
+    bios[0x834..0x83c].copy_from_slice(b"G5030201");
+    assert_ne!(encode(&bios, ClkGroup::FreqController, None), original);
+    assert_eq!(
+        encode(&bios[..0x85f], ClkGroup::FreqController, None),
+        original
+    );
+    bios[25] = 1;
+    assert_eq!(encode(&bios, ClkGroup::FreqController, None), original);
 }
 
 fn encode(rom: &[u8], group: ClkGroup, cal: Option<&[(u8, i8, i8); ADC_COUNT]>) -> Vec<u8> {

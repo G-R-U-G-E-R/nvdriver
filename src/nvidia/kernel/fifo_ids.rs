@@ -47,6 +47,9 @@ struct Lock<'a> {
 }
 impl Drop for Lock<'_> {
     fn drop(&mut self) {
+        // SAFETY: `Lock` is only constructed by `lock()` after `nv_rs_pci_fifo_irq_lock`
+        // succeeded for `self.gpu.pci_token()`, returning `self.flags`; `self.gpu` remains live
+        // for the borrow lifetime `'a` so unlocking restores IRQ state on the matching device.
         unsafe { nv_rs_pci_fifo_irq_unlock(self.gpu.pci_token(), self.flags) }
     }
 }
@@ -54,6 +57,8 @@ fn lock(stored: &Stored) -> Lock<'_> {
     let gpu = &stored.gpu;
     Lock {
         gpu,
+        // SAFETY: `stored.gpu` holds a live `GpuLease` for the entire lifetime of `Stored`,
+        // so `gpu.pci_token()` is a valid live PCI device token for `nv_rs_pci_fifo_irq_lock`.
         flags: unsafe { nv_rs_pci_fifo_irq_lock(gpu.pci_token()) },
     }
 }
@@ -86,6 +91,8 @@ impl<T: deadline::Timer, D: FnMut(u16) -> Result<(), NvStatus>> deadline::Owner
 
     fn with_lock<R>(&mut self, operation: impl FnOnce(&mut Queue, &mut T) -> R) -> R {
         let _lock = lock(self.stored);
+        // SAFETY: `_lock` holds this GPU's FIFO IRQ spinlock, serializing all access to
+        // `self.stored.deadlines` for the duration of `operation`.
         operation(unsafe { &mut *self.stored.deadlines.get() }, self.timer)
     }
 
@@ -107,6 +114,12 @@ impl FifoNamespace {
     /// a self-pinning cycle. groups is its actual selected group capacity, not the
     /// RM GPU-instance count, hardware ceiling, or guessed channel capacity.
     pub unsafe fn attach_gv100(gpu: GpuLease, groups: u16) -> Result<Self, CreationFailure> {
+        // SAFETY: Process context is verified before calling `nv_rs_clock_store_alloc`, which
+        // returns zeroed `kvzalloc` storage; `ids::Registry` and `deadline::Queue` are plain
+        // integer/array types whose all-zero representation is valid (`Registry::EMPTY` /
+        // `Queue::EMPTY`); `gpu` and `references` are initialized via raw pointers before
+        // forming exclusive `&mut` references to `ids` and `deadlines` on this unpublished
+        // allocation.
         unsafe {
             if !nv_rs_clock_store_process_context() {
                 return Err(CreationFailure {
@@ -168,22 +181,42 @@ impl FifoNamespace {
         }
     }
     pub fn matches_gpu(&self, gpu: &GpuLease) -> bool {
-        self.pointer
-            .is_some_and(|p| unsafe { p.as_ref().gpu.same_owner(gpu) })
+        self.pointer.is_some_and(|p| {
+            // SAFETY: While `self.pointer` is `Some`, `FifoNamespace` owns a live reference
+            // count on the initialized `Stored` allocation and `gpu` is immutable until `close`.
+            unsafe { p.as_ref().gpu.same_owner(gpu) }
+        })
     }
+    /// Reserves a native channel/TSG ID pair from this namespace.
+    ///
+    /// Must be called from sleepable process context without holding any spinlock,
+    /// RCU read-side lock, or the GPU operation mutex on the current task (required by
+    /// `GpuLease::lock_register_io`, which is acquired solely to serialize against GPU
+    /// removal without issuing BAR0 register accesses).
     pub fn reserve_native_pair(&self) -> Result<ChannelIds, Error> {
+        // SAFETY: `nv_rs_clock_store_process_context` is a read-only kernel context check
+        // with no pointer arguments or preconditions.
         if !unsafe { nv_rs_clock_store_process_context() } {
             return Err(Error::Context);
         }
         let pointer = self.pointer.ok_or(Error::Closed)?;
+        // SAFETY: While `self.pointer` is `Some`, `FifoNamespace` owns a live reference count
+        // on the initialized `Stored` allocation (`close` requires `&mut self`).
         let stored = unsafe { pointer.as_ref() };
         stored.gpu.identity().map_err(Error::Gpu)?;
+        // SAFETY: Process context was checked above, no BAR0 MMIO reads/writes are issued
+        // through `_operation`, `_operation` is dropped on this task before returning, and no
+        // removal-held registry lock is acquired while holding it (only the leaf FIFO IRQ
+        // spinlock). Callers must not hold a spinlock, RCU read-side lock, or the GPU
+        // operation mutex when calling `reserve_native_pair`.
         let _operation = unsafe { stored.gpu.lock_register_io() }.map_err(Error::Gpu)?;
         let _lock = lock(stored);
         let refs = stored.references.load(Ordering::Relaxed);
         if refs == u32::MAX {
             return Err(Error::Busy);
         }
+        // SAFETY: `_lock` holds this GPU's FIFO IRQ spinlock, serializing all mutable access
+        // to `stored.ids`.
         let token = unsafe { &mut *stored.ids.get() }
             .reserve_pair()
             .map_err(Error::Ids)?;
@@ -195,8 +228,12 @@ impl FifoNamespace {
         })
     }
     pub fn live_count(&self) -> Result<usize, Error> {
+        // SAFETY: While `self.pointer` is `Some`, `FifoNamespace` owns a live reference count
+        // on the initialized `Stored` allocation.
         let stored = unsafe { self.pointer.ok_or(Error::Closed)?.as_ref() };
         let _lock = lock(stored);
+        // SAFETY: `_lock` holds this GPU's FIFO IRQ spinlock, synchronizing shared reads of
+        // `stored.ids`.
         Ok(unsafe { &*stored.ids.get() }.live_count())
     }
     /// # Safety
@@ -207,6 +244,9 @@ impl FifoNamespace {
         timer: &mut impl deadline::Timer,
         mode: deadline::Mode,
     ) -> Result<(), NvStatus> {
+        // SAFETY: While `self.pointer` is `Some`, `Stored` is live and initialized; `_lock`
+        // holds the FIFO IRQ spinlock synchronizing shared access to `stored.deadlines`, and
+        // caller's `# Safety` contract guarantees `timer` is IRQ-safe for this FIFO.
         unsafe {
             let stored = self.pointer.ok_or(NvStatus(0x40))?.as_ref();
             let _lock = lock(stored);
@@ -228,6 +268,9 @@ impl FifoNamespace {
         mode: deadline::Mode,
         expire: impl FnMut(u16) -> Result<(), NvStatus>,
     ) -> Result<Option<Result<(), NvStatus>>, NvStatus> {
+        // SAFETY: While `self.pointer` is `Some`, `Stored` is live and initialized; `matches_pci`
+        // verifies `pci` matches this namespace's GPU, and caller's `# Safety` contract
+        // satisfies `timer::service_fifo_interrupt`'s IRQ and teardown preconditions.
         unsafe {
             let stored = self.pointer.ok_or(NvStatus(0x40))?.as_ref();
             if !stored.gpu.matches_pci(pci.token()) {
@@ -246,14 +289,21 @@ impl FifoNamespace {
         let Some(pointer) = self.pointer else {
             return Ok(());
         };
+        // SAFETY: `nv_rs_clock_store_process_context` is a read-only kernel context check
+        // with no pointer arguments or preconditions.
         if !unsafe { nv_rs_clock_store_process_context() } {
             return Err(Error::Context);
         }
+        // SAFETY: While `self.pointer` is `Some`, `Stored` is live and initialized.
         let stored = unsafe { pointer.as_ref() };
         {
             let _lock = lock(stored);
             if stored.references.load(Ordering::Acquire) != 1
+                // SAFETY: `_lock` holds this GPU's FIFO IRQ spinlock, synchronizing shared reads
+                // of `stored.ids`.
                 || unsafe { &*stored.ids.get() }.live_count() != 0
+                // SAFETY: `_lock` holds this GPU's FIFO IRQ spinlock, synchronizing shared reads
+                // of `stored.deadlines`.
                 || unsafe { &*stored.deadlines.get() }.head().is_some()
             {
                 return Err(Error::Busy);
@@ -261,9 +311,16 @@ impl FifoNamespace {
         }
         // No external reservation remains, and &mut self excludes admission.
         // Preserve GPU pin if the actual CPU allocator cannot free in context.
+        // SAFETY: `references == 1` (observed with Acquire under `_lock`, which has now been
+        // dropped) and `&mut self` prove no other reference to `Stored` exists; `gpu` is moved
+        // out once and restored below if `nv_rs_clock_store_free` fails.
         let gpu = unsafe { ManuallyDrop::take(&mut (*pointer.as_ptr()).gpu) };
+        // SAFETY: Process context was checked above, no other reference to `Stored` exists,
+        // `gpu` has been taken out, and `pointer` was allocated by `nv_rs_clock_store_alloc`.
         let error = unsafe { nv_rs_clock_store_free(pointer.as_ptr().cast()) };
         if error != 0 {
+            // SAFETY: `nv_rs_clock_store_free` returned an error without freeing `pointer`, so
+            // `Stored` remains valid and `gpu` is written back in place for a later retry.
             unsafe {
                 ptr::addr_of_mut!((*pointer.as_ptr()).gpu).write(ManuallyDrop::new(gpu));
             }
@@ -282,9 +339,13 @@ impl ChannelIds {
         if !self.published {
             return Err(Error::Unpublished);
         }
+        // SAFETY: `self.group()?` verified `self.token.is_some()`, meaning this `ChannelIds`
+        // holds a live reference count on `Stored` (preventing `FifoNamespace::close`).
         let stored = unsafe { self.pointer.as_ref() };
         self.cancel_deadline()?;
         let _lock = lock(stored);
+        // SAFETY: `_lock` holds this GPU's FIFO IRQ spinlock, serializing all mutable access
+        // to `stored.deadlines`.
         unsafe { &mut *stored.deadlines.get() }
             .schedule(group, now, interval)
             .map_err(Error::Deadline)
@@ -292,8 +353,12 @@ impl ChannelIds {
 
     pub fn cancel_deadline(&mut self) -> Result<bool, Error> {
         let group = self.group()?;
+        // SAFETY: `self.group()?` verified `self.token.is_some()`, so this `ChannelIds` holds
+        // a live reference count on `Stored`.
         let stored = unsafe { self.pointer.as_ref() };
         let _lock = lock(stored);
+        // SAFETY: `_lock` holds this GPU's FIFO IRQ spinlock, serializing all mutable access
+        // to `stored.deadlines`.
         unsafe { &mut *stored.deadlines.get() }
             .cancel(group)
             .map_err(Error::Deadline)
@@ -312,6 +377,8 @@ impl ChannelIds {
             .ok_or(Error::Closed)
     }
     pub fn matches_gpu(&self, gpu: &GpuLease) -> bool {
+        // SAFETY: When `self.token.is_some()`, this `ChannelIds` holds a live reference count
+        // on `Stored`, keeping `Stored` and its immutable `gpu` field valid.
         self.token.is_some() && unsafe { self.pointer.as_ref().gpu.same_owner(gpu) }
     }
     /// Call before the FIRST possibly-visible hardware store, including one
@@ -337,14 +404,20 @@ impl ChannelIds {
         self.release()
     }
     fn release(&mut self) -> Result<(), Error> {
+        // SAFETY: `nv_rs_clock_store_process_context` is a read-only kernel context check
+        // with no pointer arguments or preconditions.
         if !unsafe { nv_rs_clock_store_process_context() } {
             return Err(Error::Context);
         }
         let Some(token) = self.token.as_ref() else {
             return Ok(());
         };
+        // SAFETY: `self.token` is `Some`, so this `ChannelIds` holds a live reference count
+        // on `Stored` (decremented only at the end of `release` after `self.token` is taken).
         let stored = unsafe { self.pointer.as_ref() };
         let _lock = lock(stored);
+        // SAFETY: `_lock` holds this GPU's FIFO IRQ spinlock, serializing all mutable access
+        // to `stored.deadlines`.
         let deadlines = unsafe { &mut *stored.deadlines.get() };
         if deadlines
             .expiry_in_flight(token.group())
@@ -354,6 +427,8 @@ impl ChannelIds {
         }
         deadlines.cancel(token.group()).map_err(Error::Deadline)?;
         let token = self.token.take().ok_or(Error::Closed)?;
+        // SAFETY: `_lock` holds this GPU's FIFO IRQ spinlock, serializing all mutable access
+        // to `stored.ids` (disjoint from `stored.deadlines`).
         if let Err((error, token)) = unsafe { &mut *stored.ids.get() }.release_pair(token) {
             self.token = Some(token);
             return Err(Error::Ids(error));

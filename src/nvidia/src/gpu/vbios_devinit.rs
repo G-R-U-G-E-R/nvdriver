@@ -787,7 +787,7 @@ pub fn pack_devinit_buffers(
     if let Some(bs_off) = img.boot_status_dmem_off {
         if let Some(z) = (bs_off as usize).checked_add(8) {
             if z.checked_add(4).is_some_and(|e| e <= layout.data_sz) {
-                copy_bytes(&mut data_buf[z..z + 4], &0u32.to_le_bytes());
+                crate::le::idx::put_u32(data_buf, z, 0);
             }
         }
     }
@@ -813,15 +813,15 @@ pub fn pack_devinit_buffers(
 /// Exact `_nv000286rm` 0x54-byte `RM_FLCN_BL_DMEM_DESC` for PMU HS Devinit.
 pub fn build_pmu_bl_desc(packed: &PackedDevinit, code_dma: u64, data_dma: u64) -> [u8; 0x54] {
     let mut desc = [0u8; 0x54];
-    desc[0x20..0x24].copy_from_slice(&4u32.to_le_bytes());
-    desc[0x24..0x2c].copy_from_slice(&code_dma.to_le_bytes());
-    desc[0x2c..0x30].copy_from_slice(&packed.non_sec_code_off.to_le_bytes());
-    desc[0x30..0x34].copy_from_slice(&packed.non_sec_code_size.to_le_bytes());
-    desc[0x34..0x38].copy_from_slice(&packed.sec_code_off.to_le_bytes());
-    desc[0x38..0x3c].copy_from_slice(&packed.sec_code_size.to_le_bytes());
-    desc[0x3c..0x40].copy_from_slice(&0u32.to_le_bytes());
-    desc[0x40..0x48].copy_from_slice(&data_dma.to_le_bytes());
-    desc[0x48..0x4c].copy_from_slice(&packed.data_buf_size.to_le_bytes());
+    crate::le::idx::put_u32(&mut desc, 0x20, 4);
+    crate::le::idx::put_u64(&mut desc, 0x24, code_dma);
+    crate::le::idx::put_u32(&mut desc, 0x2c, packed.non_sec_code_off);
+    crate::le::idx::put_u32(&mut desc, 0x30, packed.non_sec_code_size);
+    crate::le::idx::put_u32(&mut desc, 0x34, packed.sec_code_off);
+    crate::le::idx::put_u32(&mut desc, 0x38, packed.sec_code_size);
+    crate::le::idx::put_u32(&mut desc, 0x3c, 0);
+    crate::le::idx::put_u64(&mut desc, 0x40, data_dma);
+    crate::le::idx::put_u32(&mut desc, 0x48, packed.data_buf_size);
     desc
 }
 
@@ -990,7 +990,7 @@ pub fn inforom_validate_object_header(
     if packed.len() < 8 {
         return NvStatus(0x25);
     }
-    let actual_size = u16::from_le_bytes([packed[5], packed[6]]);
+    let actual_size = crate::le::idx::u16(packed, 5);
     if actual_size != expected_size {
         return NvStatus(0x25);
     }
@@ -1091,8 +1091,8 @@ pub fn inforom_unpack_object(fmt: &[u8], packed: &[u8], out: &mut [u8]) -> Resul
                     if oi + 8 > out.len() {
                         return Err(NvStatus(0x44));
                     }
-                    out[oi..oi + 4].copy_from_slice(&u32::from(b & 0xf).to_le_bytes());
-                    out[oi + 4..oi + 8].copy_from_slice(&u32::from(b >> 4).to_le_bytes());
+                    crate::le::idx::put_u32(out, oi, u32::from(b & 0xf));
+                    crate::le::idx::put_u32(out, oi + 4, u32::from(b >> 4));
                     oi += 8;
                     rem -= 2;
                 }
@@ -1107,7 +1107,7 @@ pub fn inforom_unpack_object(fmt: &[u8], packed: &[u8], out: &mut [u8]) -> Resul
                                 return Err(NvStatus(0x44));
                             }
                             let v = (b as i8) as i32 as u32;
-                            out[oi..oi + 4].copy_from_slice(&v.to_le_bytes());
+                            crate::le::idx::put_u32(out, oi, v);
                             oi += 4;
                         }
                         b'b' => {
@@ -1116,7 +1116,7 @@ pub fn inforom_unpack_object(fmt: &[u8], packed: &[u8], out: &mut [u8]) -> Resul
                             if oi + 4 > out.len() {
                                 return Err(NvStatus(0x44));
                             }
-                            out[oi..oi + 4].copy_from_slice(&u32::from(b).to_le_bytes());
+                            crate::le::idx::put_u32(out, oi, u32::from(b));
                             oi += 4;
                         }
                         b'w' => {
@@ -1125,8 +1125,8 @@ pub fn inforom_unpack_object(fmt: &[u8], packed: &[u8], out: &mut [u8]) -> Resul
                             if oi + 4 > out.len() {
                                 return Err(NvStatus(0x44));
                             }
-                            let v = u32::from(u16::from_le_bytes([s[0], s[1]]));
-                            out[oi..oi + 4].copy_from_slice(&v.to_le_bytes());
+                            let v = u32::from(crate::le::idx::u16(s, 0));
+                            crate::le::idx::put_u32(out, oi, v);
                             oi += 4;
                         }
                         b't' => {
@@ -1137,7 +1137,7 @@ pub fn inforom_unpack_object(fmt: &[u8], packed: &[u8], out: &mut [u8]) -> Resul
                             }
                             let v =
                                 u32::from(s[0]) | (u32::from(s[1]) << 8) | (u32::from(s[2]) << 16);
-                            out[oi..oi + 4].copy_from_slice(&v.to_le_bytes());
+                            crate::le::idx::put_u32(out, oi, v);
                             oi += 4;
                         }
                         b'd' => {
@@ -1146,7 +1146,7 @@ pub fn inforom_unpack_object(fmt: &[u8], packed: &[u8], out: &mut [u8]) -> Resul
                             if oi + 4 > out.len() {
                                 return Err(NvStatus(0x44));
                             }
-                            out[oi..oi + 4].copy_from_slice(s);
+                            crate::le::idx::copy(&mut out[oi..oi + 4], s);
                             oi += 4;
                         }
                         b'q' => {
@@ -1155,7 +1155,7 @@ pub fn inforom_unpack_object(fmt: &[u8], packed: &[u8], out: &mut [u8]) -> Resul
                             if oi + 8 > out.len() {
                                 return Err(NvStatus(0x44));
                             }
-                            out[oi..oi + 8].copy_from_slice(s);
+                            crate::le::idx::copy(&mut out[oi..oi + 8], s);
                             oi += 8;
                         }
                         _ => unreachable!(),
@@ -1241,7 +1241,7 @@ pub fn parse_inforom_directory(raw: &[u8]) -> Result<InfoRomDirectory, NvStatus>
         if !is_zero && !is_erased {
             entries[count] = InfoRomDirEntry {
                 object_type: [b0, b1, b2],
-                offset: u16::from_le_bytes([raw[off + 3], raw[off + 4]]),
+                offset: crate::le::idx::u16(raw, off + 3),
             };
             count += 1;
         }
@@ -1262,10 +1262,10 @@ pub fn parse_inforom_img(raw: &[u8]) -> Result<InfoRomImg, NvStatus> {
     let mut version_str = [0u8; 16];
     copy_bytes(&mut version_str, &raw[8..24]);
     let flags = [
-        u16::from_le_bytes([raw[24], raw[25]]),
-        u16::from_le_bytes([raw[26], raw[27]]),
-        u16::from_le_bytes([raw[28], raw[29]]),
-        u16::from_le_bytes([raw[30], raw[31]]),
+        crate::le::idx::u16(raw, 24),
+        crate::le::idx::u16(raw, 26),
+        crate::le::idx::u16(raw, 28),
+        crate::le::idx::u16(raw, 30),
     ];
     Ok(InfoRomImg {
         header,
@@ -1280,7 +1280,7 @@ pub fn parse_inforom_obd(raw: &[u8]) -> Result<InfoRomObd, NvStatus> {
     if !crate::le::idx::eq(&header.object_type, b"OBD") || header.size < 128 {
         return Err(NvStatus(0x25));
     }
-    let build_date = u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]);
+    let build_date = crate::le::idx::u32(raw, 8);
     let mut marketing_name = [0u8; 24];
     let mut serial_number = [0u8; 16];
     let mut part_number = [0u8; 20];
@@ -1323,8 +1323,8 @@ pub fn parse_inforom_ecc(raw: &[u8]) -> Result<InfoRomEcc, NvStatus> {
     }
     let (sbe_total, dbe_total) = match header.version {
         3 => {
-            let sbe = u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]) as u64;
-            let dbe = u32::from_le_bytes([raw[12], raw[13], raw[14], raw[15]]) as u64;
+            let sbe = crate::le::idx::u32(raw, 8) as u64;
+            let dbe = crate::le::idx::u32(raw, 12) as u64;
             (sbe, dbe)
         }
         4 if header.subversion == 1 => {
@@ -1343,12 +1343,8 @@ pub fn parse_inforom_ecc(raw: &[u8]) -> Result<InfoRomEcc, NvStatus> {
             (sbe, dbe)
         }
         5 | 6 => {
-            let sbe = u64::from_le_bytes([
-                raw[8], raw[9], raw[10], raw[11], raw[12], raw[13], raw[14], raw[15],
-            ]);
-            let dbe = u64::from_le_bytes([
-                raw[16], raw[17], raw[18], raw[19], raw[20], raw[21], raw[22], raw[23],
-            ]);
+            let sbe = crate::le::idx::u64(raw, 8);
+            let dbe = crate::le::idx::u64(raw, 16);
             (sbe, dbe)
         }
         _ => return Err(NvStatus(0x56)), // NV_ERR_NOT_SUPPORTED
@@ -1431,14 +1427,14 @@ pub fn parse_inforom_rrl(raw: &[u8]) -> Result<InfoRomRrl, NvStatus> {
     if !crate::le::idx::eq(&header.object_type, b"RRL") || header.size < 20 {
         return Err(NvStatus(0x25));
     }
-    let flags = u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]);
-    let raw_max = u32::from_le_bytes([raw[12], raw[13], raw[14], raw[15]]);
+    let flags = crate::le::idx::u32(raw, 8);
+    let raw_max = crate::le::idx::u32(raw, 12);
     let max_entry_count = if raw_max.wrapping_sub(1) > 0x1ff {
         0x200
     } else {
         raw_max
     };
-    let valid_entries = u32::from_le_bytes([raw[16], raw[17], raw[18], raw[19]]);
+    let valid_entries = crate::le::idx::u32(raw, 16);
     Ok(InfoRomRrl {
         header,
         flags,
@@ -1600,16 +1596,7 @@ pub fn parse_inforom_pbl(raw: &[u8]) -> Result<InfoRomPbl, NvStatus> {
     let take = (retired_count as usize).min(avail).min(8);
     for (idx, dst) in sample_pages.iter_mut().enumerate().take(take) {
         let off = 11 + idx * 8;
-        *dst = u64::from_le_bytes([
-            raw[off],
-            raw[off + 1],
-            raw[off + 2],
-            raw[off + 3],
-            raw[off + 4],
-            raw[off + 5],
-            raw[off + 6],
-            raw[off + 7],
-        ]);
+        *dst = crate::le::idx::u64(raw, off);
     }
     Ok(InfoRomPbl {
         header,
@@ -1628,9 +1615,9 @@ pub fn parse_inforom_pwr(raw: &[u8]) -> Result<InfoRomPwr, NvStatus> {
     }
     Ok(InfoRomPwr {
         header,
-        rated_tgp_mw: u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]),
-        max_tgp_mw: u32::from_le_bytes([raw[12], raw[13], raw[14], raw[15]]),
-        min_tgp_mw: u32::from_le_bytes([raw[16], raw[17], raw[18], raw[19]]),
+        rated_tgp_mw: crate::le::idx::u32(raw, 8),
+        max_tgp_mw: crate::le::idx::u32(raw, 12),
+        min_tgp_mw: crate::le::idx::u32(raw, 16),
     })
 }
 
@@ -1653,7 +1640,7 @@ pub fn parse_inforom_sen_with_checksum(raw: &[u8], verify: bool) -> Result<InfoR
     let mut first_nonzero_word = 0u32;
     for (idx, dst) in words.iter_mut().enumerate() {
         let off = 8 + idx * 4;
-        let w = u32::from_le_bytes([raw[off], raw[off + 1], raw[off + 2], raw[off + 3]]);
+        let w = crate::le::idx::u32(raw, off);
         *dst = w;
         if first_nonzero_word == 0 && w != 0 {
             first_nonzero_word = w;

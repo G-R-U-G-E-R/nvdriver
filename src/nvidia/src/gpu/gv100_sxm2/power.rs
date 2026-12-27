@@ -2,7 +2,38 @@
 //! and the measured watts separate. None of these comes from the SET buffer.
 
 use crate::gpu::gv100_pmu_tables::Sxm2Groups;
-use crate::le::get;
+use crate::le::{get, idx};
+
+/// `_nv058901rm`: E255 status, 0x30-byte header and 0x40-byte rows.
+/// All 22 stock PG503 GETs selected channels 24..27 (devices 11..14,
+/// type 0x10, stack selectors 0..3) and consumed each SFXP24.8 at +12.
+pub const THERM_BASE: u32 = 0x3dd30;
+pub const THERM_BYTES: usize = 0x3ff0;
+pub const THERM_STRIDE: usize = 0x40;
+pub(super) const STACK_WORDS: [usize; 4] = [0x63c, 0x67c, 0x6bc, 0x6fc];
+
+pub fn stack_request(bytes: &mut [u8]) -> Option<()> {
+    let b = bytes.get_mut(..THERM_BYTES)?;
+    idx::zero(b);
+    idx::put_u32(b, 0, 0x0023_0102);
+    idx::put_u32(b, 4, 29);
+    idx::put_u32(b, 8, 0x0f00_0000);
+    Some(())
+}
+
+/// Zero is also the pre-cleared value and the PMU's startup placeholder.
+/// Never substitute a partial maximum for a missing stack (SD-230).
+pub fn stack_maximum(bytes: &[u8]) -> Option<u8> {
+    let mut hottest = 0;
+    for offset in STACK_WORDS {
+        let word = get::u32(bytes, offset)?;
+        if word & 255 != 0 || !(1..=127).contains(&(word >> 8)) {
+            return None;
+        }
+        hottest = hottest.max((word >> 8) as u8);
+    }
+    Some(hottest)
+}
 
 pub const POLICY_STATUS_BASE: u32 = 0x27e00;
 pub const POLICY_STATUS_BYTES: usize = 0x10890;
@@ -26,8 +57,11 @@ pub struct PolicyReading {
 impl PolicyReading {
     /// Require a new status sample after each update, even if the request
     /// surface already contains the desired value.
-    pub fn confirms(self, requested_mw: u32, after: u64) -> bool {
-        self.stamp > after && self.client_mw == requested_mw && self.active_mw == requested_mw
+    pub fn confirmed_budget(self, requested_mw: u32, after: u64) -> Option<u32> {
+        // A lower arbitrated limit is binding, but cannot acknowledge a
+        // different FE client request. Never reload the thermal result as FE.
+        (self.stamp > after && self.client_mw == requested_mw && self.active_mw <= requested_mw)
+            .then_some(self.active_mw)
     }
 }
 

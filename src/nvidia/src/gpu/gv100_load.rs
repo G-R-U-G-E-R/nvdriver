@@ -291,11 +291,8 @@ fn set_4a0<B: RegisterIo>(
 fn byte(b: &[u8], o: usize) -> Result<u8, NvStatus> {
     b.get(o).copied().ok_or(NvStatus::INVALID_ARGUMENT)
 }
-fn bytes<const N: usize>(b: &[u8], o: usize) -> Result<[u8; N], NvStatus> {
-    crate::le::get::array(b, o).ok_or(NvStatus::INVALID_ARGUMENT)
-}
 fn word(b: &[u8], o: usize) -> Result<u32, NvStatus> {
-    bytes(b, o).map(u32::from_le_bytes)
+    crate::le::get::u32(b, o).ok_or(NvStatus::INVALID_ARGUMENT)
 }
 
 #[path = "gv100_access.rs"]

@@ -32,6 +32,12 @@ impl Mailbox {
         matches!((self.status() >> 8) & 255, NEXT | PROBE | COMMIT | ABORT)
     }
 
+    /// Called under the shared slot lock. A peer can delay new work, but
+    /// never prevent cancellation of a command already in flight.
+    pub fn submit_exclusive(&self, word: u64, now: u64, other_pending: bool) -> bool {
+        (!other_pending || (word >> 8) & 255 == ABORT) && self.submit(word, now)
+    }
+
     fn replace(&self, before: u64, after: u64) -> bool {
         self.state
             .compare_exchange(before, after, Ordering::AcqRel, Ordering::Acquire)
@@ -154,6 +160,15 @@ impl<'a> Lease<'a> {
     pub fn close(&self) {
         self.slot.close();
     }
+
+    /// Keep a non-admitting, pending state even after the worker drops its
+    /// lease. Only verified recovery may release this slot with Mailbox::close.
+    pub fn retain_recovery(&self, current: u8) {
+        self.slot.state.store(
+            self.token | ABORT << 8 | u64::from(current),
+            Ordering::Release,
+        );
+    }
 }
 
 #[cfg(test)]
@@ -181,6 +196,25 @@ mod tests {
         assert!(other.submit((2 << 16) | NEXT << 8 | 65, 5));
         assert!(!new.observe(65, LEASE_NS + 5));
         assert!(!new.advancing(65, LEASE_NS + 6));
+    }
+
+    #[test]
+    fn sxm2_cancel_reserves_peer_admission_until_recovery() {
+        let a = Mailbox::new();
+        let b = Mailbox::new();
+        let mut first = Lease::open(&a, 1 << 16).unwrap();
+        let _second = Lease::open(&b, 2 << 16).unwrap();
+        let next = |slot: &Mailbox| (slot.status() & !0xff00) | NEXT << 8;
+        assert!(a.submit_exclusive(next(&a), 1, b.pending()));
+        assert!(first.observe(65, 2));
+        assert!(first.applied(65, 70, 3));
+        assert!(a.submit_exclusive((1 << 16) | ABORT << 8 | 70, 4, true));
+        first.retain_recovery(70);
+        assert!(!b.submit_exclusive(next(&b), 5, a.pending()));
+        assert!(!a.submit(next(&a), 5));
+        assert!(!first.applied(70, 74, 6));
+        a.close();
+        assert!(b.submit_exclusive(next(&b), 7, a.pending()));
     }
 
     #[test]

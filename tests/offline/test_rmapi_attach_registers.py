@@ -136,6 +136,7 @@ if __name__ == "__main__":
         subprocess.run(
             [os.environ.get("CC", "cc"), "-std=c11", "-Wall", "-Wextra", "-Werror", src, "-o", binary],
             check=True,
+            timeout=60,
         )
         subprocess.run([binary], check=True, timeout=5)
         print("attach snapshot: optional failures publish all ones; an inapplicable read skips; other failures publish nothing")

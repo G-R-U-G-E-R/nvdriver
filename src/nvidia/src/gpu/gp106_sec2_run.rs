@@ -168,7 +168,7 @@ pub fn run<I: Services>(
         || state.resources.pinned
         || state.resources.space
         || state.resources.instance
-        || u32::from_le_bytes(descriptor[0x20..0x24].try_into().unwrap()) != 1
+        || crate::le::idx::u32(descriptor, 0x20) != 1
     {
         return Err(Error::State);
     }

@@ -81,6 +81,8 @@ impl DiscoveredCapacity {
     /// must close this self-pinning child before releasing its driver base ref.
     /// Caller must release the borrowed discovery operation guard first.
     pub unsafe fn into_namespace(self) -> Result<FifoNamespace, fifo_ids::CreationFailure> {
+        // SAFETY: Caller upholds the `# Safety` contract above (single namespace for this
+        // initialized FIFO, no borrowed discovery operation guard held).
         unsafe { FifoNamespace::attach_gv100(self.gpu, self.capacity.groups as u16) }
     }
 }
@@ -108,6 +110,8 @@ pub(crate) unsafe fn preempt_runlist(
     services: &mut dyn preempt::Services,
     poll_limit: Option<NonZeroU32>,
 ) -> Result<preempt::Wait, NvStatus> {
+    // SAFETY: Caller upholds the `# Safety` contract above (D0/BAR0 pinned, serialized against
+    // reset/removal, direct BAR routing admitted), and `gpu.matches_pci` is verified before access.
     unsafe {
         if gpu.identity() != Ok((0x14, 0)) || !gpu.matches_pci(pci.token()) {
             return Err(NvStatus(0x40));
@@ -143,6 +147,8 @@ pub(crate) unsafe fn expire_group(
     members: &mut [timeslice::Member],
     fallback: &mut timeslice::Member,
 ) -> Result<switch::Outcome, NvStatus> {
+    // SAFETY: Caller upholds the `# Safety` contract above (serialized admitted direct BAR route
+    // with live D0 lease and TSG state), and `gpu.matches_pci` is verified before access.
     unsafe {
         if gpu.identity() != Ok((0x14, 0)) || !gpu.matches_pci(pci.token()) {
             return Err(NvStatus(0x40));

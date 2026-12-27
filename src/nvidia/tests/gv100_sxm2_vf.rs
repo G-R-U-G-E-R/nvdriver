@@ -83,6 +83,64 @@ fn compare_programs(encoded: &[u8], captured: &[u8]) -> usize {
 }
 
 #[test]
+#[ignore = "needs the four PG503 PROM prefixes"]
+fn replay_sxm2_memory_thermal_policy() {
+    use nv_rs_core::gpu::{rom::PROM_BASE, thermal_power::ThermalPowerLimit};
+    use nv_rs_core::rmapi::nvml_ctrl::{
+        try_read_prom_vbios_thermal_policy_into, VbiosThermalPolicy,
+    };
+    let lab = PathBuf::from(std::env::var_os("GV100_POLICY_ORACLE").unwrap());
+    for bus in ["0100", "0200", "0300", "0400"] {
+        let rom = fs::read(lab.join(format!("{bus}.prom-prefix"))).unwrap();
+        let mut rows = VbiosThermalPolicy::EMPTY;
+        assert!(try_read_prom_vbios_thermal_policy_into(
+            false,
+            false,
+            |offset| {
+                let at = usize::try_from(offset.checked_sub(u64::from(PROM_BASE))?).ok()?;
+                Some(word(rom.get(at..at.checked_add(4)?)?, 0))
+            },
+            &mut rows,
+        ));
+        let policy = rows.memory_power_policy().expect("missing memory row");
+        let row = rows.indices[2];
+        let channel = rows.entries[usize::from(row)].ch_idx;
+        assert_eq!((row, channel), (1, 28));
+        println!("{bus}: {policy:?}, row={row}, channel={channel}");
+        let hot = u8::try_from(policy.fast_above.whole_celsius() + 1).unwrap();
+        let cool = u8::try_from(policy.release_below.whole_celsius() - 1).unwrap();
+        let bit = rom_bit::locate(&rom, 0).unwrap().offset;
+        let (base, expansion) = match bus {
+            "0100" | "0200" => (0xe400, 0x11c00),
+            _ => (0xe600, 0x10e00),
+        };
+        let vb = Vbios::new(&rom, bit, base, expansion).unwrap();
+        let (min, _, max) = nv_rs_core::gpu::gv100_pmu_tables::pwr_policy_tgp_limits(&vb).unwrap();
+        let mut limit = ThermalPowerLimit::new(Some(policy), min, max);
+        assert!(!limit.permits_memory_raise(None));
+        assert!(limit.permits_memory_raise(Some(cool)));
+        assert!(!limit.permits_memory_raise(Some(hot)));
+        let reduced = limit.tick(300_000, Some(250_000), Some(hot));
+        assert_eq!(reduced, 250_000 - policy.fast_mw);
+        assert!(reduced < 250_000);
+        assert_eq!(limit.tick(200_000, Some(200_000), Some(cool)), 200_000);
+        assert_eq!(limit.tick(300_000, Some(200_000), None), reduced);
+        assert!(!limit.permits_memory_raise(Some(cool)));
+        assert_eq!(limit.tick(300_000, None, Some(cool)), reduced);
+        let hold = u8::try_from(policy.down_above.whole_celsius()).unwrap();
+        assert_eq!(limit.tick(300_000, Some(200_000), Some(hold)), reduced);
+        let recovering = u8::try_from(policy.hold_from.whole_celsius() - 1).unwrap();
+        assert_eq!(
+            limit.tick(300_000, Some(200_000), Some(recovering)),
+            reduced + policy.up_mw
+        );
+        assert_eq!(limit.tick(300_000, Some(200_000), Some(cool)), 300_000);
+        assert!(limit.permits_memory_raise(Some(cool)));
+        println!("{bus}: hot sample={hot}, cool sample={cool}, limit={reduced} mW");
+    }
+}
+
+#[test]
 #[ignore = "needs stock PMGR, PERF, CLK and ADC fuse captures"]
 fn replay_sxm2_boot_groups() {
     let lab = PathBuf::from(std::env::var_os("GV100_POLICY_ORACLE").unwrap());
@@ -110,8 +168,21 @@ fn replay_sxm2_boot_groups() {
         for (i, (unit, class, _, size, _)) in SETUP_GROUPS.into_iter().enumerate() {
             let mut out = vec![0xee; size];
             setup.encode(i, &mut out).unwrap();
-            let stock = read(&format!("unit{unit:02x}-class{class:02x}.buf"));
+            let mut stock = read(&format!("unit{unit:02x}-class{class:02x}.buf"));
             assert_eq!(out.len(), stock.len());
+            if (unit, class) == (0x0e, 0x13) {
+                // SD-215: independently intersect the two captured device bounds.
+                // Verify the raw capture against the ROM and compare every byte.
+                use nv_rs_core::gpu::{gv100_pmu_tables::parse_volt_config, pmu_volt};
+                let pwm = parse_volt_config(&vb).unwrap();
+                assert_eq!(word(&stock, 0x1c), pwm.volt_min_uv);
+                assert_eq!(word(&stock, 0x20), pwm.volt_max_uv);
+                let low = pwm.volt_min_uv.max(pmu_volt::MIN_SAFE_VOLT_UV);
+                let high = pwm.volt_max_uv.min(pmu_volt::MAX_SAFE_VOLT_UV);
+                assert!(low <= high);
+                stock[0x1c..0x20].copy_from_slice(&low.to_le_bytes());
+                stock[0x20..0x24].copy_from_slice(&high.to_le_bytes());
+            }
             let diff = out.iter().zip(stock).position(|(a, b)| *a != b);
             assert_eq!(diff, None, "{bus} {unit:02x}/{class:02x}");
         }
@@ -144,7 +215,7 @@ fn replay_sxm2_boot_groups() {
             let diff = out.iter().zip(stock).position(|(a, b)| *a != b);
             assert_eq!(diff, None, "{bus} {group:?}");
         }
-        println!("{bus} boot groups matched, PMU TGP slot {slot}");
+        println!("{bus} boot groups matched with SD-215 bounds, PMU TGP slot {slot}");
         let p = rom_bit::find_bit_token(&rom, bit, rom_bit::BitTokenId::Perf)
             .unwrap()
             .unwrap();
@@ -169,10 +240,16 @@ fn replay_power_status(groups: &Sxm2Groups<'_>, read: &impl Fn(&str) -> Vec<u8>,
     ] {
         let mut raw = read(&format!("policy-status-{case}.buf"));
         let status = groups.policy_status(&raw).unwrap();
-        assert!(status.confirms(expected, stamp), "{bus} {case} {status:?}");
-        assert!(!status.confirms(expected, status.stamp));
+        assert_eq!(status.confirmed_budget(expected, stamp), Some(expected));
+        assert_eq!(status.confirmed_budget(expected, status.stamp), None);
         stamp = status.stamp;
         let b = 0x70 + usize::from(groups.tgp_slot()) * power::POLICY_STRIDE;
+        if expected == 200_000 {
+            raw[b + 0x24..b + 0x28].copy_from_slice(&300_000u32.to_le_bytes());
+            let capped = groups.policy_status(&raw).unwrap();
+            assert_eq!(capped.confirmed_budget(300_000, 0), Some(200_000));
+            assert_eq!(capped.confirmed_budget(200_000, 0), None);
+        }
         raw[b + 0x18] ^= 1;
         assert!(groups.policy_status(&raw).is_none());
         raw[b + 0x18] ^= 1;
@@ -180,6 +257,36 @@ fn replay_power_status(groups: &Sxm2Groups<'_>, read: &impl Fn(&str) -> Vec<u8>,
         assert!(groups.policy_status(&raw).is_none());
     }
     println!("{bus} stock 300/200/300 W policy and monitor copy-outs matched");
+}
+
+#[test]
+#[ignore = "needs stock PG503 THERM channel requests, reads and byte-validity maps"]
+fn replay_sxm2_stack_temperatures() {
+    let data = fs::read(std::env::var_os("GV100_THERM_ORACLE").unwrap()).unwrap();
+    let mut request = vec![0xee; power::THERM_BYTES];
+    power::stack_request(&mut request).unwrap();
+    let (records, rest) = data.as_chunks::<{ 4 + 4 * power::THERM_BYTES }>();
+    assert_eq!(records.len(), 22);
+    assert!(rest.is_empty());
+    for record in records {
+        let [stock, valid, reply, read] = record[4..].as_chunks::<{ power::THERM_BYTES }>().0
+        else {
+            panic!("truncated THERM capture");
+        };
+        assert!(valid.iter().all(|&b| b == 1));
+        assert_eq!(stock.as_slice(), request);
+        let words: Vec<_> = read
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .enumerate()
+            .filter(|(_, ok)| **ok == [1; 4])
+            .map(|(i, _)| word(reply, 4 * i))
+            .collect();
+        assert_eq!(words.len(), 4);
+        let hottest = u8::try_from(words.iter().max().unwrap() >> 8).unwrap();
+        assert_eq!(power::stack_maximum(reply), Some(hottest));
+    }
 }
 
 #[test]

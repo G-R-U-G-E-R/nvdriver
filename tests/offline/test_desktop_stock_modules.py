@@ -178,6 +178,75 @@ class DesktopStockModulesTests(unittest.TestCase):
                 "/lib/modules/test-kernel/kernel/nvidia-580srv-open/nvidia-drm.ko.zst",
             ])
 
+    def test_stage1_loads_a_580_dkms_build(self) -> None:
+        # Debian, Linux Mint and NVIDIA's own installer leave the stock modules in updates/dkms, with no
+        # kernel/nvidia-580* tree. The tree's name does not state the release, so the modules' version decides.
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            (work / "loader").write_text(_render_boot_loader_580())
+            (work / "cmdline").write_text("nv_rs_desktop=stage1\n")
+            (work / "sys/bus/pci/drivers/nvidia_rs/0000:01:00.0").mkdir(parents=True)
+            dkms = work / "modules/test-kernel/updates/dkms"
+            dkms.mkdir(parents=True)
+            files = [dkms / (name + ".ko.zst") for name in ("nvidia-modeset", "nvidia-drm")]
+            for file in files:
+                file.touch()
+            (work / "hooks").write_text(
+                "uname() { echo test-kernel; }\nmodprobe() { :; }\nmknod() { :; }\nudevadm() { :; }\n"
+                "modinfo() { case \"${!#}\" in */updates/dkms/*.ko) echo 550.163.01 ;; "
+                "*/updates/dkms/nvidia-drm.ko.zst) cat /work/drm-version ;; *) cat /work/version ;; esac; }\n"
+                "insmod() { case \"$1\" in */nvidia-modeset.ko*|*/nvidia-drm.ko*) "
+                "echo \"$1\" >> /work/loaded; test -f \"$1\" ;; *) : ;; esac; }\n"
+            )
+
+            def boot(version: str, drm_version: str | None = None) -> tuple[int, list[str]]:
+                (work / "version").write_text(version + "\n")
+                (work / "drm-version").write_text((drm_version or version) + "\n")
+                (work / "loaded").unlink(missing_ok=True)
+                proc = subprocess.run(
+                    ["bwrap", "--unshare-all", "--die-with-parent", "--cap-drop", "ALL",
+                     "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin",
+                     "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64",
+                     "--dev", "/dev", "--tmpfs", "/run", "--bind", tmp, "/work",
+                     "--ro-bind", str(work / "sys"), "/sys",
+                     "--ro-bind", str(work / "cmdline"), "/proc/cmdline",
+                     "--ro-bind", str(work / "modules"), "/usr/lib/modules", "--clearenv",
+                     "--setenv", "PATH", "/usr/bin:/bin", "--setenv", "BASH_ENV", "/work/hooks",
+                     "/bin/bash", "/work/loader"], capture_output=True, text=True, timeout=5,
+                )
+                loaded = work / "loaded"
+                return proc.returncode, loaded.read_text().splitlines() if loaded.exists() else []
+
+            rc, loaded = boot("580.178.04")
+            self.assertEqual(rc, 0)
+            self.assertEqual(loaded, ["/lib/modules/test-kernel/updates/dkms/" + file.name for file in files])
+
+            # A DKMS build of another release is not a 580 stock module: Stage 1 stops before it loads anything.
+            rc, loaded = boot("550.163.01")
+            self.assertNotEqual(rc, 0)
+            self.assertEqual(loaded, [])
+
+            # DKMS shares one directory across point releases. Reject a mixed pair before either insmod.
+            rc, loaded = boot("580.178.04", "580.196.07")
+            self.assertNotEqual(rc, 0)
+            self.assertEqual(loaded, [])
+
+            # A leftover of another release in one compression form does not hide the 580 build in the next.
+            for file in files:
+                file.with_suffix("").touch()
+            rc, loaded = boot("580.178.04")
+            self.assertEqual(rc, 0)
+            self.assertEqual(loaded, ["/lib/modules/test-kernel/updates/dkms/" + file.name for file in files])
+
+            # A complete Ubuntu tree still comes first.
+            ubuntu = work / "modules/test-kernel/kernel/nvidia-580-open"
+            ubuntu.mkdir(parents=True)
+            for file in files:
+                (ubuntu / file.name).touch()
+            rc, loaded = boot("580.178.04")
+            self.assertEqual(rc, 0)
+            self.assertEqual(loaded, ["/lib/modules/test-kernel/kernel/nvidia-580-open/" + file.name for file in files])
+
     def test_stage2_discovers_server_version_without_stock_drm(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)

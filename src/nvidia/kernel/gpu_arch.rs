@@ -33,6 +33,8 @@ unsafe impl Send for GpuArchOwner {}
 unsafe impl Sync for GpuArchOwner {}
 impl GpuArchOwner {
     fn create(base: NonZeroU64, key: Key) -> Result<Self, i32> {
+        // SAFETY: `nv_rs_clock_store_process_context` is a read-only kernel context check
+        // with no pointer arguments or preconditions.
         if !unsafe { nv_rs_clock_store_process_context() } {
             return Err(-11);
         }
@@ -42,9 +44,15 @@ impl GpuArchOwner {
         )
         .map_err(|_| -95)?;
         let pointer = NonNull::new(
+            // SAFETY: Process context was verified above; `nv_rs_clock_store_alloc` returns
+            // either null or a zeroed `size_of::<Inner>()` kernel allocation suitable for `Inner`.
             unsafe { nv_rs_clock_store_alloc(mem::size_of::<Inner>()) }.cast::<Inner>(),
         )
         .ok_or(-12)?;
+        // SAFETY: `pointer` is a freshly allocated, exclusively owned `Inner` buffer from
+        // `nv_rs_clock_store_alloc`. Every field is initialized via raw field pointers before
+        // any `&Inner` reference is formed, and `image.write` writes only within the 0x98-byte
+        // `image` array via unaligned 8-byte stores.
         unsafe {
             // Initialize each final field directly. No reference to uninitialized
             // Inner/image is formed, no padding is read, and no large aggregate
@@ -67,6 +75,8 @@ impl GpuArchOwner {
         })
     }
     fn inner(&self) -> Result<&Inner, i32> {
+        // SAFETY: While `self.inner` is `Some`, this `GpuArchOwner` holds a live reference
+        // count on the fully initialized, immutable `Inner` allocation.
         Ok(unsafe { self.inner.ok_or(-19)?.as_ref() })
     }
     pub fn try_clone(&self) -> Result<Self, i32> {
@@ -103,13 +113,21 @@ impl GpuArchOwner {
         let Some(pointer) = self.inner else {
             return Ok(());
         };
+        // SAFETY: `nv_rs_clock_store_process_context` is a read-only kernel context check
+        // with no pointer arguments or preconditions.
         if !unsafe { nv_rs_clock_store_process_context() } {
             return Err(-11);
         }
+        // SAFETY: `self.inner` holds a live reference count on the initialized `Inner`
+        // allocation, so `pointer` remains valid through the atomic decrement below.
         let inner = unsafe { pointer.as_ref() };
         let previous = inner.references.fetch_sub(1, Ordering::Release);
         if previous == 1 {
             fence(Ordering::Acquire);
+            // SAFETY: The acquire fence synchronizes with all prior releases, `previous == 1`
+            // proves this is the final reference, process context was checked above, and
+            // `pointer` came from `nv_rs_clock_store_alloc`. If freeing fails, the refcount is
+            // restored to 1 and `self.inner` is retained.
             let error = unsafe { nv_rs_clock_store_free(pointer.as_ptr().cast()) };
             if error != 0 {
                 inner.references.store(1, Ordering::Release);
@@ -170,10 +188,14 @@ impl<const N: usize> ArchitectureRegistry<N> {
         let result = owner.try_clone();
         match result {
             Ok(reference) => {
+                // SAFETY: `owner` is moved out of `ManuallyDrop` exactly once into the empty
+                // slot and is never accessed or dropped again in this function.
                 self.slots[index] = Some(unsafe { ManuallyDrop::take(&mut owner) });
                 Ok(reference)
             }
             Err(error) => {
+                // SAFETY: `owner` was not stored in `self.slots` and is dropped exactly once
+                // on this error path before returning.
                 unsafe { ManuallyDrop::drop(&mut owner) };
                 Err(error)
             }

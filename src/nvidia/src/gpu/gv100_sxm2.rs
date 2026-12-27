@@ -19,6 +19,9 @@ pub mod rpc;
 pub mod transition;
 pub mod trial;
 
+/// Stock divergence SD-271: stricter than the running GPU thermal tier.
+pub const HBM_ADMISSION_C: u32 = 70;
+
 /// PERF limit event, not the host's 13/0a notification. `_nv052457rm`
 /// passes message +4 to `_nv050826rm`; `_nv015017rm` consumes two pairs
 /// of clients (B3/B4, 98/99) with a 12-byte stride. All ones clears a vote.
@@ -273,7 +276,8 @@ impl Sxm2Profile {
 
     /// Read all four NAFLL requests under lock, not the driver's last target.
     /// The caller must independently verify the live PMU rail in this epoch.
-    /// The lab gate is stricter than normal temperature-based tier changes.
+    /// Valid warm readings must reach the running governor. Only promotion
+    /// and trial confirmation require the stricter HBM admission threshold.
     #[inline(never)]
     pub fn checked_registers(
         &self,
@@ -308,7 +312,7 @@ impl Sxm2Profile {
             return None;
         }
         let temp = boost::read_control_temperature(regs)?;
-        if temp >= 70 {
+        if !(1..125).contains(&temp) {
             return None;
         }
         let (memory, mask) = hbm_clock::survey_gv100_hbm_checked_with_mask(regs).ok()?;
@@ -400,6 +404,7 @@ impl Sxm2Profile {
 pub struct MonitorSample {
     pub stamp: u64,
     pub measured_mw: u32,
+    /// Effective budget, including any tighter PMU or host thermal vote.
     pub limit_mw: u32,
     pub applied: [u16; 4],
     pub requested_ndiv: u16,

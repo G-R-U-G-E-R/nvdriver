@@ -247,16 +247,12 @@ pub(crate) struct Registry<'a, 'p, 'n> {
 }
 impl Registry<'_, '_, '_> {
     pub(crate) fn dword(&mut self, key: &str) -> Result<Option<u32>, NvStatus> {
-        // Byte by byte through opaque values: the compiler's fill and copy
-        // routines cannot be called from this module.
-        let mut bytes: [u8; 64] = core::array::from_fn(|_| black_box(0));
         let name = key.as_bytes();
+        let mut bytes = [0u8; 64];
         if name.len() >= bytes.len() {
             return Err(NvStatus(0x40));
         }
-        for (destination, source) in bytes.iter_mut().zip(name) {
-            *destination = black_box(*source);
-        }
+        nv_rs_core::le::idx::copy(&mut bytes[..name.len()], name);
         let name = core::ffi::CStr::from_bytes_until_nul(&bytes).map_err(|_| NvStatus(0x40))?;
         let read = self.complete.read(name)?;
         Ok((read.status == NvStatus::OK).then_some(read.value))
@@ -330,6 +326,8 @@ pub(crate) fn software(
     mask_values: &mut MaskValues,
 ) -> Result<Software, i32> {
     let pci = guard.pci_token();
+    // SAFETY: caller holds `guard` (the GPU operation mutex) and the callback only reads
+    // retained software/registry views without re-acquiring the GPU operation mutex.
     unsafe {
         device_software::with(lease, guard, |mut view| {
             let default_us = view
@@ -339,9 +337,7 @@ pub(crate) fn software(
             // The GPU object as the PF constructor and the legacy HAL binding
             // (GPU+de0 from the BOOT0 register) left it.
             let mut software = view.parent.with_image(|image| {
-                let dword = |at: usize| {
-                    u32::from_le_bytes([image[at], image[at + 1], image[at + 2], image[at + 3]])
-                };
+                let dword = |at: usize| nv_rs_core::le::idx::u32(image, at);
                 Software {
                     default_us,
                     gpu,
@@ -355,7 +351,7 @@ pub(crate) fn software(
                     gpu_90e: image[0x90e] != 0,
                     gpu_914: image[0x914] != 0,
                     gpu_91f: image[0x91f] != 0,
-                    gpu_4de4: u16::from_le_bytes([image[0x4de4], image[0x4de5]]),
+                    gpu_4de4: nv_rs_core::le::idx::u16(image, 0x4de4),
                     gpu_cac: dword(0xcac),
                     gpu_de0: dword(0xde0),
                     overrides: Err(NvStatus::NOT_SUPPORTED),
@@ -363,16 +359,14 @@ pub(crate) fn software(
                 }
             })?;
             view.parent.with_image(|image| {
-                let dword = |at: usize| {
-                    image
-                        .get(at..at + 4)
-                        .map(|bytes| u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
-                };
                 mask_values.gpu_92b = image[0x92b] != 0;
-                mask_values.chip.architecture_d00 = dword(0xd00).unwrap_or(0);
-                mask_values.chip.implementation_d04 = dword(0xd04).unwrap_or(0);
-                mask_values.chip.selector_9e8 = dword(0x9e8).unwrap_or(0);
-                mask_values.gpu_5308 = dword(0x5308);
+                mask_values.chip.architecture_d00 =
+                    nv_rs_core::le::get::u32(image, 0xd00).unwrap_or(0);
+                mask_values.chip.implementation_d04 =
+                    nv_rs_core::le::get::u32(image, 0xd04).unwrap_or(0);
+                mask_values.chip.selector_9e8 =
+                    nv_rs_core::le::get::u32(image, 0x9e8).unwrap_or(0);
+                mask_values.gpu_5308 = nv_rs_core::le::get::u32(image, 0x5308);
             })?;
             let mut nbsi = InitialNbsi(view.platform);
             let mut registry = Registry {

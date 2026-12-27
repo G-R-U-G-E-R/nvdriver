@@ -320,13 +320,21 @@ impl<'a> ClkTables<'a> {
     /// and SKU into separate strings. `_nv060129rm` uses a strict upper
     /// changelist bound, not a test of the amount of installed HBM.
     fn legacy_g503(rom: &[u8], bit: u32) -> Option<bool> {
-        let Some(token) = rom_bit::find_bit_token(rom, bit, BitTokenId::InternalUse).ok()? else {
-            return Some(false);
+        // The clock lookup has already validated this directory. Use the same
+        // last in-bounds 'i' as the VFE workaround. An absent token is fine;
+        // a directory with only truncated 'i' payloads is not a known board.
+        let mut read = |at| rom.get(at).copied();
+        let dir = rom_bit::BitDirHeader::read_dimensions(&mut read, bit as usize)?;
+        let Some((version, at, size)) =
+            dir.find_token_of(&mut read, rom.len(), (BitTokenId::InternalUse, 0..=2), 0)
+        else {
+            let token = rom_bit::find_bit_token(rom, bit, BitTokenId::InternalUse).ok()?;
+            return token.is_none_or(|t| t.data_version > 2).then_some(false);
         };
-        if token.data_version != 2 || token.data_size != 0x60 {
+        if version != 2 || size != 0x60 {
             return Some(false);
         }
-        let data = rom.get(token.data_ptr as usize..)?.get(..0x60)?;
+        let data = rom.get(at..at + size)?;
         let sku = &data[0x38..0x3c];
         Some(
             idx::eq(&data[0x34..0x38], b"G503")
@@ -337,10 +345,6 @@ impl<'a> ClkTables<'a> {
 
     /// Table pointers above the legacy image length (`base`) are adjusted by `expansion`.
     pub fn parse(rom: &'a [u8], bit: u32, base: u32, expansion: u32) -> Option<Self> {
-        if !rom_bit::is_valid_bit_header_at(rom, bit as usize) {
-            return None;
-        }
-        let token = rom_bit::find_bit_token(rom, bit, BitTokenId::Clock).ok()??;
         let BitClockPtrs::V2 {
             clocks_table_ptr,
             clock_programming_ptr,
@@ -348,7 +352,7 @@ impl<'a> ClkTables<'a> {
             adc_table_ptr,
             freq_controller_table_ptr,
             ..
-        } = rom_bit::parse_bit_clock_ptrs(rom, &token).ok()?
+        } = rom_bit::parse_last_bit_clock_v2_ptrs(rom, bit)?
         else {
             return None;
         };
@@ -627,13 +631,15 @@ impl<'a> ClkTables<'a> {
                     set::u16(entry, offset + 2, get::u16(bios, 1).unwrap() & 0x3fff);
                 }
             }
-            // The initial zero-fill covers Falcon-unread alignment pads.
+            // Zero-filled here; on captured GV100 starts, stock `_nv052695rm` copies in
+            // `_nv020771rm` (`0x1a87e2..0x1a87f4`) and `_nv020773rm` (`0x1abe43..0x1abe56`)
+            // differ at pad offsets `+0x0f`, `+0x63`, `+0x67`, and on some boards `+0x5f`.
         }
         let mut first = 0;
         for (i, &program) in self.vf_programs.iter().enumerate() {
             let entry = clk_entry(out, PROG_SET, usize::from(program));
             let mut end = first + if i == 0 { GPC_VF_POINTS } else { 1 };
-            // SD-273: extend program 3 only. Subsequent DISP ranges follow
+            // SD-3157: extend program 3 only. Subsequent DISP ranges follow
             // its inclusive end even when one has the same MHz as MCLK.
             if i == 1
                 && let Some(l) = extra

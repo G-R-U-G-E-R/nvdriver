@@ -182,6 +182,11 @@ pub enum FixedSurface {
     VoltRailSet,
     /// Full GV100 `CLK_VF_POINT` `CMD_GET_STATUS` output window.
     ClkVfPointStatus,
+    /// `RM_PMU_UNIT_SEQ` script staging window (`0x0020_6f60`, up to `255` bytes;
+    /// stock divergence SD-193).
+    SeqScript,
+    /// PG503 THERM_CHANNEL GET_STATUS (distinct from the SET window).
+    ThermChannelStatus,
 }
 
 impl FixedSurface {
@@ -202,10 +207,19 @@ impl FixedSurface {
         Self::FanCoolerSet,
         Self::FanPolicySet,
     ];
-    const RELEASE_AFTER_RETIRE: [Self; 3] = [
+    const RELEASE_AFTER_RETIRE: [Self; 5] = [
         Self::VoltRailStatus,
         Self::VoltRailSet,
         Self::ClkVfPointStatus,
+        Self::SeqScript,
+        Self::ThermChannelStatus,
+    ];
+    /// Regions that only a clean reply and a completed retirement give back
+    /// (stock divergences SD-107 and SD-193).
+    const STRICT: [Self; 3] = [
+        Self::ClkVfPointStatus,
+        Self::SeqScript,
+        Self::ThermChannelStatus,
     ];
 
     const fn index(self) -> usize {
@@ -218,6 +232,8 @@ impl FixedSurface {
             Self::ClkVfPointStatus => 5,
             Self::FanCoolerSet => 6,
             Self::FanPolicySet => 7,
+            Self::SeqScript => 8,
+            Self::ThermChannelStatus => 9,
         }
     }
 
@@ -641,11 +657,15 @@ impl Elements {
         1 << (index % ELEMENTS)
     }
 
+    const fn is_in_use(&self, index: u32) -> bool {
+        self.in_use & Self::bit(index) != 0
+    }
+
     /// The advance of `_nv013390rm`: the tail passes free elements until it
     /// meets the head or an element still in use.
     fn advance(&mut self, head: u32) {
         for _ in 0..ELEMENTS {
-            if self.tail == head || self.in_use & Self::bit(self.tail) != 0 {
+            if self.tail == head || self.is_in_use(self.tail) {
                 return;
             }
             self.tail = (self.tail + 1) % ELEMENTS;
@@ -734,7 +754,7 @@ pub struct Transport {
     /// region: one byte per [`FixedSurface::index`] (`0..SEQUENCES` = owner,
     /// `SEQUENCES` = quarantined, `0xff` = unowned). The scalar keeps `Transport::default()` free of
     /// aggregate `memcpy`/`memset` lowering in the kernel object.
-    fixed_surface_owners: u64,
+    fixed_surface_owners: u128,
     /// Sticky same-object latch set when `shut_down` clears an active or
     /// cancelled live `0x0e/0x02` `VOLT_SET_VOLTAGE` or `VoltRailSet` command
     /// without confirmed retirement (stock divergence SD-36). Never cleared by
@@ -807,7 +827,7 @@ impl Default for Transport {
             // other zeroed fields and the in-place initialiser would become
             // a memset call, which check_kernel_module.py refuses.
             cancelled_off_lo: [core::hint::black_box(0); 32],
-            fixed_surface_owners: u64::MAX,
+            fixed_surface_owners: u128::MAX,
             voltage_authority_lost: false,
             cancelled_off_hi: [core::hint::black_box(0); 32],
             cancelled_element: [core::hint::black_box(0); SEQUENCES as usize],
@@ -912,7 +932,7 @@ impl Transport {
     fn set_fixed_surface_owner(&mut self, surface: FixedSurface, sequence: u8) {
         let shift = surface.index() * 8;
         self.fixed_surface_owners =
-            (self.fixed_surface_owners & !(0xff << shift)) | (u64::from(sequence) << shift);
+            (self.fixed_surface_owners & !(0xffu128 << shift)) | (u128::from(sequence) << shift);
     }
 
     /// Returns whether `surface` is held by a request or quarantined until PMU stop.
@@ -1103,7 +1123,7 @@ impl Transport {
         self.pending = None;
         self.cancelled_mask = 0;
         self.cancelled_volt_set_mask = 0;
-        self.fixed_surface_owners = u64::MAX;
+        self.fixed_surface_owners = u128::MAX;
         self.memory = None;
         self.elements = [Elements::default(); 2];
         self.execute_irregular = false;
@@ -1194,7 +1214,11 @@ impl Transport {
         let mut taken_messages = 0u32;
         loop {
             let head = io.read32(MSGQ_HEAD)?;
-            if head == io.read32(MSGQ_TAIL)? {
+            let tail = io.read32(MSGQ_TAIL)?;
+            if head >= ELEMENTS || tail >= ELEMENTS {
+                return Err(INVALID_STATE);
+            }
+            if head == tail {
                 return Ok(());
             }
             if taken_messages >= RECEIVE_LIMIT {
@@ -1202,14 +1226,19 @@ impl Transport {
             }
             taken_messages += 1;
             let position = io.read32(MSGQ_TAIL)?;
-            if position >= ELEMENTS {
+            if position >= ELEMENTS || position != tail {
                 return Err(INVALID_STATE);
             }
-            io.read32(MSGQ_HEAD)?;
+            Self::check_msgq_head_nonempty(io, position)?;
             let mut element = [0u8; MESSAGE_ELEMENT as usize];
             io.surface_read(MSGQ_OFFSET + position * MESSAGE_ELEMENT, &mut element)?;
             let message = MessageElement::parse(&element);
             let expected_number = self.next_number;
+            let before = (
+                expected_number,
+                self.irregular_messages,
+                self.execute_irregular,
+            );
             let frame_irregular = message.number != expected_number || !message.checksum_ok;
             if frame_irregular {
                 self.sxm2_blocked = true;
@@ -1225,7 +1254,7 @@ impl Transport {
             if rejected {
                 self.sxm2_blocked = true;
                 self.execute_irregular = true;
-                io.write32(MSGQ_TAIL, position)?;
+                self.store_msgq_tail(io, position, before)?;
                 self.rejected_messages = self.rejected_messages.saturating_add(1);
                 return Ok(());
             }
@@ -1239,7 +1268,8 @@ impl Transport {
                 return Err(NOT_SUPPORTED);
             }
             if taken > 4 {
-                io.read32(MSGQ_HEAD)?;
+                Self::check_msgq_head_nonempty(io, position)
+                    .map_err(|status| self.keep_queued(before, status))?;
             }
             // Byte by byte through opaque values: the kernel module cannot
             // call the compiler's copy routine.
@@ -1248,10 +1278,10 @@ impl Transport {
             }
             let declared = usize::from(message.length) + 4;
             if declared > taken {
-                io.write32(MSGQ_TAIL, position)?;
+                self.store_msgq_tail(io, position, before)?;
                 return Err(NOT_SUPPORTED);
             }
-            io.write32(MSGQ_TAIL, (position + 1) % ELEMENTS)?;
+            self.store_msgq_tail(io, (position + 1) % ELEMENTS, before)?;
             // Stock divergence SD-36: count a bad-checksum frame only after
             // consuming its slot, using the expected number as the basis.
             if !message.checksum_ok {
@@ -1275,7 +1305,9 @@ impl Transport {
                 let now = io.event_time()?;
                 self.statistics.record(now, &self.message);
                 let key = (self.message[5], self.message[6]);
-                if key == pmu_events::DETACHED {
+                // Stock divergence SD-240: the event must include the checksum
+                // at +0xe and pass both checksum and sequence-number validation.
+                if key == pmu_events::DETACHED && declared >= 0x10 && !frame_irregular {
                     self.detach_pending = false;
                 }
                 io.event(pmu_events::handler(key.0, key.1), &self.message)?;
@@ -1298,7 +1330,7 @@ impl Transport {
                     Some(pending) => pending.fixed_surface == Some(surface),
                     None => self.fixed_surface_owner(surface) == Some(sequence),
                 };
-                let vf_status = owns_surface(FixedSurface::ClkVfPointStatus);
+                let strict_surface = FixedSurface::STRICT.into_iter().any(owns_surface);
                 if owns_surface(FixedSurface::FanCoolerStatus) {
                     // Stock divergence SD-187: retire the command but keep its output
                     // unavailable. Reusing this sequence cannot clear the quarantine.
@@ -1313,9 +1345,9 @@ impl Transport {
                     && FixedSurface::THERM_AND_FAN_SETS
                         .iter()
                         .any(|&surface| self.fixed_surface_owner(surface) == Some(sequence));
-                // Stock divergences SD-36, SD-107 and SD-142: irregular replies
-                // cannot complete or retire these owners.
-                if mutating_voltage || vf_status || late_group_set {
+                // Stock divergences SD-36, SD-107, SD-142 and SD-193: irregular
+                // replies cannot complete or retire these owners.
+                if mutating_voltage || strict_surface || late_group_set {
                     // A polling waiter can drain past an unrelated late reply.
                     // Active replies and direct service still report the refusal.
                     if active.is_none() && self.in_poll {
@@ -1360,10 +1392,13 @@ impl Transport {
                 active.reply_copy = reply_copy;
             }
             let retired = self.retire(io, pending.slot);
-            if retired.is_err() && pending.fixed_surface == Some(FixedSurface::ClkVfPointStatus) {
+            if retired.is_err()
+                && let Some(surface) = pending.fixed_surface
+                && FixedSurface::STRICT.contains(&surface)
+            {
                 // Retirement may have partially released the command slot.
-                // Keep VF output unavailable for the rest of this session.
-                self.set_fixed_surface_owner(FixedSurface::ClkVfPointStatus, sequence);
+                // Keep the fixed surface unavailable for the rest of this session.
+                self.set_fixed_surface_owner(surface, sequence);
             }
             // The copy failed first, so its status is the one to report.
             copied.map(|_| ()).and(retired)?;
@@ -1405,6 +1440,36 @@ impl Transport {
             }
             Ok(ReplyCopy::CallerFull)
         }
+    }
+
+    fn check_msgq_head_nonempty<S: Io>(io: &mut S, position: u32) -> Result<(), NvStatus> {
+        let head = io.read32(MSGQ_HEAD)?;
+        if head >= ELEMENTS || head == position {
+            return Err(INVALID_STATE);
+        }
+        Ok(())
+    }
+
+    /// Stock divergence SD-36: the message is still queued after a failed check or store of its
+    /// position. Restore the expected number and the irregularity bookkeeping (`before`), so a
+    /// retry reads it as the same frame and a clean reply can retire.
+    fn keep_queued(&mut self, before: (u16, u32, bool), status: NvStatus) -> NvStatus {
+        (
+            self.next_number,
+            self.irregular_messages,
+            self.execute_irregular,
+        ) = before;
+        status
+    }
+
+    fn store_msgq_tail<S: Io>(
+        &mut self,
+        io: &mut S,
+        tail: u32,
+        before: (u16, u32, bool),
+    ) -> Result<(), NvStatus> {
+        io.write32(MSGQ_TAIL, tail)
+            .map_err(|status| self.keep_queued(before, status))
     }
 
     /// `_nv028653rm` for a reply, in time or late: the command memory, then
@@ -1665,7 +1730,7 @@ impl Transport {
             && !self.is_falcon_halted()
             && !self.has_lost_voltage_authority()
             && !self.has_unretired_voltage_mutation_or_rail_set()
-            && self.fixed_surface_owners == u64::MAX
+            && self.fixed_surface_owners == u128::MAX
             && !self.sxm2_blocked
             && self.pending.is_none()
             && self.cancelled_mask == 0
@@ -1800,6 +1865,7 @@ impl Transport {
                     (14, 0x12, 0) => Some(FixedSurface::VoltRailSet),
                     (20, 0x22, 0) => Some(FixedSurface::ThermDeviceSet),
                     (20, 0x23, 0) => Some(FixedSurface::ThermChannelSet),
+                    (20, 0x23, 1) => Some(FixedSurface::ThermChannelStatus),
                     _ => None,
                 }
             }
@@ -1824,7 +1890,7 @@ impl Transport {
         if request.len() > REQUEST_BYTES_LIMIT {
             return Ok(TOO_LARGE);
         }
-        request[0xc..0x10].fill(0);
+        crate::le::idx::zero(&mut request[0xc..0x10]);
         request[4] = STATUS_PRESET;
         match request[0] & 3 {
             0 => {}
@@ -1958,9 +2024,9 @@ impl Transport {
         let head_reg = self.command_head(queue);
         let heap_offset = u16::try_from(reserved).map_err(|_| INVALID_STATE)?;
         let index = io.read32(head_reg)?;
-        io.read32(head_reg)?;
-        io.read32(head_reg)?;
-        if index >= ELEMENTS {
+        let second = io.read32(head_reg)?;
+        let third = io.read32(head_reg)?;
+        if index >= ELEMENTS || second != index || third != index {
             return Err(INVALID_STATE);
         }
         // Only this function moves the head, so `index` stays valid while
@@ -1975,6 +2041,9 @@ impl Transport {
             if waited != NvStatus::OK {
                 return Ok(None);
             }
+        }
+        if self.elements[queue as usize].is_in_use(index) {
+            return Err(INVALID_STATE);
         }
         let (header, _) =
             command_header_with_scratch(index, heap_offset, sequence, request, scratch_bytes)

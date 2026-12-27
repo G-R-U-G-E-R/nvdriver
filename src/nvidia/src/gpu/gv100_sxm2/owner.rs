@@ -5,7 +5,7 @@ use super::{
     power::{self, PolicyReading, PowerReading},
     rpc::{self, Board, PmuClockLink},
     transition::{Fault, ObservedClocks, Outcome, SessionState},
-    MonitorSample, Sxm2Profile,
+    MonitorSample, Sxm2Profile, HBM_ADMISSION_C,
 };
 use crate::gpu::{
     gv100_pmu_tables::{self as pm, Sxm2Groups, SETUP_GROUPS},
@@ -128,7 +128,7 @@ impl<'a> Boot<'a> {
             self.groups
                 .emit(i, &mut |at, byte| data[at as usize] = byte)?;
             if g.class == 0x1c && self.profile.hbm.factory() != self.profile.hbm.target() {
-                // SD-273: P0 is slot 3, MCLK domain 2. Keep nominal and
+                // SD-3157: P0 is slot 3, MCLK domain 2. Keep nominal and
                 // minimum at factory so rollback needs no new table upload.
                 const MCLK: usize = 0x10 + 3 * 0x420 + 0x14 + 2 * 12;
                 let factory = self.profile.hbm.factory().khz() / 1000 * 1000;
@@ -295,13 +295,11 @@ impl Owner<'_> {
     }
 
     #[inline(never)]
-    fn apply_limit(&mut self, t: &mut Transport, io: &mut impl Io, target: u32) -> Option<()> {
+    fn apply_limit(&mut self, t: &mut Transport, io: &mut impl Io, target: u32) -> Option<u32> {
         let old = self.policy(t, io)?;
-        if !old.confirms(self.limit, 0) {
-            return None;
-        }
+        let active = old.confirmed_budget(self.limit, 0)?;
         if target == self.limit {
-            return Some(());
+            return Some(active);
         }
         self.ready(t, io)?;
         matches_surface(io, POLICY.surface, self.mirror)?;
@@ -317,11 +315,53 @@ impl Owner<'_> {
         matches_surface(io, POLICY.surface, self.mirror)?;
         rpc::group(t, io, 24, POLICY.class, false, 0x1e0).then_some(())?;
         let actual = self.policy(t, io)?;
-        if !actual.confirms(target, old.stamp) {
-            return None;
+        let active = actual.confirmed_budget(target, old.stamp)?;
+        self.limit = target;
+        Some(active)
+    }
+
+    /// Stock divergence SD-231: use the same host policy with the PMU's
+    /// temperatures. After THERM LOAD only the PMU may drive the serial ports.
+    #[inline(never)]
+    fn memory_budget(
+        &mut self,
+        t: &mut Transport,
+        board: &mut impl Board,
+        active: u32,
+        measured: PowerReading,
+    ) -> Option<(u32, bool)> {
+        self.ready(t, board)?;
+        let b = &mut self.work[..power::THERM_BYTES];
+        power::stack_request(b)?;
+        board.surface_write(power::THERM_BASE, b).ok()?;
+        board.bus_flush().ok()?;
+        // These four words have no timestamp. Verify the reset before posting
+        // so an ignored write cannot make a previous reading look current.
+        for offset in power::STACK_WORDS {
+            let mut word = [0; 4];
+            board
+                .surface_read(power::THERM_BASE + offset as u32, &mut word)
+                .ok()?;
+            if idx::u32(&word, 0) != 0 {
+                return None;
+            }
         }
-        self.limit = actual.active_mw;
-        Some(())
+        rpc::group(t, board, 20, 0x23, true, power::THERM_STRIDE).then_some(())?;
+        for offset in power::STACK_WORDS {
+            board
+                .surface_read(
+                    power::THERM_BASE + offset as u32,
+                    &mut b[offset..offset + 4],
+                )
+                .ok()?;
+        }
+        let celsius = power::stack_maximum(b);
+        let (host, cool) = board.memory_budget(self.limit, measured.mw, celsius);
+        let effective = active.min(host);
+        self.groups.power_bounds().contains(&effective).then_some((
+            effective,
+            cool && effective == self.limit && measured.mw < effective,
+        ))
     }
 
     #[inline(never)]
@@ -367,11 +407,13 @@ impl Owner<'_> {
         buf: &mut [u8; rpc::CHANGE_BYTES],
     ) -> Option<(u32, PowerReading)> {
         self.ready(t, board)?;
-        if self.session.is_some() || !self.policy(t, board)?.confirms(self.limit, 0) {
+        if self.session.is_some() {
             return None;
         }
+        let active = self.policy(t, board)?.confirmed_budget(self.limit, 0)?;
         let initial = self.power(t, board)?;
         self.stamp = initial.stamp;
+        let (_, may_raise) = self.memory_budget(t, board, active, initial)?;
         let epoch = self.refresh(t, board)?;
         let r = board.read_board(t)?;
         let view = self
@@ -383,7 +425,11 @@ impl Owner<'_> {
         {
             return None;
         }
-        if !self.profile.hbm.tuning() && self.profile.hbm.target() != r.memory {
+        if !self.profile.hbm.tuning()
+            && self.profile.hbm.target() != r.memory
+            && r.temperature_c < HBM_ADMISSION_C
+            && may_raise
+        {
             // SD-134: no retry of a partial boot via arm(), even if an
             // immediate PLL rollback succeeded. Only the return path remains.
             self.blocked = true;
@@ -508,7 +554,7 @@ impl Owner<'_> {
             return None;
         }
         self.failure_stage = 2;
-        self.apply_limit(t, board, target)?;
+        let active = self.apply_limit(t, board, target)?;
         self.failure_stage = 3;
         let measured = self.power(t, board)?;
         if measured.stamp < self.stamp {
@@ -518,6 +564,8 @@ impl Owner<'_> {
             return Some((self.limit, measured));
         }
         self.stamp = measured.stamp;
+        self.failure_stage = 9;
+        let (effective, may_raise) = self.memory_budget(t, board, active, measured)?;
         self.failure_stage = 4;
         let epoch = self.refresh(t, board)?;
         self.failure_stage = 5;
@@ -530,21 +578,17 @@ impl Owner<'_> {
         let s = MonitorSample {
             stamp: measured.stamp,
             measured_mw: measured.mw,
-            limit_mw: self.limit,
+            limit_mw: effective,
             applied: r.ndiv,
             requested_ndiv: r.requested_ndiv,
             perf_ceiling_khz: r.perf_ceiling_khz,
             temperature_c: r.temperature_c,
         };
         let mut link = PmuClockLink::new(t, board, self.profile, buf);
-        let result = self.session.as_mut()?.tick(&mut link, &view, s);
+        let result = self.session.as_mut()?.tick(&mut link, &view, s, self.limit);
         match result {
             Ok(Outcome::Unchanged | Outcome::Applied(_)) => {
-                if self.profile.hbm.tuning()
-                    && board.trial_requested()
-                    && measured.mw < self.limit
-                    && let Some(next) = self.profile.hbm.next_step(r.memory)
-                {
+                if self.profile.hbm.tuning() && r.temperature_c < HBM_ADMISSION_C && may_raise {
                     // SD-271: never force boot P0 or undo a power vote for a trial.
                     self.failure_stage = 8;
                     let now = board.read_board(t)?;
@@ -556,7 +600,9 @@ impl Owner<'_> {
                         && now.requested_ndiv == r.requested_ndiv
                         && now.perf_ceiling_khz == r.perf_ceiling_khz
                         && now.rail_uv == r.rail_uv
-                        && now.temperature_c < 70
+                        && now.temperature_c < HBM_ADMISSION_C
+                        && board.trial_requested()
+                        && let Some(next) = self.profile.hbm.next_step(r.memory)
                         && self
                             .profile
                             .snapshot(self.work, epoch, epoch, now.rail_uv, next)
@@ -585,5 +631,5 @@ fn same_controls(
     actual: super::transition::Readback,
 ) -> bool {
     expected.temperature_c = actual.temperature_c;
-    actual.temperature_c < 70 && actual == expected
+    actual.temperature_c < HBM_ADMISSION_C && actual == expected
 }

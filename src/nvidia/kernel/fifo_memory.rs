@@ -38,6 +38,10 @@ impl FifoMemory {
     /// grant initialized FIFO/GR authority or authorize physical submission.
     #[allow(clippy::result_large_err)] // retain complete OS/GPU cleanup ownership
     pub unsafe fn prepare(lease: GpuLease, pci: *mut c_void, bits: u8) -> Result<Self, Failure> {
+        // SAFETY: caller upholds `prepare`'s safety contract (`pci` matches `lease`, serialized
+        // with lookup/removal); `lease.matches_pci(pci)` confirms ownership, `lock_register_io`
+        // serializes this GPU's operation mutex in sleepable non-recursive context and drops
+        // `_operation` before returning, and `LinuxDma::from_owned_pci` binds to the owned `pci`.
         unsafe {
             let mut owner = Self {
                 pool: None,
@@ -158,6 +162,8 @@ impl FifoMemory {
             nv_rs_core::le::idx::put_u32(slot, 0, *word);
         }
         let lease = self.lease.as_ref().ok_or(Error::State)?;
+        // SAFETY: `lease` is this owner's live `GpuLease`; `lock_register_io` acquires this GPU's
+        // sleepable operation mutex non-recursively and drops `_operation` on the acquiring task.
         let _operation = unsafe { lease.lock_register_io() }.map_err(Error::Lifetime)?;
         self.configured = false;
         let pool = self.pool.as_mut().ok_or(Error::State)?;
@@ -203,6 +209,9 @@ impl FifoMemory {
     /// The channel is owned/initialized and GPU GET writes obey the GV100 USERD
     /// coherent32-bit protocol. Reading GET is not compute/engine completion.
     pub unsafe fn read_gp_get(&self) -> Result<u32, Error> {
+        // SAFETY: `self.active()` and `self.frozen()` ensure the coherent USERD mapping is pinned
+        // and live; `lock_register_io` acquires this GPU's operation mutex and drops `_operation`
+        // before returning; caller upholds `read_gp_get`'s USERD protocol safety contract.
         unsafe {
             self.active()?;
             if !self.frozen() {
@@ -232,6 +241,10 @@ impl FifoMemory {
     /// GET and published all GPFIFO/pushbuffer writes. GPU never writes GP_PUT.
     /// Doorbell submission remains a separate owned hardware operation.
     pub unsafe fn write_gp_put(&self, value: u32) -> Result<(), Error> {
+        // SAFETY: `self.active()`, `self.frozen()`, and `value < self.entries` ensure the pinned
+        // coherent USERD mapping is live and `value` is in range; `lock_register_io` acquires this
+        // GPU's operation mutex and drops `_operation` before returning; caller upholds
+        // `write_gp_put`'s producer-lock and GPFIFO publication contract.
         unsafe {
             self.active()?;
             if !self.frozen() || value >= self.entries {
@@ -298,6 +311,8 @@ impl FifoMemory {
             self.unmanaged = None;
         }
         if let Some(mut lease) = self.lease.take() {
+            // SAFETY: all DMA mappings and backends above have been released (`self.pool` and
+            // `self.unmanaged` are `None`), and `self.lease.take()` ensures `lease` is dropped once.
             unsafe { ManuallyDrop::drop(&mut lease) }
         }
         self.closed = true;

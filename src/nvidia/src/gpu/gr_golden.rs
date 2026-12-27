@@ -740,8 +740,8 @@ fn replay_bundle_list<I: Io>(io: &mut I, list: &[u8]) -> NvStatus {
     let mut last_data = 0u32;
     let mut first = true;
     for chunk in list.as_chunks::<8>().0 {
-        let addr = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-        let data = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+        let addr = crate::le::idx::u32(chunk, 0);
+        let data = crate::le::idx::u32(chunk, 4);
         if first || data != last_data {
             io.write32(FE_BUNDLE_DATA, data);
             last_data = data;
@@ -768,8 +768,8 @@ fn replay_veid_bundle_list<I: Io>(io: &mut I, list: &[u8]) -> NvStatus {
     let mut last_data = 0u32;
     let mut first = true;
     for chunk in list.as_chunks::<8>().0 {
-        let addr = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-        let data = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+        let addr = crate::le::idx::u32(chunk, 0);
+        let data = crate::le::idx::u32(chunk, 4);
         if first || data != last_data {
             io.write32(FE_BUNDLE_DATA, data);
             last_data = data;

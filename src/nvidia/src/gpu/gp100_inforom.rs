@@ -45,7 +45,8 @@ const BLOCK: u32 = 0x80;
 /// Block header size.
 const BLOCK_HEADER: u32 = 16;
 /// `"JFFS"` read as a little-endian dword.
-const MAGIC: u32 = u32::from_le_bytes(*b"JFFS");
+const MAGIC: u32 =
+    b'J' as u32 | ((b'F' as u32) << 8) | ((b'F' as u32) << 16) | ((b'S' as u32) << 24);
 /// Largest area accepted (both P100s use 0x8000).
 const MAX_AREA: u32 = 0x1_0000;
 /// Object headers kept for `GET_INFOROM_OBJECT_VERSION`.
@@ -228,15 +229,13 @@ struct Header {
 
 impl Header {
     fn from_words(w0: u32, w1: u32) -> Self {
-        let a = w0.to_le_bytes();
-        let b = w1.to_le_bytes();
         Self {
             words: [w0, w1],
-            state: a[0],
-            tag: [a[1], a[2], a[3]],
-            offset: u16::from_le_bytes([b[0], b[1]]),
-            len: b[2],
-            seq: b[3],
+            state: w0 as u8,
+            tag: [(w0 >> 8) as u8, (w0 >> 16) as u8, (w0 >> 24) as u8],
+            offset: w1 as u16,
+            len: (w1 >> 16) as u8,
+            seq: (w1 >> 24) as u8,
         }
     }
 
@@ -455,7 +454,7 @@ fn assemble<F: FnMut(u64) -> Option<u32>>(
         }
         at += 1;
     }
-    let size_ok = usize::from(u16::from_le_bytes([buf[5], buf[6]])) == buf.len();
+    let size_ok = usize::from(crate::le::idx::u16(buf, 5)) == buf.len();
     Some(size_ok && buf[0] == tag[0] && buf[1] == tag[1] && buf[2] == tag[2])
 }
 

@@ -25,7 +25,10 @@ pub(in crate::gpu) fn allowed(req: &[u8], scratch: usize) -> bool {
         if req[17] == 1 {
             return matches!(
                 (unit, class, scratch),
-                (13, 5, 0x110) | (24, 0x28, 0x60) | (24, 0x29, 0x7d0)
+                (13, 5, 0x110)
+                    | (20, 0x23, super::power::THERM_STRIDE)
+                    | (24, 0x28, 0x60)
+                    | (24, 0x29, 0x7d0)
             );
         }
         if req[17] != 0 {
@@ -214,6 +217,9 @@ pub enum MemoryBoot {
 /// by borrowing the transport through the IRQ/event callback.
 pub trait Board: fbq::Io {
     fn owns_clocks(&self) -> bool;
+    /// Publish this sample and apply the VBIOS memory row to the host vote.
+    /// The second result permits a promotion only with fresh thermal headroom.
+    fn memory_budget(&mut self, request: u32, mw: u32, celsius: Option<u8>) -> (u32, bool);
     fn read_board(&mut self, transport: &mut fbq::Transport) -> Option<Readback>;
     fn raise_memory(
         &mut self,

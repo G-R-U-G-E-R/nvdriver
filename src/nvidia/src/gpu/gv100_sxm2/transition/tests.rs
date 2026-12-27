@@ -83,7 +83,12 @@ fn four_clocks_require_the_whole_memory_and_rail_observation() {
         assert!(profile.factory_report(&mut regs, 718_750).is_none());
         regs.0.insert(addr, boost::NAFLL_LOCKED_MASK);
     }
-    regs.0.insert(boost::THERM_TEMP_C, 70);
+    for temp in [70, boost::TEMP_WARM_ENTER_C, 82] {
+        regs.0.insert(boost::THERM_TEMP_C, temp);
+        assert_eq!(sample(&mut regs), Some((HIGH, MEMORY, temp)));
+        assert!(profile.factory_report(&mut regs, 718_750).is_some());
+    }
+    regs.0.insert(boost::THERM_TEMP_C, 0);
     assert!(sample(&mut regs).is_none());
     assert!(profile.factory_report(&mut regs, 718_750).is_none());
 }
@@ -273,6 +278,22 @@ fn setup(
         notifications: Vec::new(),
     };
     (Session::new(profile, link).unwrap(), view, sample)
+}
+
+#[test]
+fn sxm2_warm_readback_reduces_the_clock_without_fencing_the_session() {
+    let bytes = status();
+    let (mut owner, view, mut sample) = setup(&bytes, [96; 4], Injection::None);
+    sample.temperature_c = boost::TEMP_WARM_ENTER_C;
+    owner.link.live.temperature_c = sample.temperature_c;
+    let Outcome::Applied(plan) = owner.tick(&view, sample).unwrap() else {
+        panic!("a verified warm sample must lower the ceiling");
+    };
+    assert_eq!(plan.ndiv, BOOT);
+    assert_eq!(owner.confirmed(), Some(BOOT));
+    sample.stamp += 1;
+    sample.applied = BOOT;
+    assert_eq!(owner.tick(&view, sample), Ok(Outcome::Unchanged));
 }
 
 #[test]

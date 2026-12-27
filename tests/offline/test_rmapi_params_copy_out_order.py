@@ -38,7 +38,7 @@ class ParamsCopyOutOrder(unittest.TestCase):
             exe = Path(tmp) / "copy_out"
             subprocess.run(
                 [*cc_cmd(), "-std=gnu11", "-Wall", "-Werror", "-x", "c", "-", "-o", str(exe)],
-                check=True, text=True, input=FIXTURE.replace("TAIL", copy_out_tail()),
+                check=True, text=True, input=FIXTURE.replace("TAIL", copy_out_tail()), timeout=60,
             )
             run_probe(exe, "rmapi_params_copy_out_order")
 

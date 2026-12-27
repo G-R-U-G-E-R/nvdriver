@@ -20,11 +20,13 @@ FUNCTIONS = [
     "pmu_write_group",
     "pmu_ask_vfe_vars",
     "pmu_power_read_has_no_time",
+    "pmu_tick_is_short",
     "pmu_power_read_blocked",
     "pmu_power_read",
     "pmu_check_input_limits",
     "pmu_has_input_limits",
     "pmu_inputs_unwatched",
+    "runtime_hbm_temp_and_limit",
     "startup_gpc_within_power_cap",
     "board_inputs_unwatched", "seed_power_cap_gov", "pmu_upload_groups_sequence",
     "pmu_log_power_floor",
@@ -41,15 +43,20 @@ FUNCTIONS = [
     "read_vid0_pwm_pair",
     "pmu_read_vid_pwm",
     "pmu_exec_boardobjgrp_rpc",
+    "pmu_require_clean_reply",
+    "pmu_exec_clean_rpc",
     "pmu_exec_unit_grp_rpc",
     "pmu_exec_volt_grp_rpc",
     "runtime_pmu_therm_load",
+    "run_pmu_sequence",
     "pmu_fan_session_open",
     "pmu_fan_group_set",
+    "pmu_fan_startup_pmu_alive",
     "runtime_pmu_fan_start",
     "pmu_fan_start_commands",
     "pmu_fan_load_on",
     "teardown_gv100_pmu_fan",
+    "show_fan_in_hwmon",
     "runtime_pmu_fan_status",
     "pmu_fan_cooler_status",
     "pmu_surface_at",
@@ -80,14 +87,21 @@ FUNCTIONS = [
     "runtime_pmu_volt_step_live",
     "runtime_pmu_volt_ask",
     "runtime_pmu_volt_load",
+    "runtime_pmu_volt_load_for_power",
+    "pmu_encode_clk_group",
+    "pmu_send_clk_group",
+    "runtime_pmu_clk_load_groups",
     "runtime_pmu_volt_init_and_scale",
     "runtime_pmu_volt_restore_to",
     "transport_has_failed",
     "clear_pmu_volt_if_transport_failed",
     "rail_supports_ndiv",
     "active_safety_ndiv_cap",
+    "volt_ceiling_uv",
+    "volt_bounds_allow",
     "cap_ndiv_for_pmu_volt_ceiling",
-    "vbios_vf_volt_bounds",
+    "runtime_vbios_volt_bounds",
+    "compute_startup_gpc_and_volt",
     "wake_pwm_fallback_cap",
     "retry_pending_idle_volt_drop",
     "runtime_apply_p8_clock",
@@ -146,6 +160,7 @@ def extract_production(bringup_path: Path) -> str:
         body = body.replace("io.parts.fixed.surface_bytes", "io.surface.len() as u64")
         body = body.replace("crate::clock::", "clock::")
         body = body.replace("fan_cooler_words(io.registers)", "fan_cooler_words(&mut io.registers)")
+        body = body.replace("runtime_hbm_temperature(io.registers)", "runtime_hbm_temperature(&mut io.registers)")
         if name in ("pmu_read_vid_pwm", "runtime_pmu_volt_sample_verified_status"):
             # The host fixture owns its registers. The kernel PmuIo borrows them.
             body = body.replace("read_vid0_pwm_pair(io.registers)", "read_vid0_pwm_pair(&mut io.registers)")
@@ -169,6 +184,11 @@ def extract_production(bringup_path: Path) -> str:
         if name == "retry_startup_volt":
             body = body.replace("regs: &mut LockedGpuRegisters", "io: &mut PmuIo<'_, '_>")
             body = body.replace("        regs,\n", "        io,\n")
+        if name == "runtime_vbios_volt_bounds":
+            body = body.replace("unsafe { (*(*parts_ptr).persist.as_ptr()).vbios_volt_bounds }",
+                                "(*parts_ptr.vbios_volt_bounds.borrow())")
+        if name == "compute_startup_gpc_and_volt":
+            body = body.replace("pci: *mut c_void", "pci: u32")
         if name == "runtime_rail_uv_for_ndiv":
             body = body.replace("crate::gpu::", "gpu::")
         if name == "runtime_startup_pmu_volt_and_pmgr":
@@ -197,11 +217,36 @@ def extract_production(bringup_path: Path) -> str:
     assert "(&raw mut (*place).fan).write(None);" in source
     assert "(&raw mut (*place).therm_loaded).write(false);" in source
     assert "(&raw mut (*place).transport).write(pmu_fbq::Transport::default());" in source
+    assert "(&raw mut (*place).volt_groups_loaded).write(None);" in source
+    assert "(&raw mut (*place).clk_groups_loaded).write(false);" in source
     # A failed fan start raises no clock and skips the runtime. Its error then takes the way of a failed CE set-up.
-    for check in ("if runtime_result.is_err() {\n        return false;\n    }\n    if nvlink_ready {",
-                  "let start_gpc = if runtime_result.is_ok() { req_gpc } else { 0 };", "live_volt_uv,\n" + " " * 36 + "runtime_result.is_ok(),",
-                  "if goes_on && precharged {\n            init_hbm_snap.ndiv\n        } else {\n            0\n        },"):
+    for check in ("if runtime_result.is_ok() && (!hbm_verified || !fan_alive) {\n"
+                  "        *runtime_result = Err(crate::bar1_bringup::RuntimeHoldError::Startup(-5));\n    }\n"
+                  "    // A failed start leaves the existing teardown to restore the saved clocks.\n"
+                  "    if runtime_result.is_err() {\n        return false;\n    }\n    if nvlink_ready {",
+                  "let fan_alive = pmu_fan_startup_pmu_alive(io);\n"
+                  "                                let ce_ready = runtime_prepare_ce_and_video(\n"
+                  "                                    io,\n"
+                  "                                    nvlink_ready,\n"
+                  "                                    skip_nvdec,\n"
+                  "                                    hbm_verified,\n"
+                  "                                    fan_alive,\n"
+                  "                                    runtime_result,\n"
+                  "                                );",
+                  "let start_gpc = if runtime_result.is_ok() { req_gpc } else { 0 };", "live_volt_uv,\n" + " " * 36 + "runtime_result.is_ok(),"):
         assert source.count(check) == 1, check
+    bar1 = (bringup_path.parent / "bar1_bringup.rs").read_text(encoding="utf-8")
+    gate = bar1[bar1.index("        // The first wait below lets the opener go on.\n"):]
+    gate = gate[:gate.index("        let startup = startup.and_then(")].replace("io.registers", "io")
+    chunks.append(
+        "fn bar1_pre_park_gate(startup: Result<(), i32>, io: &mut PmuIo<'_, '_>,\n"
+        "    on_active: &dyn Fn(&mut PmuIo<'_, '_>) -> bool) -> Result<(), i32> {\n"
+        + gate + "        startup\n}"
+    )
+    on_active_src = source[source.index("                                    let on_active = |"):]
+    on_active_src = on_active_src[:on_active_src.index("                                    *runtime_result =")]
+    assert "pmu_fan_startup_pmu_alive(&pio)" in on_active_src
+    assert "&on_active," in source
     chunks.extend(re.findall(r"^const (?:START_VOLT_TRIES|TICK_PMU_US|POWER_READ_US): \w+ = \w+;$", source, re.M))
     start = source.index("struct RuntimeP0State {")
     state = source[start:source.index("\n}", start) + 2].replace("crate::gpu::", "gpu::")
@@ -216,12 +261,12 @@ def extract_production(bringup_path: Path) -> str:
     start = source.index("    if field!(io, fan).is_none() {")
     chunks.append("fn startup_end(io: &mut PmuIo<'_, '_>) {\n" + source[start:source.index("    if let Some((mask", start)] + "}")
 
-    # The fan start in the start-up, up to the point where the image is dropped.
-    start = source.index("    if !runtime_pmu_fan_start(io) {")
-    tail = source[start:source.index("    if let Some((mask", start)].replace("unsafe { nv_rs_v100_pmu_power() }", "true")
+    # The fan start in the start-up, through the shared failure assignment after power polling.
+    start = source.index("    let fan_ok = runtime_pmu_fan_start(io);")
+    tail = source[start:source.index("    result\n}", start)].replace("unsafe { nv_rs_v100_pmu_power() }", "true")
     chunks.append(
         "fn startup_fan(io: &mut PmuIo<'_, '_>, has_ina3221: bool, st: &mut StartP0,\n"
-        "    runtime_result: &mut Result<(), crate::bar1_bringup::RuntimeHoldError>) -> Option<(u32, u16, u32)> {\n" + tail + "power }"
+        "    runtime_result: &mut Result<(), crate::bar1_bringup::RuntimeHoldError>) -> Option<(u32, u16, u32)> {\n" + tail + "    power\n}"
     )
 
     # The made-up voltage curve of the core's tests, and the clock tables under it.
@@ -307,12 +352,25 @@ class VoltRailStatusCallerTests(unittest.TestCase):
         self.assertEqual((len(step), step[0].count("max_gpc_ndiv")), (2, 0))
         self.assertIn(
             "let unwatched_cap = inputs_unwatched .then(|| tick_aux.power_cap_gov.tick_without_reading(new_gpc)); "
-            "let power_cap = if !power_capping { u16::MAX } else if let Some(cap) = unwatched_cap { cap } "
+            "let read_err = if power_not_asked { read_failed } else { hw_power_mw.is_none() }; "
+            "let gov = &mut tick_aux.power_cap_gov; let power_cap = if !power_capping { "
+            "if effective_pl_mw != 0 && unwatched_cap.is_none() && read_err { "
+            "gov.skip_read_with_work(effective_pl_mw, new_gpc, true, 0); } u16::MAX } "
+            "else if let Some(cap) = unwatched_cap { cap } "
             "else if power_not_asked { // Not read: the cap stays, unless the last read failed. "
-            "tick_aux.power_cap_gov.skip_read(effective_pl_mw, new_gpc, read_failed) } "
-            "else { tick_aux.power_cap_gov.tick(tick_limit_mw, new_gpc, hw_power_mw) };",
+            "gov.skip_read_with_work(effective_pl_mw, new_gpc, read_failed, work_us) } "
+            "else { gov.tick_with_work(tick_limit_mw, new_gpc, hw_power_mw, work_us) };",
             source,
         )
+        # The governor sets the pace, and a change of it reaches the wait of the worker.
+        self.assertIn(
+            "let fast = power_capping && tick_aux.power_cap_gov.wants_fast_tick(); "
+            "if tick_aux.tick_pace.set_fast(fast) {",
+            source,
+        )
+        self.assertIn("unsafe { nv_rs_runtime_set_short_wait(regs.pci_token(), fast) }; }", source)
+        self.assertLess(source.index("let mut work_us = tick_aux.busy_watch.work_us_since_last(regs);"), source.index("if is_1hz_tick || lock_changed {"))
+        self.assertEqual((source.count("work_us = work_us.saturating_add(tick_aux.busy_watch.reset_hw_idle_counters(regs));"), source.count("pmu_pmgr::reset_hw_idle_counters")), (2, 0))
         harness = Path(__file__).with_suffix(".rs").read_text(encoding="utf-8")
         compile_and_run(
             harness.replace("/* PRODUCTION */", production),
@@ -326,6 +384,11 @@ class VoltRailStatusCallerTests(unittest.TestCase):
         steps = owner[owner.index("void nv_rs_fan_start_log("):].split("steps[] = {", 1)[1].split("}", 1)[0]
         names = "v100_fan_control=0|no VBIOS tables|unknown fan tables|THERM groups|cooler group|policy group|FAN_LOAD"
         self.assertEqual(re.findall(r'"(.*?)"', steps), names.split("|"))
+
+    def test_hwmon_fan_bits(self):
+        header = (Path(__file__).parents[2] / "kernel-open/nvidia/hwmon_adapter.h").read_text(encoding="utf-8")
+        self.assertRegex(header, r"FAN_VALID_PWM +\(1u << 0\)\n#define NV_RS_HWMON_FAN_VALID_RPM +\(1u << 1\)")
+        self.assertIn("const PWM_AND_RPM: u32 = 1 << 0 | 1 << 1;", BRINGUP_RS.read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

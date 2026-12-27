@@ -40,6 +40,7 @@ impl Io for KernelIo<'_> {
     }
 
     fn wait_one_ms(&mut self) {
+        // SAFETY: `nv_rs_os_busy_us` is a C kernel delay wrapper with no pointer arguments.
         unsafe { nv_rs_os_busy_us(1000) };
     }
 
@@ -48,6 +49,7 @@ impl Io for KernelIo<'_> {
     }
 
     fn note(&mut self, code: u32, value: u32) {
+        // SAFETY: `self.pci` is the live `nv_rs_pci` token owned by `self.guard`.
         unsafe { nv_rs_bringup_note(self.pci, code, value) };
     }
 }
@@ -62,6 +64,7 @@ impl FbIo for KernelIo<'_> {
     }
 
     fn note(&mut self, code: u32, value: u32) {
+        // SAFETY: `self.pci` is the live `nv_rs_pci` token owned by `self.guard`.
         unsafe { nv_rs_bringup_note(self.pci, code, value) };
     }
 }
@@ -74,6 +77,7 @@ pub(crate) fn post_if_cold(guard: &mut LockedGpuRegisters) -> Result<(), i32> {
     let mut latch = match guard.probe_inputs() {
         Ok((identity, _)) => DeviceLatch::new(identity.domain_bus_device()),
         Err(error) => {
+            // SAFETY: `pci` is the live `nv_rs_pci` token of `guard`.
             unsafe {
                 nv_rs_bringup_note(pci, cold::note::CLASS, cold::Class::Refused as u32);
                 nv_rs_bringup_note(pci, cold::note::REASON, error as u32);
@@ -91,6 +95,7 @@ pub(crate) fn post_if_cold(guard: &mut LockedGpuRegisters) -> Result<(), i32> {
             // gp100_cold_fb (default 7, 0 = off): the FBPA words NVIDIA's driver sets at every
             // start, on a card we POSTed ourselves only. Its result is in notes 0x4c47_0440..;
             // a refusal leaves the card as POSTed and the start goes on.
+            // SAFETY: `nv_rs_gp100_cold_fb` reads a scalar C module parameter with no pointers.
             let _ = cold_fb::apply(&mut io, unsafe { nv_rs_gp100_cold_fb() });
             Ok(())
         }

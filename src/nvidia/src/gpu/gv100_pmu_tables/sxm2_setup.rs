@@ -1,8 +1,8 @@
 //! Factory SXM2 VOLT and THERM layouts for the fixed-rail owner. The
-//! generic open-loop VOLT serializer uses a different set of VFE indices
-//! and clamps. There is deliberately no requested voltage or trip input.
+//! generic open-loop VOLT serializer uses a different set of VFE indices.
+//! Both enforce the same board-intersected limits (stock divergence SD-215).
 
-use super::{parse_volt_config, table_crc, Sxm2Groups, VbiosVoltConfig};
+use super::{parse_volt_config, table_crc, vbios_volt_bounds, Sxm2Groups, VbiosVoltConfig};
 use crate::gpu::pmu_volt as v;
 use crate::le::{idx, set};
 
@@ -22,6 +22,7 @@ pub const SETUP_GROUPS: [(u8, u8, u32, usize, usize); 7] = [
 pub struct Sxm2Setup<'a> {
     gpio: &'a [u8],
     pwm: VbiosVoltConfig,
+    bounds: (u32, u32),
     device: &'a [u8],
     rail: &'a [u8],
     policy: &'a [u8],
@@ -74,6 +75,7 @@ impl<'a> Sxm2Groups<'a> {
         Some(Sxm2Setup {
             gpio: &gpio[6..],
             pwm,
+            bounds: vbios_volt_bounds(vb)?,
             device: &device[4..28],
             rail: &rail[5..],
             policy: &policy[5..],
@@ -114,10 +116,9 @@ impl Sxm2Setup<'_> {
                     p.raw_period,
                     p.volt_base_uv,
                     p.volt_offset_scale_uv,
+                    self.bounds,
                 );
                 set::u32(out, 0x18, u32::from(idx::u16(self.device, 2)));
-                set::u32(out, 0x1c, p.volt_min_uv);
-                set::u32(out, 0x20, p.volt_max_uv);
                 set::u32(out, 0x24, p.volt_step_uv);
                 out[0x3c] = self.device[7];
             }

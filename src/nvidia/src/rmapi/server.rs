@@ -272,9 +272,14 @@ pub enum ControlPlan {
 /// So do the graphics and compute objects (`KernelGraphicsObject`) and the debugger session (`0x83de`):
 /// 580.178.04 has `_nv054049rm`, which returns 0, in that slot of both. A copy of either would give
 /// its new owner the debugger's view of a context without `RS_ACCESS_DEBUG` on it.
+/// `ThirdPartyP2P` (`0x503c`) inherits `resCanCopy_IMPL` as well (580.178.04 `g_third_party_p2p_nvoc.c:483`).
 pub(crate) const fn is_non_copyable_class(class: u32) -> bool {
-    matches!(class, 0xc639 | 0xc640 | 0x9010 | super::gpu::CLASS_DEBUGGER)
-        || super::channel::is_gr_class(class)
+    use super::gpu::CLASS_DEBUGGER;
+    use super::vaspace::CLASS_THIRD_PARTY_P2P;
+    matches!(
+        class,
+        0xc639 | 0xc640 | 0x9010 | CLASS_DEBUGGER | CLASS_THIRD_PARTY_P2P
+    ) || super::channel::is_gr_class(class)
 }
 
 /// Classes that take no child objects here. `NV9010_VBLANK_CALLBACK` is a CPU-only reservation whose release must
@@ -491,15 +496,21 @@ pub const fn r620_resized_control(cmd: u32) -> Option<u32> {
         0x2080_01a3 => Some(320),
         0x2080_121b => Some(10_264),
         0x2080_1361 => Some(8_208),
+        0x2080_3001 => Some(64),
         0x2080_3002 => Some(27_704),
         0x2080_3083 => Some(40),
         0x2080_852e => Some(1_432),
         0x2080_852f => Some(844),
         // 620.85.02 sizes (stock `nvidia-smi -q` on an RTX 3090): THERMAL_DEVICE_GET_INFO, 0x2080_a0f1
         0x2080_8536 => Some(24_532),
+        // 620.85.02 sizes registered by `nvidia-smi -q` on a CMP 50HX: THERMAL_CHANNEL_GET_INFO,
+        // PMGR_PWR_POLICY_GET_CONTROL
+        0x2080_853a => Some(17_392),
+        0x2080_853b => Some(76_540),
         0x2080_a0f1 => Some(9_216),
         0x2080_a612 => Some(54_352),
         0x2080_a618 => Some(20_512),
+        0x2080_a61a => Some(13_876),
         0x2081_0108 => Some(1_376),
         _ => None,
     }
@@ -706,6 +717,18 @@ const SYNTH_CMD_3D0F: ControlMethod = ControlMethod {
     flags: 0x48,
     access_right: 0,
     param_size: 4,
+    handler: 0,
+};
+/// `NV0000_CTRL_CMD_GPUACCT_GET_PROC_ACCOUNTING_INFO_V2` (`0xb06`, 64 bytes): new with the 615/620 interfaces
+/// (`m(0x37a701, 0xb06, 0x10008, 0, 64, 0)` in their tables), which R620 userspace sends under the 580 one too.
+/// Admitted only at its 64 bytes, as `0x3d0f` at its 4: any other size is refused NOT_SUPPORTED as 580.178.04,
+/// which has no such method, refuses it. The caller's release is not asked (see [`unprivileged_since_r615`]).
+const SYNTH_CMD_0B06: ControlMethod = ControlMethod {
+    class: CLIENT_CLASS_ID,
+    id: client::CMD_GET_PROC_ACCOUNTING_INFO_V2,
+    flags: 0x10008,
+    access_right: 0,
+    param_size: 64,
     handler: 0,
 };
 const SYNTH_CMD_2080_0802: ControlMethod = ControlMethod {
@@ -2253,7 +2276,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             gpus_overflow: false,
         });
         if params.len() >= 4 {
-            params[..4].copy_from_slice(&handle.to_le_bytes());
+            crate::le::idx::put_u32(params, 0, handle);
         }
         status::OK
     }
@@ -2314,9 +2337,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             Err(status) => return status,
         };
         if params.len() != expected {
-            // An R620+ userspace sends the 376-byte `NV_CHANNEL_ALLOC_PARAMS` (it added
-            // `hHandleVASpace`), which the GSP route translates into this table's 368-byte struct
-            // after the handle is placed here; the extra 8 bytes are never read as R580 fields.
+            // An R610+ userspace (610.43.02/610.43.03, 615, 620) sends the 376-byte
+            // `NV_CHANNEL_ALLOC_PARAMS` (it added `hHandleVASpace`), which the GSP route translates
+            // into this table's 368-byte struct after the handle is placed here; the extra 8 bytes
+            // are never read as R580 fields.
             let r620_channel = expected == r620_translate::SIZE_580_CHANNEL_ALLOC
                 && params.len() == r620_translate::SIZE_620_CHANNEL_ALLOC;
             if !r620_channel {
@@ -3370,6 +3394,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             && request.params_size == 4
         {
             &SYNTH_CMD_3D0F
+        } else if request.cmd == client::CMD_GET_PROC_ACCOUNTING_INFO_V2
+            && object.internal_class == CLIENT_CLASS_ID
+            && request.params_size == 64
+        {
+            &SYNTH_CMD_0B06
         } else if ((request.cmd == crate::rmapi::gpu::CMD_BUS_INFO
             || request.cmd == crate::rmapi::gpu::CMD_BIOS_INFO
             || request.cmd == crate::rmapi::gpu::CMD_FB_INFO_V1)
@@ -3420,11 +3449,16 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         let gsp_only_size = r610_resized_control(request.cmd) == Some(request.params_size)
             || (matches!(
                 request.cmd,
-                0x2080_852e | 0x2080_a618 | 0x2080_a61a | ctrl_ext4::CMD_CLK_90B0 | 0x2080_a0a8
+                0x2080_852e | 0x2080_8530 | 0x2080_a618 | 0x2080_a61a | ctrl_ext4::CMD_CLK_90B0 | 0x2080_a0a8
             ) && r595_resized_control(request.cmd) == Some(request.params_size))
-            // The 620 THERMAL_DEVICE_GET_INFO and 0x2080_a0f1 layouts are translated
+            // The 620 THERMAL_DEVICE_GET_INFO, THERMAL_CHANNEL_GET_INFO/GET_STATUS,
+            // PMGR_PWR_POLICY_GET_CONTROL, 0x2080_a0f1 and NVLINK_GET_NVLINK_CAPS layouts are
+            // translated only on the GSP route, like the R610 ones.
             // only on the GSP route, like the R610 ones.
-            || (matches!(request.cmd, 0x2080_8536 | 0x2080_a0f1)
+            || (matches!(
+                request.cmd,
+                0x2080_8536 | 0x2080_a0f1 | 0x2080_853a | 0x2080_853b | 0x2080_a61a | 0x2080_3001
+            )
                 && r620_resized_control(request.cmd) == Some(request.params_size));
         if active == abi::Abi::R580
             && gsp_only_size
@@ -3498,20 +3532,23 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         {
             return status::INVALID_ARGUMENT;
         }
-        // It checks the lists of these two at the same place, for the same callers.
-        let count = match request.cmd {
-            ctrl_ext3::CMD_GPU_0123 => Some(0),
-            ctrl_ext3::CMD_GPU_0124 => Some(4),
+        // It checks the lists of these three at the same place, for the same callers. Each row has the place of the
+        // count and the bytes of an entry.
+        let list = match request.cmd {
+            ctrl_ext3::CMD_GPU_0123 => Some((0, 4)),
+            ctrl_ext3::CMD_GPU_0124 => Some((4, 4)),
+            ctrl_ext3::CMD_GPU_016E => Some((0, 32)),
             _ => None,
         };
-        if let (Some(count), 16) = (count, params.len()) {
+        if let (Some((count, entry_bytes)), 16) = (list, params.len()) {
             let count = crate::le::idx::u32(params, count);
             let list = crate::le::idx::u64(params, 8);
             let refused = if caller.is_kernel() || request.flags & CONTROL_FLAG_SERIALIZED != 0 {
-                // stock divergence SD-124: `Node::nested_plan` does not map a longer list.
-                list != 0 && count > abi::EMBEDDED_WORDS_MAX
+                // stock divergence SD-124: `Node::nested_plan` does not map a longer list of words. The list of
+                // encoder sessions is never mapped.
+                entry_bytes == 4 && list != 0 && count > abi::EMBEDDED_WORDS_MAX
             } else {
-                abi::embedded_words_refused(count, list)
+                abi::embedded_entries_refused(count, list, entry_bytes)
             };
             if refused {
                 return status::INVALID_ARGUMENT;
@@ -3552,6 +3589,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             client::CMD_GET_PROC_ACCOUNTING_INFO => {
                 client::get_proc_accounting_info(system, params)
             }
+            client::CMD_GET_PROC_ACCOUNTING_INFO_V2 => {
+                client::get_proc_accounting_info_v2(system, params)
+            }
             client::CMD_MEMOP_ENABLE => client::memop_enable(system, params),
             client::CMD_FABRIC_STATUS => client::fabric_status(system, params),
             client::CMD_P2P_GET_CAPS_V2 | client::CMD_P2P_GET_CAPS_V2_EXT => {
@@ -3560,6 +3600,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             client::CMD_P2P_CAPS_MATRIX => client::p2p_caps_matrix(system, params),
             client::CMD_RM_INSTANCE_ID => client::rm_instance_id(system, params),
             client::CMD_GPU_GET_VIDEO_LINKS => client::video_links(system, params),
+            client::CMD_GPU_GET_SVM_SIZE => client::svm_size(system, params),
             client::CMD_DETACH_IDS => client::detach_ids(system, params),
             client::CMD_GET_PCI_INFO => client::get_pci_info(system, params),
             client::CMD_QUERY_DRAIN_STATE => client::query_drain_state(system, params),
@@ -3601,7 +3642,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                 if params.len() < 4 {
                     return status::INVALID_PARAM_STRUCT;
                 }
-                params[0..4].copy_from_slice(&0u32.to_le_bytes());
+                crate::le::idx::put_u32(params, 0, 0);
                 status::OK
             }
             client::CMD_PRIVILEGED_STATUS => self.privileged_status(caller, request.client, params),

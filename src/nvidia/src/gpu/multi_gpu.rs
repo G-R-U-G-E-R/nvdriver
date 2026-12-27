@@ -317,13 +317,11 @@ impl FabricMemoryDescribe {
         if out.len() < NV00F8_DESCRIBE_PARAMS_BYTES {
             return NvStatus(0x3a);
         }
-        for b in out[..NV00F8_DESCRIBE_PARAMS_BYTES].iter_mut() {
-            *b = core::hint::black_box(0);
-        }
-        out[0x00..0x08].copy_from_slice(&self.size.to_le_bytes());
-        out[0x08..0x10].copy_from_slice(&self.page_size.to_le_bytes());
-        out[0x10..0x14].copy_from_slice(&self.alloc_flags.to_le_bytes());
-        out[0x14..0x1c].copy_from_slice(&self.page_attr.to_le_bytes());
+        crate::le::idx::zero(&mut out[..NV00F8_DESCRIBE_PARAMS_BYTES]);
+        crate::le::idx::put_u64(out, 0x00, self.size);
+        crate::le::idx::put_u64(out, 0x08, self.page_size);
+        crate::le::idx::put_u32(out, 0x10, self.alloc_flags);
+        crate::le::idx::put_u64(out, 0x14, self.page_attr);
         NvStatus::OK
     }
 }
@@ -506,30 +504,14 @@ impl FabricImportV2State {
         }
         params[0x854] = 0;
 
-        let rd32 = |buf: &[u8], off: usize| -> u32 {
-            u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
-        };
-        let rd64 = |buf: &[u8], off: usize| -> u64 {
-            u64::from_le_bytes([
-                buf[off],
-                buf[off + 1],
-                buf[off + 2],
-                buf[off + 3],
-                buf[off + 4],
-                buf[off + 5],
-                buf[off + 6],
-                buf[off + 7],
-            ])
-        };
-
-        let flags = rd32(params, 0x850);
+        let flags = crate::le::idx::u32(params, 0x850);
         if (flags & 1) != 0 {
             self.aborted = true;
             return NvStatus::OK;
         }
 
-        let total_pfn_count = rd64(params, 0x40);
-        let num_pfns = rd32(params, 0x848) as u64;
+        let total_pfn_count = crate::le::idx::u64(params, 0x40);
+        let num_pfns = crate::le::idx::u32(params, 0x848) as u64;
         if total_pfn_count == 0
             || self.imported_pfn_count >= total_pfn_count
             || num_pfns > FABRIC_VALIDATE_MAX_PFNS as u64
@@ -537,27 +519,27 @@ impl FabricImportV2State {
             return NvStatus(0x1f); // NV_ERR_INVALID_ARGUMENT
         }
 
-        let offset = rd64(params, 0x38);
+        let offset = crate::le::idx::u64(params, 0x38);
         match offset.checked_add(num_pfns) {
             Some(end) if end <= total_pfn_count => {}
             _ => return NvStatus(0x5b), // NV_ERR_OUT_OF_RANGE
         }
 
-        let page_size = rd64(params, 0x08);
-        let size = rd64(params, 0x10);
+        let page_size = crate::le::idx::u64(params, 0x08);
+        let size = crate::le::idx::u64(params, 0x10);
         if !is_valid_fabric_page_size(page_size) || size == 0 || (size & (page_size - 1)) != 0 {
             return NvStatus(0x1f); // NV_ERR_INVALID_ARGUMENT
         }
 
         for i in 0..(num_pfns as usize) {
-            let pfn = rd32(params, 0x48 + i * 4);
+            let pfn = crate::le::idx::u32(params, 0x48 + i * 4);
             self.last_decoded_phys_addr = (pfn as u64) << 21;
         }
 
         self.total_pfn_count = total_pfn_count;
         self.page_size = page_size;
         self.size = size;
-        self.mem_attr = rd32(params, 0x84c);
+        self.mem_attr = crate::le::idx::u32(params, 0x84c);
         self.imported_pfn_count = self.imported_pfn_count.saturating_add(num_pfns);
         let done = self.imported_pfn_count == total_pfn_count;
         self.done = done;
@@ -598,14 +580,12 @@ impl MulticastFabricGroup {
         if out.len() < NV00FD_GET_INFO_PARAMS_BYTES {
             return NvStatus(0x3a);
         }
-        for b in out[..NV00FD_GET_INFO_PARAMS_BYTES].iter_mut() {
-            *b = core::hint::black_box(0);
-        }
-        out[0x00..0x08].copy_from_slice(&self.size.to_le_bytes());
-        out[0x08..0x10].copy_from_slice(&self.alignment.to_le_bytes());
-        out[0x10..0x14].copy_from_slice(&self.alloc_flags.to_le_bytes());
-        out[0x14..0x18].copy_from_slice(&self.num_max_gpus.to_le_bytes());
-        out[0x18..0x1c].copy_from_slice(&self.num_attached_gpus.to_le_bytes());
+        crate::le::idx::zero(&mut out[..NV00FD_GET_INFO_PARAMS_BYTES]);
+        crate::le::idx::put_u64(out, 0x00, self.size);
+        crate::le::idx::put_u64(out, 0x08, self.alignment);
+        crate::le::idx::put_u32(out, 0x10, self.alloc_flags);
+        crate::le::idx::put_u32(out, 0x14, self.num_max_gpus);
+        crate::le::idx::put_u32(out, 0x18, self.num_attached_gpus);
         NvStatus::OK
     }
 

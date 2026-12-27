@@ -42,7 +42,7 @@ pub struct Request {
 }
 
 fn rd32(b: &[u8], o: usize) -> u32 {
-    u32::from_le_bytes(b[o..o + 4].try_into().unwrap())
+    crate::le::idx::u32(b, o)
 }
 
 /// Firmware side of the legacy page-ring transport (`send_rpc`, 0x30-byte

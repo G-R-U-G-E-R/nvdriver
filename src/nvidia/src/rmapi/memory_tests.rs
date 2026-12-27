@@ -19,7 +19,7 @@ use super::client::UserWrites;
 use super::escape;
 use super::gpu::GpuFacts;
 use super::memory::{
-    os_desc_prepin, Backing, MappingContext, OsDescPin, OsMemory, OsToken, VideoRegion,
+    os_desc_prepin_ioctl, Backing, MappingContext, OsDescPin, OsMemory, OsToken, VideoRegion,
 };
 use super::node::{Call, ControlNode, Step};
 use super::providers::class_db::DisplayFuse;
@@ -45,7 +45,7 @@ impl<const C: usize, const R: usize> ControlNode<C, R> {
         nested: &mut [u8],
         writes: &mut UserWrites,
     ) -> i32 {
-        let mut slot = os_desc_prepin(call.escape, top).map(|request| {
+        let mut slot = os_desc_prepin_ioctl(call.escape, top, call.control_node).map(|request| {
             let (token, status) =
                 match os.lock_user_pages(request.address, request.pages, request.writable) {
                     Ok(token) => (token, 0),

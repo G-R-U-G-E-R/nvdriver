@@ -344,7 +344,7 @@ class DesktopOutputRouteTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             probe = Path(tmp) / "probe"
             subprocess.run([*cc_cmd(), "-Wall", "-Wextra", "-Werror", "-x", "c", "-", "-o", str(probe)],
-                           input=FIXTURE, text=True, cwd=ROOT, check=True)
+                           input=FIXTURE, text=True, cwd=ROOT, check=True, timeout=60)
             run_probe(probe, "desktop_output_route", cwd=tmp, capture_output=True, text=True)
 
 

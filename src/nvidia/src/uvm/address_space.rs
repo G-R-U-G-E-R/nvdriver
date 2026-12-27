@@ -73,16 +73,16 @@ impl AddressSpaceInfo {
         Self([0; ADDRESS_SPACE_INFO_SIZE])
     }
     fn put32(&mut self, offset: usize, value: u32) {
-        self.0[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        crate::le::idx::put_u32(&mut self.0, offset, value);
     }
     fn put64(&mut self, offset: usize, value: u64) {
-        self.0[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+        crate::le::idx::put_u64(&mut self.0, offset, value);
     }
     pub fn big_page_size(&self) -> u64 {
-        u64::from_le_bytes(self.0[..8].try_into().unwrap())
+        crate::le::idx::u64(&self.0, 0)
     }
     pub fn max_subctx_count(&self) -> u32 {
-        u32::from_le_bytes(self.0[0x20..0x24].try_into().unwrap())
+        crate::le::idx::u32(&self.0, 0x20)
     }
 }
 
@@ -112,7 +112,7 @@ impl Default for Scratch {
 }
 
 fn word(bytes: &[u8], offset: usize) -> u32 {
-    u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap())
+    crate::le::idx::u32(bytes, offset)
 }
 
 /// getAddressSpaceInfo (`_nv029315rm`).
@@ -130,7 +130,7 @@ fn address_space_info(
     let client = device.session.handle;
     // NV0080_CTRL_CMD_DMA_ADV_SCHED_GET_VA_CAPS: hVASpace at +0xa4, bigPageSize at +0xc.
     let mut caps = [0u8; 0xc0];
-    caps[0xa4..0xa8].copy_from_slice(&space.handle.to_le_bytes());
+    crate::le::idx::put_u32(&mut caps, 0xa4, space.handle);
     let result = api.control(client, device.handle, 0x80_1806, &mut caps)?;
     if result != status::OK {
         return Ok(result);
@@ -162,8 +162,8 @@ fn address_space_info(
     // whatever the status.
     let block = &mut scratch.fifo_info;
     crate::le::idx::zero(block);
-    block[..4].copy_from_slice(&1u32.to_le_bytes());
-    block[4..8].copy_from_slice(&3u32.to_le_bytes());
+    crate::le::idx::put_u32(block, 0, 1);
+    crate::le::idx::put_u32(block, 4, 3);
     let result = api.control(client, subdevice.handle, 0x2080_1109, block)?;
     out.put32(info::MAX_SUBCTX_COUNT, word(block, 8));
     Ok(result)
@@ -293,9 +293,9 @@ pub fn address_space_create(
     // NV_VASPACE_ALLOCATION_PARAMETERS: index 0 (GPU_NEW), flags, vaSize at +8, vaBase at
     // +0x28.
     let mut params = [0u8; 0x38];
-    params[4..8].copy_from_slice(&flags.to_le_bytes());
-    params[8..16].copy_from_slice(&va_size.to_le_bytes());
-    params[0x28..0x30].copy_from_slice(&va_base.to_le_bytes());
+    crate::le::idx::put_u32(&mut params, 4, flags);
+    crate::le::idx::put_u64(&mut params, 8, va_size);
+    crate::le::idx::put_u64(&mut params, 0x28, va_base);
     let result = api.alloc(
         client,
         device.handle,
@@ -306,8 +306,8 @@ pub fn address_space_create(
     if result != status::OK {
         return Ok(Err(result));
     }
-    space.va_base = u64::from_le_bytes(params[0x28..0x30].try_into().unwrap());
-    space.va_size = u64::from_le_bytes(params[8..16].try_into().unwrap());
+    space.va_base = crate::le::idx::u64(&params, 0x28);
+    space.va_size = crate::le::idx::u64(&params, 8);
     let result = match address_space_info(
         api,
         objects,
@@ -446,12 +446,12 @@ fn set_locked(
     // (aperture: 0 video memory, 1 coherent system memory; bit 3 all channels),
     // hVASpace, chId, subDeviceId (unicast: instance + 1), pasid.
     let mut params = [0u8; 0x20];
-    params[..8].copy_from_slice(&physical_address.to_le_bytes());
-    params[8..12].copy_from_slice(&entries.to_le_bytes());
-    params[12..16].copy_from_slice(&(u32::from(!video_memory) | 8).to_le_bytes());
-    params[16..20].copy_from_slice(&space.handle.to_le_bytes());
-    params[24..28].copy_from_slice(&device.subdevice_instance.wrapping_add(1).to_le_bytes());
-    params[28..32].copy_from_slice(&pasid.to_le_bytes());
+    crate::le::idx::put_u64(&mut params, 0, physical_address);
+    crate::le::idx::put_u32(&mut params, 8, entries);
+    crate::le::idx::put_u32(&mut params, 12, u32::from(!video_memory) | 8);
+    crate::le::idx::put_u32(&mut params, 16, space.handle);
+    crate::le::idx::put_u32(&mut params, 24, device.subdevice_instance.wrapping_add(1));
+    crate::le::idx::put_u32(&mut params, 28, pasid);
     let result = api.control(client, device.handle, 0x80_1813, &mut params)?;
     let mut address = 0;
     if result == status::OK {
@@ -521,8 +521,8 @@ fn unset_locked(
     }
     // NV0080_CTRL_DMA_UNSET_PAGE_DIRECTORY_PARAMS: hVASpace, subDeviceId.
     let mut params = [0u8; 8];
-    params[..4].copy_from_slice(&space.handle.to_le_bytes());
-    params[4..8].copy_from_slice(&device.subdevice_instance.wrapping_add(1).to_le_bytes());
+    crate::le::idx::put_u32(&mut params, 0, space.handle);
+    crate::le::idx::put_u32(&mut params, 4, device.subdevice_instance.wrapping_add(1));
     let result = api.control(client, device.handle, 0x80_1814, &mut params)?;
     if view.externally_owned {
         toggle_channels(objects, device, space)?;
