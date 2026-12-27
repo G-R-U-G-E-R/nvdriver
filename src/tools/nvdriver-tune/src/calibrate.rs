@@ -207,7 +207,7 @@ impl LinuxBackend {
         bdf: &str,
         domain: ClockDomain,
         multi_gv100: bool,
-        preserve: bool,
+        rail_gpc_confirmed: Option<bool>,
     ) -> Option<(String, bool)> {
         let events = self.pull_raw_kmsg();
         let target_gpu_id = pci_gpu_id_of_bdf(bdf);
@@ -252,21 +252,26 @@ impl LinuxBackend {
             };
 
             if let Some(reason) = matched {
-                if !preserve && fault_reason.is_some() {
+                let sm = ev.kind.is_sm();
+                if rail_gpc_confirmed.is_none() && fault_reason.is_some() {
                     self.pending_kmsg.push_back(ev);
                     continue;
                 }
-                let sm = ev.kind.is_sm();
-                // An ECC record must not mask a simultaneous SM fault. Tag
-                // every SM record from an unconfirmed trial, in either order.
+                // A confirmed Rail trial owns all its SM records, even if an
+                // ECC record arrived first. Never replay a second SM record
+                // against the prior ceiling. HBM remains driver-owned.
                 if fault_reason.is_none() || sm {
                     fault_reason = Some((reason, sm));
                 }
-                if preserve {
-                    if let FaultKind::SmFault { xid } = ev.kind {
-                        ev.kind = FaultKind::UnconfirmedSm { xid };
+                match rail_gpc_confirmed {
+                    Some(false) => {
+                        if let FaultKind::SmFault { xid } = ev.kind {
+                            ev.kind = FaultKind::UnconfirmedSm { xid };
+                        }
+                        self.pending_kmsg.push_back(ev);
                     }
-                    self.pending_kmsg.push_back(ev);
+                    Some(true) if !sm => self.pending_kmsg.push_back(ev),
+                    _ => {}
                 }
             } else {
                 // Event belonged to another domain on this GPU; keep for the live handler.
@@ -468,7 +473,7 @@ impl LinuxBackend {
         // A capped or not-yet-observed Rail rung is not a failed rung.
         // Retain every matching Xid for recovery against the prior profile.
         let (reason, sm) =
-            self.check_gpu_fault(bdf, ClockDomain::Gpc, multi, rail && !confirmed)?;
+            self.check_gpu_fault(bdf, ClockDomain::Gpc, multi, rail.then_some(confirmed))?;
         Some(if rail && (!sm || !confirmed) {
             ProbeOutcome::SetupError { reason }
         } else {
@@ -538,7 +543,7 @@ impl LinuxBackend {
                 if rail { 0.5 } else { HBM_CLOCK_TOL_MHZ },
                 is_busy,
                 || {
-                    self.check_gpu_fault(&bdf, ClockDomain::Hbm, multi_gv100, false)
+                    self.check_gpu_fault(&bdf, ClockDomain::Hbm, multi_gv100, None)
                         .map(|p| p.0)
                 },
                 || read_hwmon_sample(&clk_sys_pci, &clk_bdf).mem_clock_mhz,
@@ -581,25 +586,26 @@ impl LinuxBackend {
                 _ => ProbeOutcome::YieldedBusy,
             };
         }
-        if matches!(outcome, ProbeOutcome::Passed { .. })
-            && ecc.is_some_and(|nvml| !nvml.ecc_clean(&bdf))
-        {
-            return ProbeOutcome::SetupError {
-                reason: "missing or nonzero final ECC counters".into(),
-            };
-        }
         if rail
             && matches!(
                 outcome,
                 ProbeOutcome::Passed { .. } | ProbeOutcome::ClockNotApplied { .. }
             )
         {
-            let unconfirmed = matches!(outcome, ProbeOutcome::ClockNotApplied { .. });
-            if let Some((reason, sm)) = self.check_gpu_fault(&bdf, domain, multi_gv100, unconfirmed)
+            let passed = matches!(outcome, ProbeOutcome::Passed { .. });
+            let bad_ecc = passed && ecc.is_some_and(|nvml| !nvml.ecc_clean(&bdf));
+            let confirmation = (domain == ClockDomain::Gpc).then_some(passed);
+            if let Some((reason, sm)) =
+                self.check_gpu_fault(&bdf, domain, multi_gv100, confirmation)
             {
                 // A late event invalidates an inconclusive trial, but is
                 // not evidence that the requested divider ever ran.
                 return late_probe_fault(outcome, reason, sm);
+            }
+            if bad_ecc {
+                return ProbeOutcome::SetupError {
+                    reason: "missing or nonzero final ECC counters".into(),
+                };
             }
             if !self.kmsg.as_ref().is_some_and(KmsgTail::caught_up) {
                 return ProbeOutcome::SetupError {
@@ -3513,14 +3519,16 @@ fn recover_rail_state<B: TuneBackend>(
 /// A new watcher opens at the end of kmsg. It cannot prove the previous
 /// watcher persisted its last drain. Fence each selected identity before
 /// the first probe or live drain, including cards added after startup.
+/// Return whether a boot-P0 delivery is owed even while kmsg is backlogged.
 fn arm_rail_watch(
     store: &mut ProfileStore,
     path: &Path,
     gpus: &[DiscoveredGpu],
     filter: Option<&str>,
     startup: bool,
-) -> io::Result<()> {
+) -> io::Result<bool> {
     let mut dirty = false;
+    let mut sync = false;
     for gpu in gpus {
         if gpu.family == GpuFamily::Gv100
             && gpu.has_stable_identity()
@@ -3540,6 +3548,7 @@ fn arm_rail_watch(
             revoke_rail_gpc(p);
             dirty = true;
         }
+        sync |= p.pending_restore_gpc == Some(RestoreTarget::Set(0));
         if !p.rail_watch_open {
             p.rail_watch_open = true;
             dirty = true;
@@ -3548,7 +3557,7 @@ fn arm_rail_watch(
     if dirty {
         store.save_atomic(path)?;
     }
-    Ok(())
+    Ok(sync)
 }
 
 /// CUDA teardown has exhausted its retries. Commit already-bound Rail SM
@@ -3909,7 +3918,7 @@ pub fn watch_in_mode(
             check_watch_scope(store, &backend.discover_gpus(), filter_gpu)
         })?;
         let mut store = ProfileStore::load(state_path)?;
-        arm_rail_watch(
+        needs_sysfs_resync = arm_rail_watch(
             &mut store,
             state_path,
             &backend.discover_gpus(),
@@ -3984,7 +3993,7 @@ pub fn watch_in_mode(
             let _lock = lock_operation(state_path, initial_mode)?;
             let mut store = ProfileStore::load(state_path)?;
             if rail_watch {
-                arm_rail_watch(
+                needs_sysfs_resync |= arm_rail_watch(
                     &mut store,
                     state_path,
                     &backend.discover_gpus(),
@@ -5066,6 +5075,41 @@ mod tests {
     }
 
     #[test]
+    fn mixed_ecc_and_sm_records_belong_to_the_observed_rail_trial() {
+        let bdf = "0000:03:00.0";
+        let ecc = rail_event(bdf, FaultKind::HbmEccXid { xid: 63 });
+        let peer = rail_event("0000:04:00.0", FaultKind::SmFault { xid: 13 });
+        let sm = rail_event(bdf, FaultKind::SmFault { xid: 13 });
+        for confirmed in [true, false] {
+            for mut records in [
+                vec![ecc.clone(), peer.clone(), sm.clone(), sm.clone()],
+                vec![sm.clone(), peer.clone(), ecc.clone(), sm.clone()],
+            ] {
+                let mut backend = LinuxBackend::new(true);
+                backend.kmsg = None;
+                backend.requeue_kmsg_events(records.clone());
+                let outcome = backend.sm_probe_fault(bdf, true, true, confirmed).unwrap();
+                if confirmed {
+                    assert!(
+                        matches!(outcome, ProbeOutcome::Failed { reason } if reason.contains("Xid 13"))
+                    );
+                    records.retain(|e| *e != sm);
+                } else {
+                    assert!(
+                        matches!(outcome, ProbeOutcome::SetupError { reason } if reason.contains("Xid 13"))
+                    );
+                    for e in &mut records {
+                        if *e == sm {
+                            e.kind = FaultKind::UnconfirmedSm { xid: 13 };
+                        }
+                    }
+                }
+                assert_eq!(backend.pull_raw_kmsg(), records);
+            }
+        }
+    }
+
+    #[test]
     fn unconfirmed_sm_restores_boot_without_inventing_a_bad_rung() {
         let bdf = "0000:03:00.0";
         let mut b = MockBackend::with_v100(bdf, 33, 74, 172);
@@ -5331,6 +5375,41 @@ mod tests {
             assert!(ProfileStore::load(&path).unwrap().profiles[&b.gpus[0].id].rail_watch_open);
             std::fs::remove_file(&path).unwrap();
         }
+    }
+
+    #[test]
+    fn replacement_watch_retries_p0_without_waiting_for_a_log_backlog() {
+        let bdf = "0000:03:00.0";
+        let param = "v100_p0_gpc_ndiv_map";
+        let path = std::env::temp_dir().join(format!("rail-backlog-{}", sys::current_pid()));
+        let mut b = MockBackend::with_v100(bdf, 33, 74, 172);
+        b.mode = ClockMode::Sxm2Rail;
+        b.watching = true;
+        let mut store = ProfileStore::new();
+        calibrate_gpus(&mut b, &mut store, Some(&path), None, false).unwrap();
+        b.probes.clear();
+        b.deferred = true;
+        b.fail_next_write = Some((param.into(), true));
+        let mut queue = VecDeque::new();
+        let mut sync = arm_rail_watch(&mut store, &path, &b.gpus, Some(bdf), true).unwrap();
+        assert!(sync);
+        for (retry, live) in [(true, 172), (false, 0)] {
+            store = ProfileStore::load(&path).unwrap();
+            drain_and_stamp_faults(&mut b, &store, &mut queue, Some(bdf), ClockMode::Sxm2Rail);
+            assert!(b.kmsg_deferred() && !b.kmsg_gap() && queue.is_empty());
+            process_watch_retries(&mut b, &mut store, &path, &mut queue, &mut sync, Some(bdf))
+                .unwrap();
+            assert_eq!(sync, retry);
+            assert_eq!(b.maps[param].exact_value(bdf), Some(live));
+            let saved = ProfileStore::load(&path).unwrap();
+            let p = &saved.profiles[&b.gpus[0].id];
+            assert_eq!(
+                (p.status, p.pending_sync_gpc),
+                (ProfileStatus::Failed, retry)
+            );
+        }
+        assert!(b.probes.is_empty());
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
