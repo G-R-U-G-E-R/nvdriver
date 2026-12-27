@@ -5,7 +5,7 @@ Original machine-instruction image comparisons validate the resulting program.
 """
 from pathlib import Path
 from pycparser import c_parser,c_ast
-import re, json, hashlib, collections, os, shutil, struct
+import re, json, hashlib, os, shutil, struct
 ROOT = Path(os.environ.get('NV_RS_ANALYSIS_ROOT', '/home/geodd/nvidia-driver/analysis-580.178.04'))
 source = next((ROOT / 'decompiled/kernel-rm-all/functions').glob('*/*__nv020153rm.c')).read_text()
 text=re.sub(r'/\*.*?\*/','',source,flags=re.S)
@@ -122,17 +122,17 @@ with P.open('rb') as f:
   headers[globals[s.name]]=values
 code='// Generated from pinned full020153 AST, exact ELF identities and relocations.\n#[rustfmt::skip]\nconst EXPRESSIONS:&[Expression]=&[\n'
 for node in exprs:
- op,*args=node
- if op=='Symbol':
-  name=args[0];value=int(name[4:],16) if name.startswith('DAT_') else globals[name];op='Const';args=[value]
- if op=='Call':args=[args[0],'&['+','.join(map(str,args[1]))+']']
- code+='Expression::'+op+'('+','.join(str(v).lower() if not isinstance(v,str) else v for v in args)+'),\n'
+ opcode,*args=node
+ if opcode=='Symbol':
+  name=args[0];value=int(name[4:],16) if name.startswith('DAT_') else globals[name];opcode='Const';args=[value]
+ if opcode=='Call':args=[args[0],'&['+','.join(map(str,args[1]))+']']
+ code+='Expression::'+opcode+'('+','.join(str(v).lower() if not isinstance(v,str) else v for v in args)+'),\n'
 code+='];\n#[rustfmt::skip]\nconst OPERATIONS:&[Operation]=&[\n'
 for node in ops:
- op,*args=node
+ opcode,*args=node
  # Ambiguous same-spelled020592 is resolved from actual current header slot18.
- if op=='Store' and exprs[args[2]]==('Symbol','_nv020592rm'):op='HeaderSlot18'
- code+='Operation::'+op+('('+','.join(str(v).lower() for v in args)+')' if args else '')+',\n'
+ if opcode=='Store' and exprs[args[2]]==('Symbol','_nv020592rm'):opcode='HeaderSlot18'
+ code+='Operation::'+opcode+('('+','.join(str(v).lower() for v in args)+')' if args else '')+',\n'
 code+='];\n#[rustfmt::skip]\nconst PROGRAM_HEADERS:&[(u64,[u64;8])]=&[\n'
 for key,values in sorted(headers.items()):code+='('+str(key)+',['+','.join(map(str,values))+']),\n'
 code+='];\n'
@@ -146,7 +146,14 @@ if not rustfmt:
     rustup = shutil.which('rustup')
     if rustup:
         rustup = os.path.abspath(rustup)
-        res = subprocess.run([rustup, 'which', 'rustfmt'], cwd=str(r), capture_output=True, text=True)
+        res = subprocess.run(
+            [rustup, 'which', 'rustfmt'],
+            cwd=str(r),
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=60,
+        )
         if res.returncode == 0 and res.stdout.strip():
             rustfmt = res.stdout.strip()
 if not rustfmt:
@@ -155,7 +162,14 @@ if not rustfmt:
     channel = re.search(r'channel\s*=\s*"([^"]+)"', (r / 'rust-toolchain.toml').read_text())[1]
     rustup_home = Path(os.environ.get('RUSTUP_HOME', str(Path.home() / '.rustup')))
     rustfmt = str(rustup_home / 'toolchains' / f'{channel}-x86_64-unknown-linux-gnu/bin/rustfmt')
-code = subprocess.run([rustfmt, '--edition', '2024'], input=code, text=True, capture_output=True, check=True).stdout
+code = subprocess.run(
+    [rustfmt, '--edition', '2024'],
+    input=code,
+    text=True,
+    capture_output=True,
+    check=True,
+    timeout=60,
+).stdout
 report={'artifact_sha256':artifact_sha,'inferred_c_sha256':hashlib.sha256(source.encode()).hexdigest(),'variables':len(vars),'expressions':len(exprs),'operations':len(ops),'calls':calls,'limits':'Generated fulloriginalinferredC control/store program. Actualboundownedmemory/services and independentoriginalinstructionparity remain required. No native/GPU execution.'}
 for dest,content in [(r/'src/nvidia/src/gpu/clock_level_program.rs',code),(r/'reports/gpu-clock-level-program.json',json.dumps(report,indent=2)+'\n')]:
  if options.check:

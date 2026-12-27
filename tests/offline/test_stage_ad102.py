@@ -11,6 +11,9 @@ else:
     from test_extract_gsp_boot_ucode import ROOT, _make_elf64, _make_full_chip_entries
 
 
+SUBPROCESS_TIMEOUT = 60
+
+
 class StageAdaTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -25,6 +28,8 @@ class StageAdaTests(unittest.TestCase):
         self.obj.parent.mkdir(parents=True)
         self.obj.write_bytes(_make_elf64(_make_full_chip_entries(["ad102"])))
         self.dest = self.root / "firmware/nvidia/ad102/gsp"
+        self.config = self.root / "kernel.config"
+        self.config.write_text("CONFIG_FW_LOADER_COMPRESS_ZSTD=y\nCONFIG_FW_LOADER_COMPRESS_XZ=y\n")
         self.parts = ("bootloader", "booter_load", "booter_unload", "scrubber")
 
     def stage(self, args="pci_target=*", cwd=ROOT, **extra):
@@ -33,7 +38,8 @@ class StageAdaTests(unittest.TestCase):
             ["bash", "-eu", "-o", "pipefail", "-c",
              'source tools/stage_ad102_firmware.sh; sudo() { command "$@"; }; '
              'stage_ad102_firmware "$1/pci" "$1/src" "$1/firmware" "$2"', "stage", self.root, args],
-            env={**os.environ, "GSP_RM_OBJECT": "", **extra}, cwd=cwd, text=True, capture_output=True,
+            env={**os.environ, "GSP_RM_OBJECT": "", "NV_RS_KERNEL_CONFIG": str(self.config), **extra},
+            cwd=cwd, text=True, capture_output=True, check=False, timeout=SUBPROCESS_TIMEOUT,
         )
 
     def test_stage_and_preserve_packaged_files(self):
@@ -44,7 +50,7 @@ class StageAdaTests(unittest.TestCase):
         reference = self.root / "reference"
         subprocess.run(["python3", "tools/extract_gsp_boot_ucode.py", "--chip", "ad102",
                         "--rm-object", self.obj, "--out-dir", reference], check=True,
-                       cwd=ROOT, capture_output=True)
+                       cwd=ROOT, capture_output=True, timeout=SUBPROCESS_TIMEOUT)
         for name in expected:
             self.assertEqual((self.dest / name).read_bytes(), (reference / "ad102/gsp" / name).read_bytes())
         (self.dest / "bootloader-580.bin").write_bytes(b"distribution file")
@@ -73,6 +79,43 @@ class StageAdaTests(unittest.TestCase):
         result = self.stage(cwd=self.root)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue((self.dest / "bootloader-580.bin").is_file())
+
+    def test_compressed_firmware_requires_kernel_support(self):
+        self.obj.unlink()
+        cases = (
+            ("no-compression-zst", "# CONFIG_FW_LOADER_COMPRESS is not set\n", ".zst"),
+            ("no-compression-xz", "# CONFIG_FW_LOADER_COMPRESS is not set\n", ".xz"),
+            ("zstd-only-xz", "CONFIG_FW_LOADER_COMPRESS_ZSTD=y\n", ".xz"),
+            ("xz-only-zst", "CONFIG_FW_LOADER_COMPRESS_XZ=y\n", ".zst"),
+        )
+        for name, config_text, suffix in cases:
+            with self.subTest(name):
+                self.dest.mkdir(parents=True, exist_ok=True)
+                for old in self.dest.iterdir():
+                    old.unlink()
+                for part in self.parts:
+                    (self.dest / (part + "-580.bin" + suffix)).write_bytes(b"compressed distribution file")
+                config = self.root / (name + ".config")
+                config.write_text(config_text)
+                result = self.stage(NV_RS_KERNEL_CONFIG=str(config))
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("Missing Ada firmware", result.stderr)
+                for part in self.parts:
+                    self.assertFalse((self.dest / (part + "-580.bin")).exists())
+
+    def test_unreadable_kernel_config_override_fails(self):
+        self.obj.unlink()
+        result = self.stage(NV_RS_KERNEL_CONFIG=str(self.root / "missing.config"))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("NV_RS_KERNEL_CONFIG is not a readable file", result.stderr)
+
+    def test_empty_kernel_config_override_fails(self):
+        self.obj.unlink()
+        empty = self.root / "empty.config"
+        empty.write_text("")
+        result = self.stage(NV_RS_KERNEL_CONFIG=str(empty))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("NV_RS_KERNEL_CONFIG is empty", result.stderr)
 
     def test_alternate_packaged_firmware_needs_no_object(self):
         self.obj.unlink()

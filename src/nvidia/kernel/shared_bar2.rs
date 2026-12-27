@@ -322,6 +322,9 @@ fn lock_state<'a, R>(
     // without a GPU mutex. Header identity/reference fields remain immutable.
     Ok(StateGuard {
         stored,
+        // SAFETY: `busy` was transitioned from `false` to `true` with `Acquire` ordering above
+        // and is cleared only when `StateGuard` drops (`Release`), guaranteeing exclusive access
+        // to `stored.state`.
         state: unsafe { &mut *stored.state.get() },
     })
 }
@@ -350,8 +353,11 @@ impl<R> SharedBar2<R> {
     /// cold state is never inferred. plan is from actual initialized formats,
     /// complete board visible/hidden demand and runtime policy; gpu_id is the
     /// actual retained runtime identity. Fault producer/IRQs remain disabled.
-    /// No operation mutex is already held. Parent retains this owner outside its
-    /// GPU driver-base cycle and closes all references before final teardown.
+    /// Must run in an active module, sleepable process context with no spinlock
+    /// or RCU read-side section held and consistent registry/operation/PCI lock
+    /// order; no operation mutex is already held on this task. Parent retains
+    /// this owner outside its GPU driver-base cycle and closes all references
+    /// before final teardown.
     #[allow(clippy::result_large_err)] // Returns actual fault/GPU ownership on every admission failure.
     pub unsafe fn prepare_after_admission(
         fault: FaultOwner<R>,
@@ -360,6 +366,10 @@ impl<R> SharedBar2<R> {
         plan: BoardPlan,
         gpu_id: GpuId,
     ) -> Result<Self, Failure<R>> {
+        // SAFETY: Process context and `gpu.matches_pci(pci)` are verified before allocating
+        // `Stored<R>` via `nv_rs_clock_store_alloc`, every field is initialized via raw writes
+        // before forming any reference, and caller upholds `prepare_after_admission`'s `# Safety`
+        // contract for `owner.build`.
         unsafe {
             if !nv_rs_clock_store_process_context() {
                 return Err(Failure {
@@ -462,9 +472,14 @@ impl<R> SharedBar2<R> {
         }
     }
     fn stored(&self) -> Result<&Stored<R>, Error> {
+        // SAFETY: While `self.pointer` is `Some`, this root holds its counted reference
+        // (`references >= 1`) and `close()` requires `&mut self`, so `Stored<R>` remains live.
         Ok(unsafe { self.pointer.ok_or(Error::State)?.as_ref() })
     }
     unsafe fn build(&mut self, pci: *mut c_void, bits: u32) -> Result<(), Error> {
+        // SAFETY: Called only from `prepare_after_admission` with verified `pci` ownership and
+        // `lock_register_io` execution-context/lock-order preconditions; `operation` is dropped
+        // on this task before returning.
         unsafe {
             let stored = self.stored()?;
             let operation = stored.gpu.lock_register_io().map_err(Error::Gpu)?;
@@ -827,6 +842,10 @@ impl<R> SharedBar2<R> {
         timing: &mut T,
         session: &mut Session,
     ) -> Result<(), Error> {
+        // SAFETY: The caller's `# Safety` contract for `begin_tlb` guarantees
+        // the same selected single-GPU invalidate route, real timeout/thread
+        // services, and lack of concurrent invalidation required by
+        // `begin_tlb_on`.
         unsafe {
             let gpu = {
                 let stored = self.stored()?;
@@ -927,6 +946,12 @@ impl<R> SharedBar2<R> {
                 if s.bind.ok_or(Error::State)?.mode == BindMode::Virtual {
                     set_phase(stored, Phase::Active);
                 } else {
+                    // SAFETY: `issue_bind` (`BindMode::Physical`) required the
+                    // caller to establish GPU/consumer quiescence first, and
+                    // the physical-mode BAR2 unbind plus completed TLB
+                    // invalidation above complete hardware retirement of the
+                    // virtual BAR2 page tables and instance block; `guard`
+                    // holds exclusive access to `Stored::state` under the GPU lock.
                     unsafe {
                         let arena = s.arena.as_mut().ok_or(Error::State)?;
                         if arena.state() == Ok(arena_tables::State::Frozen) {
@@ -969,6 +994,9 @@ impl<R> SharedBar2<R> {
         &mut self,
         operation: Option<&mut LockedGpuRegisters>,
     ) -> Result<(), Error> {
+        // SAFETY: The caller's `# Safety` contract guarantees complete GPU,
+        // root, IRQ, producer, and worker quiescence after unbind/reset with no
+        // racing register/root operations, and `guard` serializes `state`.
         unsafe {
             let stored = self.stored()?;
             let guard = lock_state(stored, operation.as_deref(), false)?;
@@ -1003,6 +1031,8 @@ impl<R> SharedBar2<R> {
         let Some(pointer) = self.pointer else {
             return Ok(());
         };
+        // SAFETY: `self.pointer` points to a fully initialized `Stored<R>`
+        // allocated in `build` and kept alive until `close` frees it below.
         let stored = unsafe { pointer.as_ref() };
         if stored.references.load(Ordering::Acquire) != 1 {
             return Err(Error::Busy);
@@ -1016,12 +1046,18 @@ impl<R> SharedBar2<R> {
         set_phase(stored, Phase::Closing);
         if let Some(arena) = s.arena.as_mut() {
             if arena.state() == Ok(arena_tables::State::Frozen) {
+                // SAFETY: The check above confirmed `!s.hardware_attempted || s.retired`,
+                // so hardware either never observed the frozen tables or was
+                // already quiesced and retired, and `guard` exclusively locks `state`.
                 unsafe {
                     arena.thaw_after_gpu_quiescence().map_err(Error::Tables)?;
                 }
             }
         }
         if let Some(pin) = s.instance_pin.take() {
+            // SAFETY: The check above confirmed `!s.hardware_attempted || s.retired`,
+            // so hardware either never observed the pinned instance block or
+            // was already quiesced and retired, and `guard` exclusively locks `state`.
             if let Err((e, pin)) = unsafe {
                 s.instance
                     .as_mut()
@@ -1046,13 +1082,23 @@ impl<R> SharedBar2<R> {
         s.pending_dma = None;
         if let Some(fault) = s.fault.as_mut() {
             fault.close_unpublished().map_err(Error::Fault)?;
+            // SAFETY: `fault.close_unpublished()` succeeded, `s.fault` is set
+            // to `None` immediately afterward so `ManuallyDrop::drop` runs at
+            // most once, and `guard` holds exclusive access to `state`.
             unsafe {
                 ManuallyDrop::drop(fault);
             }
         }
         s.fault = None;
         drop(guard);
+        // SAFETY: `references == 1` and `closing == true` guarantee `self` is
+        // the sole remaining owner of `Stored<R>`, and `guard` has been
+        // dropped; reading `ManuallyDrop<GpuLease>` prepares to drop it only if
+        // `nv_rs_clock_store_free` succeeds below.
         let gpu = unsafe { ptr::read(ptr::addr_of!((*pointer.as_ptr()).gpu)) };
+        // SAFETY: `pointer` was allocated by `nv_rs_clock_store_alloc` in
+        // `build`, `references == 1` with `closing == true` ensures no live
+        // references remain, and all child state has been torn down.
         let code = unsafe { nv_rs_clock_store_free(pointer.as_ptr().cast()) };
         if code != 0 {
             // The unchanged header still retains its ManuallyDrop GPU lease.
@@ -1060,6 +1106,9 @@ impl<R> SharedBar2<R> {
         }
         self.pointer = None;
         let mut gpu = gpu;
+        // SAFETY: `nv_rs_clock_store_free` succeeded and `self.pointer` was
+        // cleared, so `gpu` is the sole remaining copy of the `GpuLease` and
+        // has not been dropped yet.
         unsafe { ManuallyDrop::drop(&mut gpu) };
         Ok(())
     }
@@ -1071,6 +1120,9 @@ impl<R> Drop for SharedBar2<R> {
 }
 impl<R> Reference<R> {
     fn stored(&self) -> Result<&Stored<R>, Error> {
+        // SAFETY: When `self.pointer` is `Some`, this `Reference` holds an
+        // increment on `Stored::references`, preventing `SharedBar2::close`
+        // from freeing the initialized `Stored<R>` allocation.
         Ok(unsafe { self.pointer.ok_or(Error::State)?.as_ref() })
     }
     pub fn try_clone(&self) -> Result<Self, Error> {
@@ -1119,6 +1171,8 @@ impl<R> Reference<R> {
                 }
             }
         };
+        // SAFETY: Both `self` and `token_reference` hold increments on
+        // `Stored::references`, keeping the initialized `Stored<R>` alive.
         let stored = unsafe { pointer.as_ref() };
         let guard = match lock_state(stored, Some(operation), true) {
             Ok(g) => g,
@@ -1243,6 +1297,9 @@ impl<R> Reference<R> {
 impl<R> Drop for Reference<R> {
     fn drop(&mut self) {
         if let Some(p) = self.pointer.take() {
+            // SAFETY: Taking `self.pointer` transfers this `Reference`'s live
+            // increment on `Stored::references`, keeping `Stored<R>` valid
+            // until the `fetch_sub` releases it.
             unsafe { p.as_ref() }
                 .references
                 .fetch_sub(1, Ordering::Release);
@@ -1338,6 +1395,9 @@ unsafe impl<R> Bar2Mapper for Reference<R> {
     }
     fn close(&mut self) -> Result<(), NvStatus> {
         if let Some(p) = self.pointer.take() {
+            // SAFETY: Taking `self.pointer` transfers this `Reference`'s live
+            // increment on `Stored::references`, keeping `Stored<R>` valid
+            // until the `fetch_sub` releases it.
             unsafe { p.as_ref() }
                 .references
                 .fetch_sub(1, Ordering::Release);

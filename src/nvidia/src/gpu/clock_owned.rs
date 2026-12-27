@@ -108,10 +108,7 @@ pub struct ClockManagerSeed {
 }
 impl ClockManagerSeed {
     pub fn decode_original_layout(owner: NonZeroU32, clock: &[u8]) -> Result<Self, BuildError> {
-        let raw = clock
-            .get(0x1300..0x1304)
-            .ok_or(BuildError::ShortClockManager)?;
-        let value = u32::from_le_bytes(raw.try_into().map_err(|_| BuildError::ShortClockManager)?);
+        let value = crate::le::get::u32(clock, 0x1300).ok_or(BuildError::ShortClockManager)?;
         Ok(Self {
             owner,
             pll_settle_time_1300: NonZeroU32::new(value)

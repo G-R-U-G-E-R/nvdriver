@@ -706,13 +706,13 @@ impl VgpuStaticProfile {
                         _ => 0,
                     }
                 };
-                val.to_le_bytes()[word_off % 4]
+                (val >> ((word_off % 4) * 8)) as u8
             } else if pos < TOTAL_GR_INFO_BYTES {
                 let in_eng = pos % ENG_BYTES;
                 let entry_idx = in_eng / 8;
                 let word_off = in_eng % 8;
                 if word_off < 4 {
-                    (entry_idx as u32).to_le_bytes()[word_off]
+                    ((entry_idx as u32) >> (word_off * 8)) as u8
                 } else {
                     0
                 }
@@ -2321,8 +2321,8 @@ impl VgpuSession {
                     return rpc_result::RPC_INVALID_MESSAGE_FORMAT;
                 }
                 self.guest_domain = rd_u32(payload, 0x100);
-                self.guest_bus = u16::from_le_bytes([payload[0x104], payload[0x105]]);
-                self.guest_device = u16::from_le_bytes([payload[0x106], payload[0x107]]);
+                self.guest_bus = crate::le::idx::u16(payload, 0x104);
+                self.guest_device = crate::le::idx::u16(payload, 0x106);
                 self.guest_grid_build_csp = rd_u32(payload, 0x108);
                 self.guest_clk_domain_enum_style = if payload.len() >= 0x110 {
                     rd_u32(payload, 0x10c)
@@ -2848,10 +2848,7 @@ impl VgpuSession {
                 if payload.len() < 12 {
                     return rpc_result::RPC_INVALID_MESSAGE_FORMAT;
                 }
-                let pdb_gpa = u64::from_le_bytes([
-                    payload[0], payload[1], payload[2], payload[3], payload[4], payload[5],
-                    payload[6], payload[7],
-                ]);
+                let pdb_gpa = crate::le::idx::u64(payload, 0);
                 let reg_val = rd_u32(payload, 8);
                 backend.invalidate_tlb(pdb_gpa, reg_val)
             }
@@ -3219,16 +3216,13 @@ impl VgpuHostBackend for MockVgpuHostBackend {
 
 #[inline]
 fn zero_bytes(buf: &mut [u8]) {
-    for b in buf.iter_mut() {
-        *b = core::hint::black_box(0);
-    }
+    crate::le::idx::zero(buf);
 }
 
 #[inline]
 fn copy_bytes(dst: &mut [u8], src: &[u8]) {
-    for (d, &s) in dst.iter_mut().zip(src.iter()) {
-        *d = core::hint::black_box(s);
-    }
+    let len = dst.len().min(src.len());
+    crate::le::idx::copy(&mut dst[..len], &src[..len]);
 }
 
 #[cfg(test)]

@@ -201,7 +201,7 @@ def decode(rec: dict, layout: dict) -> dict:
 
 
 def read_capture(path: Path) -> list[dict]:
-    with path.open() as f:
+    with path.open(encoding="utf-8") as f:
         return sorted((json.loads(line) for line in f if line.strip()), key=lambda r: r["seq"])
 
 

@@ -646,14 +646,11 @@ fn disp_0290(params: &mut [u8]) -> NvStatus {
     params[11] = 0x00;
     let mut i = 0usize;
     while i < 256 {
-        let v = ((i as u16) << 8).to_le_bytes();
+        let v = (i as u16) << 8;
         let off = 12 + i * 2;
-        params[off] = v[0];
-        params[off + 1] = v[1];
-        params[off + 512] = v[0];
-        params[off + 513] = v[1];
-        params[off + 1024] = v[0];
-        params[off + 1025] = v[1];
+        le::idx::put_u16(params, off, v);
+        le::idx::put_u16(params, off + 512, v);
+        le::idx::put_u16(params, off + 1024, v);
         i += 1;
     }
     status::OK

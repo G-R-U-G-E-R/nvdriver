@@ -162,7 +162,7 @@ pub fn pre_init_locked<S: PreInitServices>(
     state.intr_1608 = [0; 7];
     let status = init_interrupt_table(services, state)?;
     if status == NvStatus::OK {
-        table.fill(0);
+        crate::le::idx::zero(table);
         let mut cursor = 0;
         while let Some(child) = services.next_intr_service(&mut cursor)? {
             services.register_intr_service(child, table)?;

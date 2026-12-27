@@ -161,7 +161,7 @@ pub fn finish_selected<
     state.fd8 = 0;
     state.field_1254 = 1;
     state.field_1258 = 0;
-    state.bytes_12a0.fill(0);
+    crate::le::idx::zero(&mut state.bytes_12a0);
     let mut result = Outcome {
         status: NvStatus::OK,
         parse_status,
@@ -228,7 +228,7 @@ pub fn finish_selected<
         .as_chunks::<4>()
         .0
         .iter()
-        .fold(0u32, |sum, b| sum.wrapping_add(u32::from_le_bytes(*b)));
+        .fold(0u32, |sum, b| sum.wrapping_add(crate::le::idx::u32(b, 0)));
     let entries = state
         .descriptors
         .as_ref()

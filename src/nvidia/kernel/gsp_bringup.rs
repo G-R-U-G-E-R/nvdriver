@@ -26,6 +26,18 @@ pub(crate) use ce_scrub::{
     has_scrub_provider_locked, scrub_video_memory_for_kind_locked,
 };
 
+#[cfg(not(nv_rs_edu_guest))]
+use crate::gsp_quarantine::any_native_dma_quarantine;
+#[cfg(test)]
+use crate::gsp_quarantine::{
+    reset_native_quarantine_for_test as reset_native_quarantine_set_for_test, test_quarantine_lock,
+};
+#[cfg(not(test))]
+use crate::gsp_quarantine::NodeLockGuard;
+use crate::gsp_quarantine::{
+    native_dma_quarantined, record_native_dma_quarantine, MAX_QUARANTINED_GPUS,
+    PM_QUARANTINE_NONE, PM_QUARANTINE_PERMANENT,
+};
 use crate::{
     dma::LinuxDma,
     firmware_pack::{self, RequestError, Requested},
@@ -38,7 +50,7 @@ use core::{
     ops::{Deref, DerefMut},
     ptr,
     ptr::NonNull,
-    sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+    sync::atomic::{AtomicU32, AtomicU64, Ordering},
 };
 use nv_rs_abi::NvStatus;
 use nv_rs_core::{
@@ -98,13 +110,6 @@ const MAX_GSP_SESSIONS: usize = 8;
 const ACCESS_BITS_OWNER_SLOTS: usize = u32::BITS as usize;
 #[cfg(not(nv_rs_edu_guest))]
 const ACCESS_BITS_RETRY_ATTEMPTS: usize = 1;
-const MAX_QUARANTINED_GPUS: usize = 16;
-
-/// PM/AER DMA quarantine levels shared with `kernel-open/nvidia/pci_driver.c`.
-pub(crate) const PM_QUARANTINE_NONE: u32 = 0;
-pub(crate) const PM_QUARANTINE_PERMANENT: u32 = 2;
-#[cfg(not(nv_rs_edu_guest))]
-pub(crate) const PM_QUARANTINE_BOOT_IN_PROGRESS: u32 = 3;
 
 const NOTE_GSP_STAGE: u32 = 0x4753_0001;
 const NOTE_GSP_FAMILY: u32 = 0x4753_0002;
@@ -2112,7 +2117,7 @@ impl LiveGspSession {
         {
             let dma_quiesced = engine_stopped && dma_closed;
             if !dma_quiesced {
-                NATIVE_DMA_QUARANTINE.record(self.gpu_id);
+                record_native_dma_quarantine(self.gpu_id);
             }
             if was_active {
                 unsafe { crate::rmapi_node::on_gsp_gpu_teardown(self.gpu_id, dma_quiesced) };
@@ -2132,6 +2137,7 @@ impl LiveGspSession {
     /// native opens cannot reuse an unvalidated firmware session.
     #[inline(never)]
     fn quarantine_skipped(&mut self) {
+        #[cfg(not(nv_rs_edu_guest))]
         let was_active = self.is_active();
         if let Some(dma) = self.dma.take() {
             dma.retire();
@@ -2146,7 +2152,7 @@ impl LiveGspSession {
         #[cfg(not(nv_rs_edu_guest))]
         {
             if was_active {
-                NATIVE_DMA_QUARANTINE.record(self.gpu_id);
+                record_native_dma_quarantine(self.gpu_id);
                 unsafe { crate::rmapi_node::on_gsp_gpu_teardown(self.gpu_id, false) };
             }
             self.clear_subdevices();
@@ -2187,7 +2193,7 @@ fn release_boot_dma(
 
 struct GspSessionPool {
     sessions: [LiveGspSession; MAX_GSP_SESSIONS],
-    #[cfg(not(nv_rs_edu_guest))]
+    #[cfg(all(not(test), not(nv_rs_edu_guest)))]
     access_bits_retry_cursor: usize,
 }
 
@@ -2195,7 +2201,7 @@ impl GspSessionPool {
     const fn new() -> Self {
         Self {
             sessions: [const { LiveGspSession::empty() }; MAX_GSP_SESSIONS],
-            #[cfg(not(nv_rs_edu_guest))]
+            #[cfg(all(not(test), not(nv_rs_edu_guest)))]
             access_bits_retry_cursor: 0,
         }
     }
@@ -2244,10 +2250,10 @@ impl GspSessionPool {
             .find(|s| s.is_active() && s.gpu_id == gpu_id)
         {
             if !existing.teardown() {
-                NATIVE_DMA_QUARANTINE.record(gpu_id);
+                record_native_dma_quarantine(gpu_id);
             }
         }
-        let quarantined = NATIVE_DMA_QUARANTINE.is_quarantined(gpu_id);
+        let quarantined = native_dma_quarantined(gpu_id);
         let slot_opt = if quarantined {
             None
         } else {
@@ -2320,90 +2326,6 @@ impl GspSessionPool {
             return Err(error);
         }
         Ok(())
-    }
-}
-
-#[cfg(not(test))]
-pub(crate) struct NodeLockGuard;
-
-#[cfg(not(test))]
-impl NodeLockGuard {
-    #[inline]
-    pub(crate) fn acquire() -> Self {
-        unsafe extern "C" {
-            fn nv_rs_rmapi_node_lock();
-        }
-        unsafe { nv_rs_rmapi_node_lock() };
-        Self
-    }
-}
-
-#[cfg(not(test))]
-impl Drop for NodeLockGuard {
-    #[inline]
-    fn drop(&mut self) {
-        unsafe extern "C" {
-            fn nv_rs_rmapi_node_unlock();
-        }
-        unsafe { nv_rs_rmapi_node_unlock() };
-    }
-}
-
-/// Lock-free, fail-closed per-GPU unresolved DMA quarantine set.
-///
-/// Each occupied slot stores `u64::from(gpu_id) + 1` (`0` = empty) so `gpu_id == 0` is a
-/// valid tracked GPU. If more than [`MAX_QUARANTINED_GPUS`] distinct GPUs ever enter
-/// unresolved quarantine simultaneously, `overflow` latches `true` so queries fail closed
-/// rather than silently dropping a quarantined GPU.
-struct DmaQuarantineSet {
-    entries: [AtomicU64; MAX_QUARANTINED_GPUS],
-    overflow: AtomicBool,
-}
-
-impl DmaQuarantineSet {
-    const fn new() -> Self {
-        Self {
-            entries: [const { AtomicU64::new(0) }; MAX_QUARANTINED_GPUS],
-            overflow: AtomicBool::new(false),
-        }
-    }
-
-    #[inline(never)]
-    fn record(&self, gpu_id: u32) {
-        let key = u64::from(gpu_id) + 1;
-        for e in self.entries.iter() {
-            let cur = e.load(Ordering::Acquire);
-            if cur == key {
-                return;
-            }
-            if cur == 0 {
-                match e.compare_exchange(0, key, Ordering::AcqRel, Ordering::Acquire) {
-                    Ok(_) => return,
-                    Err(actual) if actual == key => return,
-                    Err(_) => {}
-                }
-            }
-        }
-        self.overflow.store(true, Ordering::Release);
-    }
-
-    #[inline(never)]
-    fn is_quarantined(&self, gpu_id: u32) -> bool {
-        if self.overflow.load(Ordering::Acquire) {
-            return true;
-        }
-        let key = u64::from(gpu_id) + 1;
-        self.entries
-            .iter()
-            .any(|e| e.load(Ordering::Acquire) == key)
-    }
-
-    #[cfg(test)]
-    fn reset_for_test(&self) {
-        self.overflow.store(false, Ordering::Release);
-        for e in self.entries.iter() {
-            e.store(0, Ordering::Release);
-        }
     }
 }
 
@@ -2502,7 +2424,7 @@ impl NativeDma {
 
     #[inline(never)]
     fn retire(self) {
-        NATIVE_DMA_QUARANTINE.record(self.gpu_id());
+        record_native_dma_quarantine(self.gpu_id());
         self.retirement
             .abandon_or_retain(self.dma, |dma| dma.abandon_pci().is_ok());
     }
@@ -2558,7 +2480,6 @@ pub extern "C" fn nv_rs_gpu_pm_retry_dma_leases(gpu_id: u32) -> bool {
 
 static mut GSP_SESSIONS: GspSessionPool = GspSessionPool::new();
 static NEXT_GSP_SESSION_GEN: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
-static NATIVE_DMA_QUARANTINE: DmaQuarantineSet = DmaQuarantineSet::new();
 
 fn next_gsp_session_gen() -> u64 {
     loop {
@@ -2569,22 +2490,10 @@ fn next_gsp_session_gen() -> u64 {
     }
 }
 
-/// Returns `true` if `gpu_id` (or the fail-closed overflow latch) has unresolved native/skipped
-/// GSP DMA quarantine.
-#[inline(never)]
-pub(crate) fn native_dma_quarantined(gpu_id: u32) -> bool {
-    NATIVE_DMA_QUARANTINE.is_quarantined(gpu_id)
-}
-
 /// Include removed GPUs. Registry membership alone cannot establish DMA safety.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) fn any_gsp_dma_quarantine(matches: impl Fn(u32) -> bool) -> bool {
-    NATIVE_DMA_QUARANTINE.overflow.load(Ordering::Acquire)
-        || NATIVE_DMA_QUARANTINE.entries.iter().any(|entry| {
-            let key = entry.load(Ordering::Acquire);
-            key != 0 && matches((key - 1) as u32)
-        })
-        || crate::ga10x::any_quarantined_gpu(matches)
+    any_native_dma_quarantine(&matches) || crate::ga10x::any_quarantined_gpu(matches)
 }
 
 /// Returns `true` if `gpu_id` (or any GPU when `gpu_id == 0`) has an active live GSP-RM RPC session.
@@ -2744,28 +2653,13 @@ pub(crate) fn access_bits_buf_alloc(
         *d = alloc_params[0] != 0;
     }
     if let Some(g) = granularity_out {
-        *g = u32::from_le_bytes([
-            alloc_params[4],
-            alloc_params[5],
-            alloc_params[6],
-            alloc_params[7],
-        ]);
+        *g = nv_rs_core::le::idx::u32(&alloc_params, 4);
     }
     if let Some(mask) = mask_out {
         for i in 0..nv_rs_core::uvm::interface_dispatch::UVM_ACCESS_BITS_WORDS {
             let off = 8 + i * 8;
-            let lo = u32::from_le_bytes([
-                alloc_params[off],
-                alloc_params[off + 1],
-                alloc_params[off + 2],
-                alloc_params[off + 3],
-            ]);
-            let hi = u32::from_le_bytes([
-                alloc_params[off + 4],
-                alloc_params[off + 5],
-                alloc_params[off + 6],
-                alloc_params[off + 7],
-            ]);
+            let lo = nv_rs_core::le::idx::u32(&alloc_params, off);
+            let hi = nv_rs_core::le::idx::u32(&alloc_params, off + 4);
             mask[i] = core::hint::black_box(u64::from(lo) | (u64::from(hi) << 32));
         }
     }
@@ -3029,18 +2923,8 @@ pub(crate) fn access_bits_buf_dump(
     let mut total_set_bits: u32 = 0;
     for i in 0..nv_rs_core::uvm::interface_dispatch::UVM_ACCESS_BITS_WORDS {
         let off = 8 + i * 8;
-        let lo = u32::from_le_bytes([
-            params[off],
-            params[off + 1],
-            params[off + 2],
-            params[off + 3],
-        ]);
-        let hi = u32::from_le_bytes([
-            params[off + 4],
-            params[off + 5],
-            params[off + 6],
-            params[off + 7],
-        ]);
+        let lo = nv_rs_core::le::idx::u32(params, off);
+        let hi = nv_rs_core::le::idx::u32(params, off + 4);
         let word = u64::from(lo) | (u64::from(hi) << 32);
         if let Some(ref mut out) = out_bits {
             out[i] = core::hint::black_box(word);
@@ -3162,11 +3046,11 @@ pub fn teardown_gsp_rm(gpu_id: u32) -> bool {
     let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
     if let Some(session) = pool.by_gpu_mut(gpu_id) {
         if !session.teardown() {
-            NATIVE_DMA_QUARANTINE.record(gpu_id);
+            record_native_dma_quarantine(gpu_id);
             return false;
         }
     }
-    !NATIVE_DMA_QUARANTINE.is_quarantined(gpu_id)
+    !native_dma_quarantined(gpu_id)
 }
 
 /// Tears down all live GSP-RM sessions (sending `UNLOADING_GUEST_DRIVER` on each) during shutdown.
@@ -3177,7 +3061,7 @@ pub fn teardown_all_gsp_sessions() {
         if session.is_active() {
             let gpu_id = session.gpu_id;
             if !session.teardown() {
-                NATIVE_DMA_QUARANTINE.record(gpu_id);
+                record_native_dma_quarantine(gpu_id);
             }
         }
     }
@@ -3190,7 +3074,7 @@ pub fn teardown_all_gsp_sessions() {
 #[unsafe(no_mangle)]
 #[inline(never)]
 pub extern "C" fn nv_rs_gpu_pm_quarantine_state(gpu_id: u32) -> u32 {
-    if NATIVE_DMA_QUARANTINE.is_quarantined(gpu_id) {
+    if native_dma_quarantined(gpu_id) {
         return PM_QUARANTINE_PERMANENT;
     }
     #[cfg(not(nv_rs_edu_guest))]
@@ -3201,6 +3085,11 @@ pub extern "C" fn nv_rs_gpu_pm_quarantine_state(gpu_id: u32) -> u32 {
         }
     }
     PM_QUARANTINE_NONE
+}
+
+/// Whether the GSP-RM of `gpu_id` ended without a confirmed stop: the GPU may still reach memory it was given.
+pub(crate) fn dma_quarantined(gpu_id: u32) -> bool {
+    nv_rs_gpu_pm_quarantine_state(gpu_id) != PM_QUARANTINE_NONE
 }
 
 /// Hook invoked on lost-GPU PM suspend after PCI Bus Master revocation when hardware teardown is
@@ -3214,7 +3103,7 @@ pub extern "C" fn nv_rs_gpu_pm_mark_suspend_teardown_skipped(gpu_id: u32) {
     let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
     if let Some(session) = pool.by_gpu_mut(gpu_id) {
         session.quarantine_skipped();
-        NATIVE_DMA_QUARANTINE.record(gpu_id);
+        record_native_dma_quarantine(gpu_id);
     }
     #[cfg(not(nv_rs_edu_guest))]
     {
@@ -3236,7 +3125,7 @@ pub extern "C" fn nv_rs_gpu_pm_mark_suspend_teardown_skipped(gpu_id: u32) {
 #[inline(never)]
 pub extern "C" fn nv_rs_gpu_pm_retry_retained_cleanup(gpu_id: u32) -> i32 {
     nv_rs_gpu_pm_retry_dma_leases(gpu_id);
-    if nv_rs_gpu_pm_quarantine_state(gpu_id) == PM_QUARANTINE_NONE {
+    if !dma_quarantined(gpu_id) {
         0
     } else {
         -5
@@ -3325,7 +3214,8 @@ fn apply_tsg_policy_with_host<H: SequencerHost>(
     use nv_rs_core::gpu_nice::{PreemptSyncOutcome, SchedSyncOutcome};
     let mut sched_outcome = SchedSyncOutcome::Applied;
     if sched_now {
-        let mut il = (policy.interleave as u32).to_le_bytes();
+        let mut il = [0u8; 4];
+        nv_rs_core::le::idx::put_u32(&mut il, 0, policy.interleave as u32);
         let r_il = engine.rm_control_staged(
             host,
             cmdq,
@@ -3378,7 +3268,8 @@ fn apply_tsg_policy_with_host<H: SequencerHost>(
         }
 
         if sched_outcome == SchedSyncOutcome::Applied {
-            let mut ts = policy.timeslice_us.to_le_bytes();
+            let mut ts = [0u8; 8];
+            nv_rs_core::le::idx::put_u64(&mut ts, 0, policy.timeslice_us);
             let r_ts = engine.rm_control(
                 host,
                 cmdq,
@@ -4074,7 +3965,8 @@ pub fn forward_escape(
                     ) {
                         nv_rs_core::rmapi::status::INSUFFICIENT_PERMISSIONS
                     } else {
-                        let mut p = eff_level.to_le_bytes();
+                        let mut p = [0u8; 4];
+                        nv_rs_core::le::idx::put_u32(&mut p, 0, eff_level);
                         #[cfg(not(nv_rs_edu_guest))]
                         let st = {
                             let rpc_res = session.engine.rm_control_staged(
@@ -4134,6 +4026,7 @@ pub fn forward_escape(
                     }
                 }
             } else if cmd == 0xa06c_0103 && params.len() >= 8 {
+                #[cfg(not(nv_rs_edu_guest))]
                 let written_us =
                     u64::from(idx::u32(params, 0)) | (u64::from(idx::u32(params, 4)) << 32);
                 #[cfg(not(nv_rs_edu_guest))]
@@ -4327,10 +4220,10 @@ pub fn forward_escape(
                 } else {
                     false
                 };
-                // When an R580 GSP-RM session receives a 376-byte R620 `NV_CHANNEL_ALLOC_PARAMS`,
-                // translate it into the 368-byte R580 layout in `ws.payload_page` (unused after
-                // boot) and map the returned `cid` back to R620 +0x8c. R620 GSP-RM sessions and
-                // R580 callers forward `params` unchanged.
+                // When an R580 GSP-RM session receives a 376-byte R610+ `NV_CHANNEL_ALLOC_PARAMS`
+                // (610.43.02/610.43.03, 620), translate it into the 368-byte R580 layout in
+                // `ws.payload_page` (unused after boot) and map the returned `cid` back to +0x8c.
+                // 615/620 GSP-RM sessions and 580 callers forward `params` unchanged.
                 let translate_r620_channel = gsp_abi() == GspAbiVersion::R580
                     && nv_rs_core::rmapi::r620_translate::is_channel_alloc_class(class)
                     && params.len() == nv_rs_core::rmapi::r620_translate::SIZE_620_CHANNEL_ALLOC;
@@ -4649,13 +4542,13 @@ fn check_quarantine_and_dispatch_ga102_r620(
     level: u32,
     diagnostic_boot: impl FnOnce() -> Result<(), i32>,
 ) -> OpenPrecheck {
-    if nv_rs_gpu_pm_quarantine_state(gpu_id) != PM_QUARANTINE_NONE {
+    if dma_quarantined(gpu_id) {
         return OpenPrecheck::Done(Err(-16)); // -EBUSY
     }
     #[cfg(not(test))]
     let already_live = {
         let _node_guard = NodeLockGuard::acquire();
-        if nv_rs_gpu_pm_quarantine_state(gpu_id) != PM_QUARANTINE_NONE {
+        if dma_quarantined(gpu_id) {
             return OpenPrecheck::Done(Err(-16));
         }
         level >= 9 && has_session_for(gpu_id)
@@ -4949,7 +4842,7 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
         Ok(outcome)
             if level >= 9
                 && !invalidated
-                && nv_rs_gpu_pm_quarantine_state(gpu_id) == PM_QUARANTINE_NONE =>
+                && !dma_quarantined(gpu_id) =>
         {
             let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
             if let Err(e) = pool.install(
@@ -5034,12 +4927,6 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
     }
 }
 
-#[cfg(test)]
-pub(crate) fn test_quarantine_lock() -> std::sync::MutexGuard<'static, ()> {
-    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    LOCK.lock().unwrap_or_else(|e| e.into_inner())
-}
-
 /// Runs `run` while `gpu_id` has an active session in [`GSP_SESSIONS`].
 #[cfg(test)]
 pub(crate) fn with_test_session<T>(gpu_id: u32, run: impl FnOnce() -> T) -> T {
@@ -5065,12 +4952,12 @@ pub(crate) fn with_test_session<T>(gpu_id: u32, run: impl FnOnce() -> T) -> T {
 
 #[cfg(test)]
 pub(crate) fn mark_native_quarantine_for_test(gpu_id: u32) {
-    NATIVE_DMA_QUARANTINE.record(gpu_id);
+    record_native_dma_quarantine(gpu_id);
 }
 
 #[cfg(test)]
 pub(crate) fn reset_native_quarantine_for_test() {
-    NATIVE_DMA_QUARANTINE.reset_for_test();
+    reset_native_quarantine_set_for_test();
     let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
     for s in pool.sessions.iter_mut() {
         s.active.store(0, Ordering::Relaxed);
@@ -6591,30 +6478,6 @@ mod tests {
             0x8001,
         );
         assert_eq!(res_pub_to, Err((NvStatus(0x65), true)));
-    }
-
-    #[test]
-    fn dma_quarantine_set_tracks_gpu_zero_and_fails_closed_on_overflow() {
-        let set = DmaQuarantineSet::new();
-        assert!(!set.is_quarantined(0));
-        assert!(!set.is_quarantined(0x100));
-
-        set.record(0);
-        set.record(0); // duplicate must not consume a second slot
-        assert!(set.is_quarantined(0));
-        assert!(!set.is_quarantined(1));
-
-        for i in 1..MAX_QUARANTINED_GPUS as u32 {
-            set.record(i);
-            assert!(set.is_quarantined(i));
-        }
-        // Full without overflow: untracked GPU is still clean.
-        assert!(!set.is_quarantined(0xdead_beef));
-
-        // Recording a (MAX_QUARANTINED_GPUS + 1)-th distinct GPU latches fail-closed overflow.
-        set.record(0x1234_5678);
-        assert!(set.is_quarantined(0x1234_5678));
-        assert!(set.is_quarantined(0xdead_beef));
     }
 
     #[test]

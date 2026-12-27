@@ -17,7 +17,6 @@ import os
 from pathlib import Path
 import re
 import subprocess
-import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -138,8 +137,10 @@ def layout(uvm, include):
         source.write_text("\n".join(program))
         binary = Path(directory) / "layout"
         subprocess.run(["gcc", f"-I{uvm}", f"-I{include}", str(source), "-o", str(binary)],
-                       check=True)
-        return subprocess.run([str(binary)], check=True, capture_output=True, text=True).stdout
+                       check=True, timeout=120)
+        return subprocess.run(
+            [str(binary)], check=True, capture_output=True, text=True, timeout=30
+        ).stdout
 
 
 def main(argv=None):

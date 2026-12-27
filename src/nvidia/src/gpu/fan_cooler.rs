@@ -9,7 +9,6 @@ use crate::gpu::registers::RegisterIo;
 use nv_rs_abi::NvStatus;
 
 mod ownership;
-#[cfg(not(target_os = "none"))]
 pub mod policy_curve;
 pub use ownership::PmuFanOwnership;
 
@@ -27,6 +26,7 @@ const PWM_SHARED_MASK: u32 = 0x1fff;
 /// Decodes live fan PWM duty cycle from `NV_THERM_PWM0_SHARED` (`0x200d8`) and
 /// `NV_THERM_PWM1_SHARED` (`0x200dc`) as a `UFXP16_16` fraction in `0..=0x10000`
 /// (matching `NV2080_CTRL_FAN_COOLER_STATUS_ACTIVE_PWM` `levelCurrent`/`levelTarget`).
+/// Not for GV100: its fan is not on this pair, which reads as a valid 0 % there.
 ///
 /// Returns `None` on PRI errors, when `PWM0` bit 24 is clear (e.g., headless
 /// passively cooled boards), or when the period field is zero.
@@ -83,6 +83,19 @@ pub struct LivePmuFanStatus {
     pub bounded_level_scale: bool,
 }
 
+/// The settings of a type-2 cooler that `0x20808530` reports. All zero when they are not known.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LiveFanCoolerControl {
+    /// Minimum and maximum speed (`+0x88`, `+0x8c` of stock's cooler object).
+    pub rpm: [u32; 2],
+    /// Minimum and maximum duty in `UFXP16_16` (`+0x98`, `+0x9c`).
+    pub pwm: [u32; 2],
+    /// Duty of the thermal max-fan state in `UFXP16_16` (`+0xac`).
+    pub max_fan_pwm: u32,
+    /// Gain of the tachometer correction (`+0xc8`).
+    pub tach_gain: u32,
+}
+
 /// Static `0x2080852e` (`NV2080_CTRL_FAN_COOLER_INFO`) metadata for an active cooler
 /// (`_nv057638rm` `0x4637b4..0x4637df`, `_nv027026rm`, `_nv027027rm`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -103,7 +116,8 @@ pub struct LiveFanCoolerInfo {
     pub pwm_scale_slope: u16,
     /// PWM scaling offset in `SFXP4_12` (`0xa2(%r12)` in `_nv027027rm`).
     pub pwm_scale_offset: u16,
-    /// `RM_PMU_PMGR_PWM_SOURCE_*` (`0xa4(%r12)` in `_nv027027rm`, e.g. `10` = `SCI_FAN`).
+    /// Logical GPIO function for PWM (`0xa4(%r12)` in `_nv027027rm`, e.g. `10` for `GPIO_FUNC_FAN`;
+    /// `_nv027035rm` resolves it to `RM_PMU_PMGR_PWM_SOURCE_*` at `+0xb2` for the PMU SET row).
     pub pwm_source: u32,
     /// Hardware PWM frequency in Hz (`0xa8(%r12)` in `_nv027027rm`, e.g. `27_000`).
     pub pwm_freq_hz: u32,
@@ -111,6 +125,8 @@ pub struct LiveFanCoolerInfo {
     pub max_fan_events: u32,
     /// Minimum hold time in ms for thermal max-fan (`0xb0(%r12)` in `_nv027027rm`, e.g. `5_000`).
     pub max_fan_min_time_ms: u16,
+    /// What `0x20808530` reports.
+    pub control: LiveFanCoolerControl,
 }
 
 impl LiveFanCoolerInfo {
@@ -129,6 +145,12 @@ impl LiveFanCoolerInfo {
         pwm_freq_hz: 0,
         max_fan_events: 0,
         max_fan_min_time_ms: 0,
+        control: LiveFanCoolerControl {
+            rpm: [0; 2],
+            pwm: [0; 2],
+            max_fan_pwm: 0,
+            tach_gain: 0,
+        },
     };
 }
 
@@ -231,7 +253,6 @@ pub fn read_live_sci_fan_pwm_fxp16(cfg0: u32, cfg1: u32, inverted: bool) -> Opti
 
 /// Thermal word that stock hands to the PMU as the `MAXFAN` event mask, whole
 /// and unmasked (`_nv059084rm` `0xa8a610`). The name is ours.
-#[cfg(not(target_os = "none"))]
 pub const THERM_MAX_FAN_EVENTS: u32 = 0x0002_04b0;
 
 /// Reads the `MAXFAN` event mask of a cooler with this ROM hold time.
@@ -240,7 +261,6 @@ pub const THERM_MAX_FAN_EVENTS: u32 = 0x0002_04b0;
 /// `0xa11be8`), then reads the word once (`0x4657c0`). Without a hold the mask
 /// stays zero; `_nv027031rm` (`0x46538d`) refuses a zero mask with a hold.
 /// Refusing a failed read or a fault word is stock divergence SD-119.
-#[cfg(not(target_os = "none"))]
 pub fn read_max_fan_event_mask(io: &mut impl RegisterIo, hold_ms: u16) -> Option<u32> {
     if hold_ms == 0 {
         return Some(0);
@@ -749,8 +769,7 @@ impl Gv100CoolingSession {
     ) -> Result<(), u32> {
         match transport.execute_bound_fan_load(self.transport_id, self.device, io, false) {
             crate::gpu::pmu_fbq::PmuFanLoadReply::AckOk => Ok(()),
-            crate::gpu::pmu_fbq::PmuFanLoadReply::Rejected(st)
-            | crate::gpu::pmu_fbq::PmuFanLoadReply::Uncertain(st) => Err(st),
+            reply => Err(reply.status()),
         }
     }
 

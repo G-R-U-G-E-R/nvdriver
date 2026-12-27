@@ -5,6 +5,12 @@
 mod acr_bringup;
 #[path = "../../src/nvidia/kernel/adapter_start.rs"]
 mod adapter_start;
+#[cfg(not(nv_rs_edu_guest))]
+#[path = "../../src/nvidia/kernel/devinit_bringup.rs"]
+mod devinit_bringup;
+#[cfg(not(nv_rs_edu_guest))]
+#[path = "../../src/nvidia/kernel/gp104_pmu_i2c.rs"]
+mod gp104_pmu_i2c;
 #[path = "../../src/nvidia/kernel/bar1_bringup.rs"]
 mod bar1_bringup;
 #[path = "../../src/nvidia/kernel/bar2_io.rs"]
@@ -29,6 +35,8 @@ mod gpu_registry_test;
 mod gr_bringup;
 #[path = "../../src/nvidia/kernel/gsp_bringup.rs"]
 mod gsp_bringup;
+#[path = "../../src/nvidia/kernel/gsp_quarantine.rs"]
+mod gsp_quarantine;
 #[path = "../../src/nvidia/kernel/hypervisor.rs"]
 mod hypervisor;
 #[path = "../../src/nvidia/kernel/instance.rs"]
@@ -526,7 +534,7 @@ unsafe fn initialize_manager(pci: *mut c_void, w: *mut Workspace) -> i32 {
                 },
             ) {
                 Ok(manager) => manager,
-                Err((_, mut backend)) => {
+                Err((_, backend)) => {
                     let _ = backend.close();
                     return -22;
                 }
@@ -570,7 +578,7 @@ unsafe fn initialize_instance_manager(pci: *mut c_void, w: *mut Workspace) -> i3
                 },
             ) {
                 Ok(manager) => manager,
-                Err((_, mut backend)) => {
+                Err((_, backend)) => {
                     let _ = backend.close();
                     return -22;
                 }

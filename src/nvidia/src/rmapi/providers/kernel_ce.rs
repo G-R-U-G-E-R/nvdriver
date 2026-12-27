@@ -40,6 +40,9 @@ use nv_rs_abi::NvStatus;
 /// Physical copy engines of a GV100 (OBJCE HAL +0x338 `_nv018952rm`).
 pub const PCE_COUNT: usize = 9;
 const GP100_PCE_COUNT: usize = 6;
+/// The logical copy engines that stock 580.178.04 reports on a PCIe Tesla P100 (`10de:15f8`). PTOP
+/// lists LCE 3 to 5 too, but no PCE serves them.
+pub const GP100_PCIE_PRESENT: u32 = 0x07;
 /// Graphics copy engines (OBJCE HAL +0x330).
 pub const GRCE_COUNT: usize = 2;
 /// Logical copy engines the GPU object constructs (GPU+0xdf4).
@@ -53,7 +56,7 @@ pub const REGISTERS: [u32; PCE_COUNT + GRCE_COUNT] = [
 const GRCE_SHARED: u32 = 1 << 30;
 const PCE_ASSIGNED_LCE_NONE: u32 = 0xf;
 pub(crate) fn register_unreadable(word: u32) -> bool {
-    word == u32::MAX || word >> 20 == 0xbad
+    crate::gpu::bar0_poll::is_pri_fault_word(word)
 }
 
 /// Size of 0x20800170 `NV2080_CTRL_GPU_GET_ENGINES_V2_PARAMS`: a count and 84 types.
@@ -133,18 +136,24 @@ pub struct CeMapping {
 }
 
 impl CeMapping {
-    /// From the values of [`REGISTERS`]. A word with the pattern the bus returns for a
-    /// register that did not answer (0xbadxxxxx) makes the mapping unknown.
+    /// From the values of [`REGISTERS`]. A word with a pattern the bus returns for a
+    /// register that did not answer (0xbadxxxxx or all ones) makes the mapping unknown.
     pub fn from_registers(values: &[u32; PCE_COUNT + GRCE_COUNT]) -> Option<Self> {
-        if values.iter().any(|value| value >> 20 == 0xbad) {
+        if values.iter().copied().any(register_unreadable) {
             return None;
         }
         let mut mapping = Self {
             pce2lce: [0; PCE_COUNT],
             grce: [0; GRCE_COUNT],
         };
-        mapping.pce2lce.copy_from_slice(&values[..PCE_COUNT]);
-        mapping.grce.copy_from_slice(&values[PCE_COUNT..]);
+        for (dst, &src) in mapping
+            .pce2lce
+            .iter_mut()
+            .chain(&mut mapping.grce)
+            .zip(values)
+        {
+            *dst = src;
+        }
         Some(mapping)
     }
 
@@ -253,6 +262,37 @@ impl CeMapping {
         }
     }
 
+    /// The words of [`REGISTERS`] (bit i for word i) that [`Self::from_registers_for_arch`] takes the map of
+    /// this chip from: none on Maxwell, and the physical PCE window and `GRCE_CONFIG` on Pascal and GV11B.
+    pub(crate) fn words_used(arch: [u32; 3]) -> u32 {
+        let all = (1u32 << REGISTERS.len()) - 1;
+        let grce = all & !((1u32 << PCE_COUNT) - 1);
+        match arch[0] {
+            0x110 | 0x120 => 0,
+            0x130 | 0x150 => ((1u32 << Self::pce_window(arch).0) - 1) | grce,
+            _ => all,
+        }
+    }
+
+    /// The words that the map of this chip is made from and that `values` holds.
+    pub(crate) fn words_read(arch: [u32; 3], values: &[u32; REGISTERS.len()]) -> u32 {
+        (0..REGISTERS.len())
+            .filter(|&i| !register_unreadable(values[i]))
+            .fold(0, |read, i| read | 1 << i)
+            & Self::words_used(arch)
+    }
+
+    /// The PCE words and the copy engines that a Pascal or GV11B chip has.
+    fn pce_window(arch: [u32; 3]) -> (usize, u32) {
+        if arch[0] == 0x130 && arch[1] == 0 {
+            (GP100_PCE_COUNT, GP100_PCE_COUNT as u32)
+        } else if arch[0] == 0x150 || arch[1] <= 6 {
+            (4, 4)
+        } else {
+            (3, 3)
+        }
+    }
+
     /// Architecture-aware CE topology decoder for [`REGISTERS`].
     ///
     /// - Volta (`0x140`, GV100): requires all 9 `PCE2LCE_CONFIG` + 2 `GRCE_CONFIG` words non-`0xbad`.
@@ -268,17 +308,10 @@ impl CeMapping {
     ) -> Option<Self> {
         match arch[0] {
             0x110 | 0x120 => Self::default_for_arch(arch),
-            0x130 => {
-                let (pce_count, max_lce) = if arch[1] == 0 {
-                    (GP100_PCE_COUNT, GP100_PCE_COUNT as u32)
-                } else if arch[1] <= 6 {
-                    (4usize, 4u32)
-                } else {
-                    (3usize, 3u32)
-                };
+            0x130 | 0x150 => {
+                let (pce_count, max_lce) = Self::pce_window(arch);
                 Self::decode_partial_pce(arch, values, pce_count, max_lce)
             }
-            0x150 => Self::decode_partial_pce(arch, values, 4, 4),
             _ => Self::from_registers(values),
         }
     }
@@ -443,10 +476,10 @@ pub fn engines_for_arch(arch: [u32; 3], stage: Stage, params: &mut [u8]) -> NvSt
         if offset + 4 > params.len() {
             return status::INVALID_STATE;
         }
-        params[offset..offset + 4].copy_from_slice(&reported.to_le_bytes());
+        crate::le::idx::put_u32(params, offset, reported);
         count += 1;
     }
-    params[..4].copy_from_slice(&(count as u32).to_le_bytes());
+    crate::le::idx::put_u32(params, 0, count as u32);
     status::OK
 }
 

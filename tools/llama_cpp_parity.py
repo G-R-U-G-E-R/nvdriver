@@ -15,13 +15,13 @@ import os
 import re
 from pathlib import Path
 import subprocess
-import sys
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+BUILD_BIN = "target/llama.cpp/build/bin"
 
 
-def _pick_path(env_var: str, rel_path: str) -> Path:
+def _pick_path(env_var: str, rel_path: str, *, allow_vm: bool = True) -> Path:
     override = os.environ.get(env_var)
     if override:
         return Path(override).resolve()
@@ -29,13 +29,13 @@ def _pick_path(env_var: str, rel_path: str) -> Path:
     if local.exists():
         return local
     vm_path = Path("/repo") / rel_path
-    if vm_path.exists():
+    if allow_vm and vm_path.exists():
         return vm_path
     return local
 
 
 def resolve_llama_paths() -> tuple[Path, Path, str]:
-    bin_path = _pick_path("LLAMA_COMPLETION", "target/llama.cpp/build/bin/llama-completion")
+    bin_path = _pick_path("LLAMA_COMPLETION", f"{BUILD_BIN}/llama-completion")
     model_path = _pick_path("LLAMA_MODEL", "target/models/smollm2-135m-instruct-q4_k_m.gguf")
     cuda_lib = os.environ.get("CUDA_LIB_DIR", "/usr/local/cuda-12.9/lib64")
     ld_parts = [str(bin_path.parent)]
@@ -76,6 +76,10 @@ def _cuda_diagnostics(log: str) -> list[str]:
     return list(dict.fromkeys(evidence + lines))[:10]
 
 
+def greedy_output_digest(output: str) -> str:
+    return hashlib.sha256(output.strip().encode("utf-8")).hexdigest()
+
+
 def main() -> int:
     vulkan_device = os.environ.get("LLAMA_VULKAN_DEVICE")
     if vulkan_device is not None and not re.fullmatch(r"Vulkan[0-9]+", vulkan_device):
@@ -112,12 +116,12 @@ def main() -> int:
     if vulkan_device is not None:
         cmd.extend(["--device", vulkan_device])
     try:
-        proc = subprocess.run(cmd, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=180)
+        proc = subprocess.run(cmd, check=False, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=180)
     except subprocess.TimeoutExpired as exc:
         print(json.dumps({"passed": False, "error": f"llama-completion timed out after {exc.timeout}s"}))
         return 1
     out_text = proc.stdout.strip()
-    digest = hashlib.sha256(out_text.encode("utf-8")).hexdigest()[:16]
+    digest = greedy_output_digest(out_text)[:16]
     if vulkan_device is None:
         offloaded = has_cuda_model_offload(proc.stderr)
     else:

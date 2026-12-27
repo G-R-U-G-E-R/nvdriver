@@ -6,7 +6,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 
-from test_ga10x_firmware_request import extract_item
+from test_ga10x_firmware_request import extract_item, extract_le_get
 
 
 FIXTURE = r'''
@@ -17,6 +17,7 @@ const GSP: u32 = 0x11_0000;
 const GSP_PAGE: u64 = 0x1000;
 const EIO: i32 = -5;
 const E2BIG: i32 = -7;
+const ENODEV: i32 = -19;
 const EINVAL: i32 = -22;
 const EOPNOTSUPP: i32 = -95;
 const ETIMEDOUT: i32 = -110;
@@ -87,6 +88,8 @@ impl G {
             doorbells: Cell::new(0),
         }
     }
+
+    fn lost(&self) -> bool { false }
 
     fn shm_rd32(&self, off: u64) -> u32 {
         let off = off as usize;
@@ -233,14 +236,14 @@ def main():
     args = parser.parse_args()
     kernel = args.kernel.read_text(encoding="utf-8")
     core = args.core.read_text(encoding="utf-8")
+    le = args.core.parent.parent.joinpath("le.rs").read_text(encoding="utf-8")
     helpers = [extract_item(core, rf"^pub fn {name}\(")
                for name in ("rd32", "rd64", "wr8", "wr32", "wr64", "frame_element")]
     helpers.append(extract_item(core, r"^pub const fn align_up\("))
     harness = FIXTURE
     for marker, item in {
         "@HELPERS@": "\n".join(helpers),
-        "@LE_GET@": extract_item(args.core.parent.parent.joinpath("le.rs").read_text(encoding="utf-8"),
-                                 r"^pub\(crate\) mod get\b"),
+        "@LE_GET@": extract_le_get(le),
         "@QUEUES@": extract_item(core, r"^pub struct Queues\b"),
         "@IMPL_QUEUES@": extract_item(core, r"^impl Queues\b"),
         "@FW_ERRNO@": extract_item(kernel, r"^fn fw_errno\("),

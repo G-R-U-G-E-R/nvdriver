@@ -8,10 +8,8 @@ pub struct ClockManagerSnapshot {
 }
 impl ClockManagerSnapshot {
     pub fn decode_original_layout(clock: &[u8]) -> Result<Self, NvStatus> {
-        let b = clock.get(0x8a0..0x8a8).ok_or(NvStatus::INVALID_ARGUMENT)?;
         Ok(Self {
-            pool_present: u64::from_le_bytes(b.try_into().map_err(|_| NvStatus::INVALID_ARGUMENT)?)
-                != 0,
+            pool_present: crate::le::get::u64(clock, 0x8a0).ok_or(NvStatus::INVALID_ARGUMENT)? != 0,
         })
     }
 }

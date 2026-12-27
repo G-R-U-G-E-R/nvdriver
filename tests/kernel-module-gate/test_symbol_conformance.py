@@ -20,6 +20,18 @@ import check_modeset_symbol_conformance as ms_check  # noqa: E402
 import check_uvm_symbol_conformance as uvm_check  # noqa: E402
 import stock_abi  # noqa: E402
 
+SUBPROCESS_TIMEOUT = 30
+
+
+def _assemble(out: Path, source: str) -> None:
+    subprocess.run(
+        ["as", "-o", str(out)],
+        input=source,
+        text=True,
+        check=True,
+        timeout=SUBPROCESS_TIMEOUT,
+    )
+
 
 class TestSymbolConformance(unittest.TestCase):
     def _uvm_base_inputs(self, modversions: bool = True) -> dict:
@@ -191,6 +203,14 @@ class TestSymbolConformance(unittest.TestCase):
         self.assertFalse(result["checks"]["r620_access_bits_handlers_wired"])
         self.assertEqual(set(result["missing_access_bits_handlers"]), set(uvm_check.R620_ACCESS_BITS_HANDLERS))
 
+    def test_r620_bridge_must_not_export_the_r580_only_symbols(self) -> None:
+        data = self._uvm_base_inputs()
+        data["expected_symbol_count"] = 79
+        check = "r580_only_symbols_not_exported"
+        self.assertTrue(uvm_check.evaluate_conformance(**data)["checks"][check])
+        data["bridge_symvers"]["nvUvmInterfaceRegisterUvmCallbacks"] = "0x00000000"
+        self.assertFalse(uvm_check.evaluate_conformance(**data)["checks"][check])
+
     def test_stock_imports_require_access_bits_even_when_exact_checks_are_skipped(self) -> None:
         inputs = self._uvm_base_inputs(modversions=False)
         inputs["stock_uvm_und"].update(uvm_check.R620_ACCESS_BITS_SYMBOLS)
@@ -308,7 +328,7 @@ class TestSymbolConformance(unittest.TestCase):
             src = Path(tmpdir) / "empty.s"
             obj = Path(tmpdir) / "empty.ko"
             src.write_text(".text\n.globl dummy\ndummy:\n  ret\n")
-            subprocess.check_call(["as", "-o", str(obj), str(src)])
+            subprocess.check_call(["as", "-o", str(obj), str(src)], timeout=SUBPROCESS_TIMEOUT)
             err_buf = io.StringIO()
             with redirect_stderr(err_buf):
                 self.assertIsNone(uvm_check.parse_modversions(obj))
@@ -398,13 +418,15 @@ class TestSymbolConformance(unittest.TestCase):
                 ".text\n.globl dummy\ndummy:\n  ret\n"
                 f'.section __versions,"a"\n.byte {asm_bytes}\n'
             )
-            subprocess.check_call(["as", "-o", str(obj), str(src)])
+            subprocess.check_call(["as", "-o", str(obj), str(src)], timeout=SUBPROCESS_TIMEOUT)
             for mod in (uvm_check, ms_check):
                 real_run = mod.subprocess.run
 
                 def fake_run(cmd, *args, _real=real_run, **kwargs):
                     if cmd and Path(cmd[0]).name == "modprobe":
                         return fake_einval
+                    if kwargs.get("timeout") is None:
+                        kwargs["timeout"] = SUBPROCESS_TIMEOUT
                     return _real(cmd, *args, **kwargs)
 
                 with mock.patch.object(mod.subprocess, "run", side_effect=fake_run):
@@ -426,13 +448,15 @@ class TestSymbolConformance(unittest.TestCase):
                 '.section __version_ext_crcs,"a"\n.long 0x12345678, 0xabcdef01\n'
                 f'.section __version_ext_names,"a"\n.asciz "short", "{long_name}"\n.byte 0\n'
             )
-            subprocess.run(["as", "-o", str(ko)], input=source, text=True, check=True)
+            _assemble(ko, source)
             # kmod can return success but only list symbols from the basic table.
             actual_run = subprocess.run
 
             def basic_only(cmd, *args, **kwargs):
                 if Path(cmd[0]).name == "modprobe":
                     return subprocess.CompletedProcess(cmd, 0, "0x12345678 short\n", "")
+                if kwargs.get("timeout") is None:
+                    kwargs["timeout"] = SUBPROCESS_TIMEOUT
                 return actual_run(cmd, *args, **kwargs)
 
             with mock.patch.object(subprocess, "run", side_effect=basic_only):
@@ -449,12 +473,15 @@ class TestSymbolConformance(unittest.TestCase):
             for sections in (crc, names, crc + names + '.asciz "extra"\n',
                              crc + '.byte 1\n' + names,
                              crc + '.section __version_ext_names,"a"\n.ascii "unterminated"\n'):
-                subprocess.run(["as", "-o", str(ko)], input=sections, text=True, check=True)
+                _assemble(ko, sections)
                 for mod in (uvm_check, ms_check):
                     with self.subTest(tool=mod.__name__, sections=sections):
                         self.assertTrue(mod.has_modversions_section(ko))
                         with self.assertRaisesRegex(ValueError, "extended module versions"):
                             mod.parse_modversions(ko)
+                with self.subTest(tool="bridge_modversions.read_elf_modversions", sections=sections):
+                    with self.assertRaisesRegex(ValueError, "extended module versions"):
+                        bridge_modversions.read_elf_modversions(ko)
 
     def test_uvm_and_modeset_share_bridge_modversions_helpers(self) -> None:
         for attr in (
@@ -484,6 +511,43 @@ class TestSymbolConformance(unittest.TestCase):
             self.assertEqual(
                 bridge_modversions.read_reference_driver_version(Path(tmpdir) / "missing.mk"), ""
             )
+
+    def test_read_elf_modversions_handles_extended_compact_fixed_and_absent(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ko = Path(tmpdir) / "sample.ko"
+            # Absent modversions sections -> empty dict.
+            _assemble(ko, ".text\n.globl f\nf:\nret\n")
+            self.assertEqual(bridge_modversions.read_elf_modversions(ko), {})
+
+            # Fixed __versions section matched to the reader's unsigned-long width.
+            ulong_size = struct.calcsize("N")
+            crc_dir = ".quad" if ulong_size == 8 else ".long"
+            fixed = (
+                '.section __versions,"a"\n'
+                f"{crc_dir} 0x12345678\n"
+                '.ascii "foo_sym"\n'
+                f".zero {57 - ulong_size}\n"
+            )
+            _assemble(ko, fixed)
+            self.assertEqual(bridge_modversions.read_elf_modversions(ko), {"foo_sym": "0x12345678"})
+
+            # Compact __versions section.
+            compact = (
+                '.section __versions,"a"\n'
+                ".long 16\n.long 0xdeadbeef\n"
+                '.asciz "bar_sym"\n'
+            )
+            _assemble(ko, compact)
+            self.assertEqual(bridge_modversions.read_elf_modversions(ko), {"bar_sym": "0xdeadbeef"})
+
+            # Extended sections take precedence over __versions.
+            ext = (
+                '.section __version_ext_crcs,"a"\n.long 0xabcdef01\n'
+                '.section __version_ext_names,"a"\n.asciz "ext_sym"\n'
+                '.section __versions,"a"\n.long 16\n.long 0xdeadbeef\n.asciz "bar_sym"\n'
+            )
+            _assemble(ko, ext)
+            self.assertEqual(bridge_modversions.read_elf_modversions(ko), {"ext_sym": "0xabcdef01"})
 
 
 if __name__ == "__main__":

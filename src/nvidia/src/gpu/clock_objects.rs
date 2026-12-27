@@ -369,13 +369,11 @@ impl BaseState {
         mut method: impl FnMut(u64) -> Result<MethodId, NvStatus>,
     ) -> Result<Self, NvStatus> {
         let byte_5c = *raw.get(0x5c).ok_or(NvStatus::INVALID_ARGUMENT)?;
-        let qword =
-            |o| u64::from_le_bytes(raw[o..o + 8].try_into().expect("validated object extent"));
-        let p = qword(0);
+        let p = crate::le::idx::u64(raw, 0);
         let template_0 = if p == 0 { None } else { Some(template(p)?) };
         let mut methods_10_38 = [None; 6];
         for (i, slot) in methods_10_38.iter_mut().enumerate() {
-            let p = qword(0x10 + i * 8);
+            let p = crate::le::idx::u64(raw, 0x10 + i * 8);
             if p != 0 {
                 *slot = Some(method(p)?);
             }
@@ -383,12 +381,8 @@ impl BaseState {
         Ok(Self {
             template_0,
             methods_10_38,
-            word_50: qword(0x50),
-            word_58: u32::from_le_bytes(
-                raw[0x58..0x5c]
-                    .try_into()
-                    .map_err(|_| NvStatus::INVALID_ARGUMENT)?,
-            ),
+            word_50: crate::le::idx::u64(raw, 0x50),
+            word_58: crate::le::idx::u32(raw, 0x58),
             byte_5c,
         })
     }
@@ -404,13 +398,11 @@ impl Header {
         mut method: impl FnMut(u64) -> Result<MethodId, NvStatus>,
     ) -> Result<Self, NvStatus> {
         let raw = raw.get(..64).ok_or(NvStatus::INVALID_ARGUMENT)?;
-        let q =
-            |i| u64::from_le_bytes(raw[i..i + 8].try_into().expect("validated template extent"));
-        let p = q(0);
+        let p = crate::le::idx::u64(raw, 0);
         let template_0 = if p == 0 { None } else { Some(template(p)?) };
         let mut methods = [None; 7];
         for (i, slot) in methods.iter_mut().enumerate() {
-            let p = q(8 + i * 8);
+            let p = crate::le::idx::u64(raw, 8 + i * 8);
             if p != 0 {
                 *slot = Some(method(p)?);
             }
@@ -438,48 +430,21 @@ impl DividerState {
     pub fn decode_original_layout(raw: &[u8]) -> Result<Self, NvStatus> {
         let raw = raw.get(..0x97).ok_or(NvStatus::INVALID_ARGUMENT)?;
         Ok(Self {
-            word_88: u64::from_le_bytes(
-                raw[0x88..0x90]
-                    .try_into()
-                    .map_err(|_| NvStatus::INVALID_ARGUMENT)?,
-            ),
-            word_90: u32::from_le_bytes(
-                raw[0x90..0x94]
-                    .try_into()
-                    .map_err(|_| NvStatus::INVALID_ARGUMENT)?,
-            ),
+            word_88: crate::le::idx::u64(raw, 0x88),
+            word_90: crate::le::idx::u32(raw, 0x90),
             byte_94: raw[0x94],
-            word_95: u16::from_le_bytes(
-                raw[0x95..0x97]
-                    .try_into()
-                    .map_err(|_| NvStatus::INVALID_ARGUMENT)?,
-            ),
+            word_95: crate::le::idx::u16(raw, 0x95),
         })
     }
 }
 impl WideDividerState {
     pub fn decode_original_layout(raw: &[u8]) -> Result<Self, NvStatus> {
         let raw = raw.get(..0x112).ok_or(NvStatus::INVALID_ARGUMENT)?;
-        let d = |o| {
-            u32::from_le_bytes(
-                raw[o..o + 4]
-                    .try_into()
-                    .expect("validated wide object extent"),
-            )
-        };
         Ok(Self {
-            word_10c: d(0x10c),
-            word_110: u16::from_le_bytes(
-                raw[0x110..0x112]
-                    .try_into()
-                    .map_err(|_| NvStatus::INVALID_ARGUMENT)?,
-            ),
-            word_d4: d(0xd4),
-            word_e0: u64::from_le_bytes(
-                raw[0xe0..0xe8]
-                    .try_into()
-                    .map_err(|_| NvStatus::INVALID_ARGUMENT)?,
-            ),
+            word_10c: crate::le::idx::u32(raw, 0x10c),
+            word_110: crate::le::idx::u16(raw, 0x110),
+            word_d4: crate::le::idx::u32(raw, 0xd4),
+            word_e0: crate::le::idx::u64(raw, 0xe0),
         })
     }
 }

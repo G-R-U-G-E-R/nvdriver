@@ -25,20 +25,15 @@ fn range(data: &[u8], declared: usize, offset: usize, bytes: usize) -> Result<&[
     data.get(offset..end).ok_or(SafetyError::Bounds.into())
 }
 fn word(data: &[u8], declared: usize, offset: usize) -> Result<u16, Error> {
-    Ok(u16::from_le_bytes(
-        range(data, declared, offset, 2)?.try_into().unwrap(),
-    ))
+    Ok(crate::le::idx::u16(range(data, declared, offset, 2)?, 0))
 }
 fn dword(data: &[u8], declared: usize, offset: usize) -> Result<u32, Error> {
-    Ok(u32::from_le_bytes(
-        range(data, declared, offset, 4)?.try_into().unwrap(),
-    ))
+    Ok(crate::le::idx::u32(range(data, declared, offset, 4)?, 0))
 }
 fn write(data: &mut [u8], offset: usize, bytes: &[u8]) -> Result<(), Error> {
     let end = offset.checked_add(bytes.len()).ok_or(SafetyError::Bounds)?;
-    data.get_mut(offset..end)
-        .ok_or(SafetyError::Bounds)?
-        .copy_from_slice(bytes);
+    let dst = data.get_mut(offset..end).ok_or(SafetyError::Bounds)?;
+    crate::le::idx::copy(dst, bytes);
     Ok(())
 }
 fn table_span(data: &[u8], declared: usize, base: usize) -> Result<usize, Error> {
@@ -64,14 +59,14 @@ fn condition_value<R: Registers>(
         if item[0] != id {
             continue;
         }
-        let selector = u16::from_le_bytes([item[1], item[2]]);
+        let selector = crate::le::idx::u16(item, 1);
         let definition = range(
             data,
             declared,
             base + 3 + ((selector >> 10) & 0x3f) as usize * first_stride,
             13,
         )?;
-        let address = u32::from_le_bytes(definition[1..5].try_into().unwrap());
+        let address = crate::le::idx::u32(definition, 1);
         let register = registers.read_selected(address).map_err(Error::Register)?;
         let start = (selector & 31) as u8;
         let end = ((selector >> 5) & 31) as u8;
@@ -123,13 +118,13 @@ fn find_patch_pointer(data: &[u8], declared: usize, bit: usize) -> Result<Option
         let Ok(entry) = range(data, declared, position, format) else {
             continue;
         };
-        if entry[0] != b'B' || entry[1] != 2 || u16::from_le_bytes([entry[2], entry[3]]) <= 27 {
+        if entry[0] != b'B' || entry[1] != 2 || crate::le::idx::u16(entry, 2) <= 27 {
             continue;
         }
         let pointer = if format == 6 {
-            u16::from_le_bytes([entry[4], entry[5]]) as usize
+            crate::le::idx::u16(entry, 4) as usize
         } else {
-            u32::from_le_bytes(entry[4..8].try_into().unwrap()) as usize
+            crate::le::idx::u32(entry, 4) as usize
         };
         if range(data, declared, pointer, 28).is_ok() {
             return Ok(Some(pointer + 26));
@@ -166,11 +161,9 @@ pub fn transform<R: Registers>(
         if dword(data, old, header as usize)
             .is_ok_and(|sig| [0x52494350, 0x5344504e, 0x53494752].contains(&sig))
         {
-            write(
-                data,
-                (header as usize + 0x10) & !1,
-                &((patch >> 9) as u16).to_le_bytes(),
-            )?;
+            let mut size_bytes = [0u8; 2];
+            crate::le::idx::put_u16(&mut size_bytes, 0, (patch >> 9) as u16);
+            write(data, (header as usize + 0x10) & !1, &size_bytes)?;
         }
     }
     range(data, old, patch, 16)?;
@@ -183,7 +176,7 @@ pub fn transform<R: Registers>(
         .ok_or(SafetyError::Bounds)?;
     loop {
         let header = range(data, old, record, 14)?;
-        let patch_bytes = u32::from_le_bytes(header[4..8].try_into().unwrap()) as usize;
+        let patch_bytes = crate::le::idx::u32(header, 4) as usize;
         let last = header[8] & 2 != 0;
         let count = header[13] as usize;
         let conditions = record + 14 + header[11] as usize + header[12] as usize;
@@ -194,8 +187,8 @@ pub fn transform<R: Registers>(
         for index in 0..count {
             let condition = range(data, old, conditions + index * 9, 9)?;
             let id = condition[0];
-            let min = u32::from_le_bytes(condition[1..5].try_into().unwrap());
-            let max = u32::from_le_bytes(condition[5..9].try_into().unwrap());
+            let min = crate::le::idx::u32(condition, 1);
+            let max = crate::le::idx::u32(condition, 5);
             let value = condition_value(data, old, base, id, registers)?;
             if value < min || max < value {
                 accepted = false;
@@ -225,7 +218,9 @@ pub fn transform<R: Registers>(
         let mut offset = 0;
         while offset + 4 <= bytes {
             let value = dword(data, old, old_rom + offset)?;
-            write(data, prefix + offset, &value.to_le_bytes())?;
+            let mut word_bytes = [0u8; 4];
+            crate::le::idx::put_u32(&mut word_bytes, 0, value);
+            write(data, prefix + offset, &word_bytes)?;
             offset += 4;
         }
         while offset < bytes {

@@ -1,8 +1,11 @@
 /* SPDX-License-Identifier: MIT */
 #ifndef NV_RS_RMAPI_NODE_H
 #define NV_RS_RMAPI_NODE_H
+struct cdev;
+struct class;
 struct device;
 struct file;
+struct file_operations;
 struct pci_dev;
 struct nv_rs_gpu_owner;
 struct nv_rs_pci;
@@ -54,6 +57,11 @@ void nv_rs_rmapi_stop_backing_reclaim(void);
 bool nv_rs_rmapi_owns_standard_nodes(void);
 /* Initial devtmpfs mode derived from NVreg_DeviceFile{Mode,UID,GID} (#1955). */
 u16 nv_rs_device_file_initial_mode(void);
+/* The class of the nodes that are not misc devices ("nvidia-rs-compat"), with that initial mode. */
+struct class *nv_rs_devnode_class(void);
+/* Takes a new major `name` with `minors` minors, from *devno on, and serves the first `served` of them. */
+int nv_rs_chrdev_add(struct cdev *cdev, const struct file_operations *fops, dev_t *devno, unsigned int served,
+                     unsigned int minors, const char *name);
 /* A PCI function this driver has bound becomes visible to NV_ESC_CARD_INFO and the
  * probed-GPU controls and gets its device node. `boot0` is PMC_BOOT_0 as the probe read
  * it. Returns the minor number assigned to it or a negative errno. */
@@ -75,6 +83,7 @@ int nv_rs_rmapi_node_gpu_reader_by_bdf(u32 domain, u8 bus, u8 slot,
 int nv_rs_rmapi_node_gpu_runtime(struct pci_dev *pdev, struct nv_rs_gpu_owner *owner);
 void nv_rs_rmapi_node_gpu_remove_by_bdf(u32 domain, u8 bus, u8 slot);
 void nv_rs_rmapi_node_gpu_remove(struct pci_dev *pdev);
+void nv_rs_rmapi_node_release_power_slot(u32 gpu_id);
 void nv_rs_rmapi_unmap_pci_dma(struct nv_rs_pci *pci);
 #ifndef NV_RS_PCI_TEST_EDU
 void nv_rs_rmapi_retire_pci_dma(struct nv_rs_pci *pci);
@@ -97,9 +106,10 @@ void nv_rs_rmapi_engine_events_later(void);
 u64 nv_rs_rmapi_pgraph_rc_reserve_slot(u32 gpu_id, bool mark_poll_retry);
 void nv_rs_rmapi_pgraph_rc_release_slots(u32 gpu_id, u64 reservation_epoch, u32 slots);
 void nv_rs_rmapi_pgraph_rc_request_poll(u32 gpu_id);
+void nv_rs_rmapi_pgraph_rc_request_poll_delayed(u32 gpu_id, u32 delay_ms);
 void nv_rs_rmapi_schedule_pgraph_rc_fault(u32 gpu_id, u64 runtime_gen, u64 inst_ptr,
                                           u32 xid_code, u32 ex_mask, u32 detail, u32 warp_esr,
-                                          u64 reservation_epoch);
+                                          u64 restarts, u64 reservation_epoch);
 void nv_rs_rmapi_purge_pgraph_rc_gpu(u32 gpu_id);
 void nv_rs_rmapi_cancel_pgraph_rc_faults_for_inst(u32 gpu_id, u64 inst_ptr);
 #else
@@ -119,9 +129,23 @@ void nv_rs_gv100_irq_diag_log(u32 gpu_id, u32 kind, u32 a, u32 b, u32 c, u32 d);
 u64 nv_rs_rmapi_os_ctl_fd_owner(s32 descriptor);
 u64 nv_rs_rmapi_os_file_owner(struct file *filp);
 u32 nv_rs_rmapi_os_ns_pid(u32 pid);
+bool nv_rs_rmapi_os_in_init_pid_ns(void);
+u64 nv_rs_rmapi_os_get_pid(u32 pid);
+void nv_rs_rmapi_os_put_pid(u64 handle);
+u32 nv_rs_rmapi_os_pid_ns_nr(u64 handle);
 u32 nv_rs_rmapi_os_acquire_cap(u32 expected_minor, s32 fd, u64 *token_out);
 void nv_rs_rmapi_os_release_cap(u64 token);
 /* external_client: the open counts as an external kernel client (nvidia_dev_get without reset_aware). */
 int nv_rs_rmapi_kernel_open_gpu(u32 gpu_id, bool external_client);
 void nv_rs_rmapi_kernel_close_gpu(u32 gpu_id, bool external_client);
+void nv_rs_rmapi_pause_user_mappings(u32 gpu_id, bool pause);
+void nv_rs_rmapi_fail_user_mappings(u32 gpu_id);
+int nv_rs_modeset_rearm_vblank_intr(u32 gpu_id, u32 head);
+
+/* gtt_evict is in effect: video memory may move to system memory. */
+bool nv_rs_rmapi_gtt_evict_enabled(void);
+/* gtt_evict_mapped is in effect: mapped video memory may move to system memory. */
+bool nv_rs_rmapi_evict_mapped_enabled(void);
+size_t nv_rs_rmapi_detect_caller_lib_version(char *out, size_t out_cap);
+
 #endif

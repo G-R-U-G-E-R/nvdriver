@@ -9,6 +9,15 @@
 set -euo pipefail
 cd "$(dirname "$(readlink -f "$0")")"
 
+# The privileged steps below all call sudo, also when this runs as root.
+if ! command -v sudo >/dev/null 2>&1; then
+  echo "ERROR: install.sh needs sudo, also when run as root. Install the sudo package first." >&2
+  exit 2
+fi
+
+# shellcheck source=tools/install_host_helpers.sh
+source tools/install_host_helpers.sh
+
 RUNNING_KREL=$(uname -r)
 KREL=${KREL:-$RUNNING_KREL}
 if [[ "$KREL" != "$RUNNING_KREL" ]]; then
@@ -91,6 +100,7 @@ _trim_ws() {
 
 CONFIGURE_MODPROBE=${CONFIGURE_MODPROBE:-1}
 CONFIGURE_UDEV=${CONFIGURE_UDEV:-1}
+PUBLISH_CHAR_ALIASES=${PUBLISH_CHAR_ALIASES:-$(nvdriver_default_char_aliases "$BIND_DEV_NODES" "$CONFIGURE_MODPROBE")}
 AUTO_TUNE_EXPLICIT=0
 _auto_tune_env=$(_trim_ws "${AUTO_TUNE:-}")
 _nvdriver_auto_tune_env=$(_trim_ws "${NVDRIVER_AUTO_TUNE:-}")
@@ -137,6 +147,7 @@ MODPROBE_ARGS=${MODPROBE_ARGS:-"runtime_engines=1 pci_target=*"}
 if [ "$CONFIGURE_MODPROBE" = "1" ] && [ "$BIND_DEV_NODES" = "1" ] && [ "$UNLOAD_STOCK" = "1" ]; then
   MODPROBE_ARGS="uvm_sysfs_compat=1 $MODPROBE_ARGS"
 fi
+nvdriver_parse_modprobe_args "$MODPROBE_ARGS"
 INSTALL_VOLTA_FOREVER=${INSTALL_VOLTA_FOREVER:-auto}
 SKIP_VOLTA_FOREVER=${SKIP_VOLTA_FOREVER:-0}
 VOLTA_FOREVER_VERSION=${VOLTA_FOREVER_VERSION:-0.1.6}
@@ -318,6 +329,8 @@ acquire_policy_lock() {
   done
   POLICY_LOCK_HELD=1
   trap release_policy_lock EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
 }
 if [ "$CONFIGURE_MODPROBE" = "1" ] || [ "$CONFIGURE_UDEV" = "1" ] || [ "$BIND_DEV_NODES" = "1" ] ||
    [ "$AUTO_TUNE" = "1" ] || [ "$AUTO_TUNE_EXPLICIT" = "1" ] || [ -e /etc/systemd/system/nvdriver-devnodes.service ] ||
@@ -329,16 +342,25 @@ if [ "$CONFIGURE_MODPROBE" = "1" ] || [ "$CONFIGURE_UDEV" = "1" ] || [ "$BIND_DE
   acquire_policy_lock
 fi
 
-echo "== unload =="
-PERSISTENCED_WAS_ACTIVE=0
-if systemctl is-active --quiet nvidia-persistenced 2>/dev/null; then
-  PERSISTENCED_WAS_ACTIVE=1
+# Serialize cooperating installers through all policy and teardown steps.
+if [ "$CONFIGURE_UDEV" = "1" ]; then
+  nvdriver_lock_udev /etc/udev/rules.d
 fi
+nvdriver_guard_live_persistence "$UNLOAD_STOCK" /sys/module
+
+# In coexistence mode, require permission-only rules before teardown. The
+# later legacy configuration block must not repeat this adoption step.
+if [ "$CONFIGURE_UDEV" = "1" ] && [ "$PUBLISH_CHAR_ALIASES" = "0" ]; then
+  trap 'rc=$?; if [ -n "${NVDRIVER_UDEV_BACKUP:-}" ]; then nvdriver_finish_udev rollback || echo "WARN: policy rollback incomplete" >&2; fi; release_policy_lock; exit "$rc"' EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  nvdriver_configure_udev 0 /etc/udev/rules.d/70-nvdriver.rules retain
+fi
+
+echo "== unload =="
 sudo systemctl stop nvdriver-tune.service 2>/dev/null || true
-sudo systemctl stop nvidia-persistenced 2>/dev/null || true
-for f in /dev/nvidia[0-9]* /dev/nvidiactl /dev/nvidia-uvm /dev/nvidia-modeset; do
-  if mountpoint -q "$f" 2>/dev/null; then sudo umount "$f" 2>/dev/null || true; fi
-done
+nvdriver_stop_persistenced "$UNLOAD_STOCK"
+nvdriver_detach_install_nodes /dev "$BIND_DEV_NODES" "$UNLOAD_STOCK"
 if [ -d /sys/bus/pci/drivers/nvidia_rs ]; then
   for dev in /sys/bus/pci/drivers/nvidia_rs/[0-9a-f][0-9a-f][0-9a-f][0-9a-f]:*; do
     [ -e "$dev" ] || continue
@@ -375,12 +397,19 @@ if grep -q '^nvidia_rs ' <<<"$module_list"; then
   exit 1
 fi
 
+# Old nvdriver module is now absent: do not restore obsolete aliases after
+# a later installation/activation error. Retain the adopted new policy.
+trap release_policy_lock EXIT
+if [ -n "${NVDRIVER_UDEV_BACKUP:-}" ]; then
+  nvdriver_finish_udev commit
+fi
+
 echo "== install =="
 # Auto-extract packed pre-GSP firmware (GV100 / Maxwell / Pascal) from the local
 # 580.178.04 nv-kernel.o_binary when present, so first-open bring-up works out of the box.
 if [ "$EXTRACT_FIRMWARE" = "1" ] && [ -f tools/extract_gv100_firmware.py ]; then
   pre_gsp_dir=target/firmware/nvidia-rs/580.178.04
-  pre_gsp_families=(gv100 gm20x gp100 gp10x)
+  pre_gsp_families=(gv100 gm20x gp100 gp10x gp104-runtime)
   missing_families=()
   for family in "${pre_gsp_families[@]}"; do
     if [ ! -f "$pre_gsp_dir/$family.fw" ]; then
@@ -430,16 +459,39 @@ for fwdir in /usr/src/nvidia*/firmware; do
   done
 done
 # Warn early when a host has non-580 stock GSP firmware (e.g. 595/620) but lacks the
-# 580.178.04 / 580.196.07 GSP-RM blobs required by default ga10x_gsp=1 (#501).
-if [ ! -f /lib/firmware/nvidia/580.178.04/gsp_ga10x.bin ] && \
-   [ ! -f /lib/firmware/nvidia/580.196.07/gsp_ga10x.bin ]; then
-  other_gsp=$(ls /lib/firmware/nvidia/*/gsp_ga10x.bin 2>/dev/null | head -n 1 || true)
-  if [ -n "$other_gsp" ]; then
-    echo "WARN: /lib/firmware/nvidia/580.178.04/gsp_ga10x.bin not found (only found $other_gsp)." >&2
-    echo "      Do NOT copy a 595/620 blob into 580.178.04/; extract genuine 580.178.04 gsp_ga10x.bin" >&2
-    echo "      (or gsp_tu10x.bin for Turing/GA100) from NVIDIA-Linux-x86_64-580.178.04.run." >&2
+# 580.178.04 / 580.196.07 GSP-RM image its GPUs load by default (#501): gsp_tu10x.bin on
+# Turing and GA100, gsp_ga10x.bin on every later GPU, none before Turing.
+# install.sh also runs without the desktop tools. Match nv_rs_gsp_image_present
+# in tools/desktop_release.sh, including GA100's 580.178.04-only Booters.
+need_tu=0 need_ga=0 ga100=0
+for d in /sys/bus/pci/devices/*; do
+  [[ -r $d/vendor && -r $d/class && -r $d/device ]] || continue
+  [[ $(<"$d/vendor") == 0x10de && $(<"$d/class") == 0x03* ]] || continue
+  case $(<"$d/device") in
+    0x20[89a-f]?) need_tu=1 ga100=1 ;;
+    0x1[ef]??|0x2[01]??) need_tu=1 ;;
+    0x2[2-9a-f]??|0x[3-9a-f]???) need_ga=1 ;;
+  esac
+done
+for gsp in gsp_tu10x.bin gsp_ga10x.bin; do
+  if [[ $gsp == gsp_tu10x.bin ]]; then
+    (( need_tu )) || continue
+  else
+    (( need_ga )) || continue
   fi
-fi
+  for store in /lib/firmware/nvidia /lib/firmware/nvdriver; do
+    [[ -f $store/580.178.04/$gsp ]] && continue 2
+    [[ $gsp == gsp_tu10x.bin && $ga100 == 1 ]] && continue
+    [[ -f $store/580.196.07/$gsp ]] && continue 2
+  done
+  for other_gsp in /lib/firmware/nvidia/*/"$gsp"; do
+    [[ -f $other_gsp ]] || continue
+    echo "WARN: /lib/firmware/nvidia/580.178.04/$gsp not found (only found $other_gsp)." >&2
+    echo "      Do NOT copy a 595/620 blob into 580.178.04/; extract the genuine 580.178.04 $gsp" >&2
+    echo "      from NVIDIA-Linux-x86_64-580.178.04.run." >&2
+    break
+  done
+done
 # Detect NVIDIA userspace library version mismatch early to prevent black screens on reboot (#1473).
 detect_nv_lib_version() {
   local base="$1" soname="$2" lib target cand ver
@@ -552,6 +604,7 @@ EOF
       fi
     } | sudo tee /etc/modules-load.d/nvdriver.conf >/dev/null
     echo "note: stock nvidia is blacklisted and nvidia_rs loads at boot via /etc/modules-load.d/nvdriver.conf"
+    echo "      if the initramfs contains nvidia or nouveau, rebuild it before rebooting so the blacklist applies early (Step 5 in docs/INSTALL.md)"
   else
     # Options only: no blacklist, no install override, no char-major-195 alias, so the
     # stock driver still loads at boot and takes the card back on a reboot. The autoload
@@ -587,23 +640,16 @@ if [ "$CONFIGURE_MODPROBE" != "1" ]; then
   echo "note: CONFIGURE_MODPROBE=0 leaves boot-time policy alone: nothing was written to or removed from /etc/modprobe.d or /etc/modules-load.d, so what loads or blacklists NVIDIA modules at boot is still yours to change"
 fi
 
-if [ "$CONFIGURE_UDEV" = "1" ]; then
+if [ "$CONFIGURE_UDEV" = "1" ] && [ "$PUBLISH_CHAR_ALIASES" != "0" ]; then
   echo "== configure udev permissions (real bind-mounted /dev/nvidia* nodes via systemd) =="
-  sudo tee /etc/udev/rules.d/70-nvdriver.rules >/dev/null <<'EOF'
-# Managed by nvdriver ./install.sh (set CONFIGURE_UDEV=0 to opt out)
-# Note: /dev/nvidia* symlinks are intentionally omitted because nvidia-ctk cdi generate skips
-# symlinks (#158); nvdriver-devnodes.service creates real bind mounts at boot.
-# /dev/char/195:* symlinks are published so NVML char-major-195 lookups succeed (#178).
-KERNEL=="nvidia-rs-rmapi-ctl", MODE="0666", SYMLINK+="char/195:255"
-KERNEL=="nvidia-rs-uvm", MODE="0666", SYMLINK+="char/504:0"
-KERNEL=="nvidia-rs-modeset", MODE="0666", SYMLINK+="char/195:254"
-KERNEL=="nvidia-rs-rmapi-gpu[0-9]*", MODE="0666", SYMLINK+="char/195:%n"
-# Standalone DRM KMS/render nodes exposed by nvidia_rs_drm
-SUBSYSTEM=="drm", KERNEL=="card[0-9]*", DRIVERS=="nvidia_rs", MODE="0660"
-SUBSYSTEM=="drm", KERNEL=="renderD[0-9]*", DRIVERS=="nvidia_rs", MODE="0666"
-SUBSYSTEM=="drm", KERNEL=="card[0-9]*|renderD[0-9]*", DRIVERS=="nvidia_rs", TEST!="/etc/udev/rules.d/62-nvdriver-dev.rules", TEST!="/run/udev/rules.d/62-nvdriver-dev.rules", TAG+="uaccess"
-EOF
-  sudo udevadm control --reload-rules 2>/dev/null || true
+  # The later alias publication needs the same interrupt protection as
+  # the early permission-only policy, even after the unload transaction.
+  trap 'rc=$?; if [ -n "${NVDRIVER_UDEV_BACKUP:-}" ]; then nvdriver_finish_udev rollback || echo "WARN: policy rollback incomplete" >&2; fi; release_policy_lock; exit "$rc"' EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  nvdriver_configure_udev "$PUBLISH_CHAR_ALIASES" /etc/udev/rules.d/70-nvdriver.rules retain
+  trap release_policy_lock EXIT
+  nvdriver_finish_udev commit
 fi
 
 if [ "$BIND_DEV_NODES" = "1" ] && command -v systemctl >/dev/null 2>&1; then
@@ -745,7 +791,7 @@ release_policy_lock
 
 echo "== reload =="
 # shellcheck disable=SC2086
-sudo modprobe nvidia_rs $MODPROBE_ARGS
+sudo modprobe nvidia_rs "${nvdriver_modprobe_args[@]}"
 if [ "$LOAD_DESKTOP_KMS" = "1" ]; then
   if [ "$HAS_MODESET_KO" = "1" ]; then
     sudo modprobe nvidia_rs_modeset
@@ -785,6 +831,17 @@ echo "built srcversion: $built_src, loaded: $loaded_src"
   echo "ABORT: loaded nvidia_rs srcversion differs from freshly built module" >&2
   exit 1
 }
+# Only report successful binding when the explicit single-device target
+# really belongs to nvdriver. Existing wildcard/legacy modes are unchanged.
+if [ "$UNLOAD_STOCK" = "0" ]; then
+  target=$(nvdriver_effective_pci_target "${nvdriver_modprobe_args[@]}")
+  if [[ "$target" =~ ^[0-9a-fA-F]{4}:[0-9a-fA-F]{2}:[0-1][0-9a-fA-F]\.[0-7]$ ]]; then
+    nvdriver_verify_target /sys/bus/pci "$target" || {
+      echo "ABORT: selected PCI device $target is not bound to nvidia_rs; module identity alone is not GPU verification." >&2
+      exit 1
+    }
+  fi
+fi
 echo "nvdriver installed and verified."
 if [ "$PERSISTENCED_WAS_ACTIVE" = "1" ]; then
   sudo systemctl start nvidia-persistenced 2>/dev/null || echo "WARN: nvidia-persistenced did not restart; check 'systemctl status nvidia-persistenced'." >&2

@@ -217,11 +217,11 @@ impl Default for Scratch {
 }
 
 fn word(bytes: &[u8], offset: usize) -> u32 {
-    u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap())
+    crate::le::idx::u32(bytes, offset)
 }
 
 fn quad(bytes: &[u8], offset: usize) -> u64 {
-    u64::from_le_bytes(bytes[offset..offset + 8].try_into().unwrap())
+    crate::le::idx::u64(bytes, offset)
 }
 
 /// Everything one `device_create` works on.
@@ -251,8 +251,8 @@ impl<A: RmApi, O: Objects> Work<'_, A, O> {
         };
         let client = device.session.handle;
         let mut params = [0u8; 0x38];
-        params[..4].copy_from_slice(&device.device_instance.to_le_bytes());
-        params[4..8].copy_from_slice(&client.to_le_bytes());
+        crate::le::idx::put_u32(&mut params, 0, device.device_instance);
+        crate::le::idx::put_u32(&mut params, 4, client);
         device.handle = 0;
         let result = self.api.alloc(
             client,
@@ -309,7 +309,8 @@ impl<A: RmApi, O: Objects> Work<'_, A, O> {
         let Some(index) = rm_device.subdevices.iter().position(Option::is_none) else {
             return Err(Unavailable("more RM subdevices than NV_MAX_SUBDEVICES"));
         };
-        let mut params = device.subdevice_instance.to_le_bytes();
+        let mut params = [0u8; 4];
+        crate::le::idx::put_u32(&mut params, 0, device.subdevice_instance);
         device.subhandle = 0;
         let result = self.api.alloc(
             device.session.handle,
@@ -424,7 +425,7 @@ impl<A: RmApi, O: Objects> Work<'_, A, O> {
         };
         self.state(device, ecc)?.mapping = Some(mapping);
         let block = &mut scratch.block[..0x10];
-        block.fill(0);
+        crate::le::idx::zero(block);
         let result = self
             .api
             .control(client, master, MASTER_GET_ECC_INTR_OFFSET_MASK, block)?;
@@ -442,10 +443,10 @@ impl<A: RmApi, O: Objects> Work<'_, A, O> {
         };
         // NV0005_ALLOC_PARAMETERS: hParentClient, hSrcResource, hClass, notifyIndex, data.
         let mut event = [0u8; 0x18];
-        event[..4].copy_from_slice(&client.to_le_bytes());
-        event[8..12].copy_from_slice(&NV01_EVENT_KERNEL_CALLBACK_EX.to_le_bytes());
-        event[12..16].copy_from_slice(&notifier.to_le_bytes());
-        event[16..24].copy_from_slice(&callback.to_le_bytes());
+        crate::le::idx::put_u32(&mut event, 0, client);
+        crate::le::idx::put_u32(&mut event, 8, NV01_EVENT_KERNEL_CALLBACK_EX);
+        crate::le::idx::put_u32(&mut event, 12, notifier);
+        crate::le::idx::put_u64(&mut event, 16, callback);
         let mut handle = 0;
         let result = self.api.alloc(
             client,
@@ -461,8 +462,8 @@ impl<A: RmApi, O: Objects> Work<'_, A, O> {
         // NV2080_CTRL_EVENT_SET_NOTIFICATION: ACTION_SINGLE (1) for ECC, ACTION_REPEAT (2)
         // for NVLink.
         let mut notification = [0u8; 0x14];
-        notification[..4].copy_from_slice(&notifier.to_le_bytes());
-        notification[4..8].copy_from_slice(&(if ecc { 1u32 } else { 2 }).to_le_bytes());
+        crate::le::idx::put_u32(&mut notification, 0, notifier);
+        crate::le::idx::put_u32(&mut notification, 4, if ecc { 1 } else { 2 });
         self.api.control(
             client,
             device.subhandle,
@@ -513,7 +514,7 @@ impl<A: RmApi, O: Objects> Work<'_, A, O> {
         let client = device.session.handle;
         // NV2080_CTRL_CMD_GPU_QUERY_ECC_STATUS: 36 units of 0x28 bytes, `enabled` at +0
         // and `supported` at +2.
-        scratch.block.fill(0);
+        crate::le::idx::zero(&mut scratch.block);
         let result = self
             .api
             .control(client, device.subhandle, 0x2080_012f, &mut scratch.block)?;
@@ -554,7 +555,7 @@ impl<A: RmApi, O: Objects> Work<'_, A, O> {
         }
         let client = device.session.handle;
         let mut notification = [0u8; 0x14];
-        notification[..4].copy_from_slice(&NOTIFIER_ECC_DBE.to_le_bytes());
+        crate::le::idx::put_u32(&mut notification, 0, NOTIFIER_ECC_DBE);
         self.api.control(
             client,
             device.subhandle,
@@ -646,10 +647,10 @@ impl<A: RmApi, O: Objects> Work<'_, A, O> {
         // NV2080_CTRL_CMD_FB_GET_INFO_V2: HEAP_SIZE (9), VISTA_RESERVED_HEAP_SIZE (0x15),
         // FB_IS_BROKEN (0x18), HEAP_START (0x1e).
         let block = &mut scratch.block[..0x404];
-        block.fill(0);
-        block[..4].copy_from_slice(&4u32.to_le_bytes());
+        crate::le::idx::zero(block);
+        crate::le::idx::put_u32(block, 0, 4);
         for (entry, index) in [9u32, 0x15, 0x18, 0x1e].into_iter().enumerate() {
-            block[4 + 8 * entry..8 + 8 * entry].copy_from_slice(&index.to_le_bytes());
+            crate::le::idx::put_u32(block, 4 + 8 * entry, index);
         }
         let result = self.api.control(client, subdevice, 0x2080_1303, block)?;
         if result != status::OK {
@@ -659,7 +660,7 @@ impl<A: RmApi, O: Objects> Work<'_, A, O> {
         // NV2080_CTRL_CMD_FB_GET_FB_REGION_INFO: the count, then 0x38-byte regions with
         // the limit at +8.
         let block = &mut scratch.block[..0x388];
-        block.fill(0);
+        crate::le::idx::zero(block);
         let result = self.api.control(client, subdevice, 0x2080_1320, block)?;
         if result != status::OK {
             return Ok(result);
@@ -686,7 +687,7 @@ impl<A: RmApi, O: Objects> Work<'_, A, O> {
             heap_size: data[0],
             reserved_heap_size: data[1],
             zero_fb: data[2] as u8,
-            max_vidmem_page_size: u64::from_le_bytes(page_size),
+            max_vidmem_page_size: crate::le::idx::u64(&page_size, 0),
             heap_start: data[3],
             ..FbInfo::default()
         };
@@ -741,7 +742,7 @@ pub fn device_create(
     // NV0000_CTRL_CMD_GPU_GET_UUID_INFO: binary format (2) at +0x100; gpuId at +0x104,
     // device instance at +0x108, subdevice instance at +0x10c.
     let mut uuid_info = [0u8; 0x110];
-    uuid_info[..16].copy_from_slice(uuid);
+    crate::le::idx::copy(&mut uuid_info[..16], uuid);
     uuid_info[0x100] = 2;
     let result = api.control(client, client, 0x274, &mut uuid_info)?;
     if result != status::OK {

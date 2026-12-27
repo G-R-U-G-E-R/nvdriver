@@ -43,16 +43,16 @@ impl<'a> PrimaryGpio<'a> {
         if crate::le::idx::u32(&header, 12) != rom_dcb::DCB_SIGNATURE {
             return Err(NvStatus::INVALID_ARGUMENT);
         }
-        let offset = u32::from_le_bytes(header[16..20].try_into().unwrap()) as usize;
+        let offset = crate::le::idx::u32(&header, 16) as usize;
         if offset == 0 {
             return Err(NvStatus::NOT_SUPPORTED);
         }
         let (header, entries) = table::<6, 5>(image, offset, 0x41)?;
-        let external = usize::from(u16::from_le_bytes([header[4], header[5]]));
+        let external = usize::from(crate::le::idx::u16(header, 4));
         if external != 0 {
             let (_, controllers) = table::<4, 2>(image, external, 0x40)?;
             for pointer in controllers {
-                let controller = usize::from(u16::from_le_bytes(*pointer));
+                let controller = usize::from(crate::le::idx::u16(pointer, 0));
                 if controller != 0 {
                     let header = image
                         .get(controller..controller + 7)
@@ -100,10 +100,7 @@ impl<'a> PrimaryGpio<'a> {
 }
 
 fn read_word(image: &[u8], offset: usize) -> Result<u16, NvStatus> {
-    let bytes = image
-        .get(offset..offset + 2)
-        .ok_or(NvStatus::INVALID_ARGUMENT)?;
-    Ok(u16::from_le_bytes([bytes[0], bytes[1]]))
+    crate::le::get::u16(image, offset).ok_or(NvStatus::INVALID_ARGUMENT)
 }
 
 fn table<const HEADER: usize, const ENTRY: usize>(
@@ -124,8 +121,7 @@ fn table<const HEADER: usize, const ENTRY: usize>(
 }
 
 fn decode_pin(raw: &[u8; 5]) -> Option<DcbGpioEntry> {
-    let [a, b, c, d, e] = *raw;
-    DcbGpioEntry::decode_v41(u32::from_le_bytes([a, b, c, d]), u16::from(e))
+    DcbGpioEntry::decode_v41(crate::le::idx::u32(raw, 0), u16::from(raw[4]))
 }
 
 fn included(raw: u8, excluded: &[u8]) -> bool {

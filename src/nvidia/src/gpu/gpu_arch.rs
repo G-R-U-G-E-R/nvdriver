@@ -83,7 +83,7 @@ impl Architecture {
             bytes: [0; 0x98],
         };
         initializer.write(|offset, bytes| {
-            result.bytes[offset..offset + 8].copy_from_slice(&bytes);
+            crate::le::idx::copy(&mut result.bytes[offset..offset + 8], &bytes);
         });
         Ok(result)
     }

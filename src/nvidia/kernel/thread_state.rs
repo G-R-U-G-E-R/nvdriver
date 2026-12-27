@@ -80,6 +80,11 @@ struct CallbackValue<T> {
     value: Option<T>,
 }
 unsafe fn release_callback<T: FnOnce()>(callback: NonNull<Callback>, execute: bool) {
+    // SAFETY: `callback` is the `#[repr(C)]` `header` field at offset 0 of a `CallbackValue<T>`
+    // allocated via `nv_rs_thread_storage_alloc` in `Entry::on_free`. Callers guarantee exclusive
+    // ownership and single release: `cancel_callback` unlinks the node first, while `Entry::drop`
+    // holds `&mut Entry` on the owning thread and advances `callbacks` immediately after this call
+    // returns so the freed node is never dereferenced again.
     unsafe {
         let value = callback.cast::<CallbackValue<T>>();
         if execute {
@@ -113,6 +118,8 @@ struct Locked<'a> {
 }
 impl Drop for Locked<'_> {
     fn drop(&mut self) {
+        // SAFETY: `self.registry.lock` is the live OS spinlock acquired in `Registry::lock` with
+        // matching saved IRQ `flags`.
         unsafe { nv_rs_thread_unlock(self.registry.lock.as_ptr(), self.flags) }
     }
 }
@@ -123,6 +130,7 @@ impl Registry {
         if database.setup_flags & UNIMPLEMENTED_SETUP != 0 {
             return Err(NvStatus::NOT_SUPPORTED);
         }
+        // SAFETY: Allocates a fresh OS lock handle; null is checked immediately via `NonNull::new`.
         let lock = NonNull::new(unsafe { nv_rs_thread_lock_create() }).ok_or(NO_MEMORY)?;
         Ok(Self {
             lock,
@@ -139,11 +147,13 @@ impl Registry {
     fn lock(&self) -> Locked<'_> {
         Locked {
             registry: self,
+            // SAFETY: `self.lock` is the live OS lock owned by `self` until `Registry::drop`.
             flags: unsafe { nv_rs_thread_lock(self.lock.as_ptr()) },
         }
     }
     pub fn timeout_database(&self) -> Database {
         let _lock = self.lock();
+        // SAFETY: `_lock` holds the registry spinlock, serializing all reads/writes to `state`.
         unsafe { (*self.state.get()).database }
     }
     /// Publish the actual configuration producer's current database, including
@@ -157,11 +167,13 @@ impl Registry {
             return Err(NvStatus::NOT_SUPPORTED);
         }
         let _lock = self.lock();
+        // SAFETY: `_lock` holds the registry spinlock, giving exclusive access to `state`.
         unsafe { (*self.state.get()).database = database };
         Ok(())
     }
     pub fn trace(&self) -> ([Trace; 8], usize) {
         let _lock = self.lock();
+        // SAFETY: `_lock` holds the registry spinlock for the lifetime of this shared borrow.
         let state = unsafe { &*self.state.get() };
         (state.trace, state.trace_index)
     }
@@ -184,6 +196,11 @@ impl Registry {
         caller: u64,
         services: &mut S,
     ) -> Result<Option<Entry<'_>>, NvStatus> {
+        // SAFETY: Caller upholds `enter`'s `# Safety` contract (active module and sleepable
+        // process context on this task through final `Drop`). `StoredNode` is allocated via
+        // `nv_rs_thread_storage_alloc` (checked non-null, align <= 8 asserted at bottom),
+        // initialized in place via `ptr::write` before any dereference, and published into
+        // `state.head` only while holding `self.lock()`.
         unsafe {
             if flags & 15 != 0 {
                 return Err(NvStatus::NOT_SUPPORTED);
@@ -295,6 +312,7 @@ impl Registry {
         }
     }
     pub fn current(&self) -> Result<Snapshot, NvStatus> {
+        // SAFETY: Pure execution-context query C helper with no pointer preconditions.
         if !unsafe { nv_rs_thread_process_context() } {
             return Err(INVALID_STATE);
         }
@@ -306,16 +324,21 @@ impl Registry {
             return Err(INVALID_STATE);
         }
         let _lock = self.lock();
+        // SAFETY: `_lock` holds the registry spinlock, protecting `state.head` and list links.
         let mut cursor = unsafe { (*self.state.get()).head };
         while let Some(node) = cursor {
+            // SAFETY: Every node reachable from `state.head` stays live until unlinked under
+            // `_lock` in `Entry::drop`; `snapshot` and `task` are immutable after publication.
             let node = unsafe { node.as_ref() };
             if node.snapshot.thread_id == context.thread_id {
                 // A retained task, rather than numeric PID reuse, owns entry.
+                // SAFETY: `node.task` is a retained `task_struct` held until `Entry::drop`.
                 if !unsafe { nv_rs_thread_task_current(node.task.as_ptr()) } {
                     return Err(INVALID_STATE);
                 }
                 return Ok(node.snapshot);
             }
+            // SAFETY: `_lock` serializes all mutations to `node.next`.
             cursor = unsafe { *node.next.get() };
         }
         Err(NOT_FOUND)
@@ -324,6 +347,7 @@ impl Registry {
 impl Drop for Registry {
     fn drop(&mut self) {
         // Entry's borrow forbids dropping/moving its Registry while live.
+        // SAFETY: `self.lock` was created by `nv_rs_thread_lock_create` and no `Entry` borrows it.
         unsafe { nv_rs_thread_lock_destroy(self.lock.as_ptr()) }
     }
 }
@@ -342,9 +366,13 @@ impl Entry<'_> {
         self.registry
     }
     fn payload_mut(&mut self) -> &mut Payload {
+        // SAFETY: `self.pointer` is uniquely owned by this `!Send` `Entry` and only `Entry`
+        // accesses `payload`; `&mut self` guarantees exclusive access.
         unsafe { &mut *self.pointer.as_ref().payload.get() }
     }
     fn ensure_current(&self) -> Result<(), NvStatus> {
+        // SAFETY: `self.pointer` is live for `&self` and `task` is a retained `task_struct`
+        // immutable after `enter`.
         if !unsafe {
             nv_rs_thread_process_context()
                 && nv_rs_thread_task_current(self.pointer.as_ref().task.as_ptr())
@@ -352,6 +380,7 @@ impl Entry<'_> {
             return Err(INVALID_STATE);
         }
         let snapshot = self.registry.current()?;
+        // SAFETY: `self.pointer` is live for `&self` and `snapshot` is immutable after `enter`.
         if snapshot.sequence != unsafe { self.pointer.as_ref().snapshot.sequence } {
             return Err(INVALID_STATE);
         }
@@ -359,6 +388,7 @@ impl Entry<'_> {
     }
     pub fn snapshot(&self) -> Result<Snapshot, NvStatus> {
         self.ensure_current()?;
+        // SAFETY: `self.pointer` is live for `&self` and `snapshot` is immutable after `enter`.
         Ok(unsafe { self.pointer.as_ref().snapshot })
     }
     #[cfg(test)]
@@ -371,6 +401,8 @@ impl Entry<'_> {
     pub fn reset_timeout<S: Services>(&mut self, services: &mut S) -> Result<NvStatus, NvStatus> {
         self.ensure_current()?;
         let db = self.registry.timeout_database();
+        // SAFETY: `self.pointer` is exclusively owned by this `Entry` and `&mut self` serializes
+        // all access to `payload.timeout`.
         let node = unsafe { &mut (*self.pointer.as_ref().payload.get()).timeout };
         thread_timeout::reset_current(services, &db, || Ok(Lookup::Found(node)))
     }
@@ -382,6 +414,8 @@ impl Entry<'_> {
     ) -> Result<NvStatus, NvStatus> {
         self.ensure_current()?;
         let db = self.registry.timeout_database();
+        // SAFETY: `self.pointer` is exclusively owned by this `Entry` and `&mut self` serializes
+        // all access to `payload.timeout`.
         let node = unsafe { &mut (*self.pointer.as_ref().payload.get()).timeout };
         thread_timeout::check_current(services, &db, gpu, elapsed_us, || Ok(Lookup::Found(node)))
     }
@@ -392,6 +426,8 @@ impl Entry<'_> {
     ) -> Result<(), NvStatus> {
         self.ensure_current()?;
         let db = self.registry.timeout_database();
+        // SAFETY: `self.pointer` is exclusively owned by this `Entry` and `&mut self` serializes
+        // all access to `payload.timeout`.
         let node = unsafe { &mut (*self.pointer.as_ref().payload.get()).timeout };
         thread_timeout::yield_current(services, &db, quiet, || Ok(Lookup::Found(node)))
     }
@@ -414,11 +450,16 @@ impl Entry<'_> {
             return Err((NvStatus::NOT_SUPPORTED, callback));
         };
         let Some(pointer) =
+            // SAFETY: Process context was verified by `ensure_current()` and alignment <= 8 above;
+            // null is checked immediately by `NonNull::new`.
             NonNull::new(unsafe { nv_rs_thread_storage_alloc(size_of::<CallbackValue<T>>()) })
         else {
             return Err((NO_MEMORY, callback));
         };
         let record = pointer.cast::<CallbackValue<T>>();
+        // SAFETY: `record` points to a fresh, properly aligned `CallbackValue<T>` allocation
+        // owned exclusively by `node`; `ptr::write` initializes it before linking its `#[repr(C)]`
+        // `Callback` header onto the entry's FIFO list.
         unsafe {
             ptr::write(
                 record.as_ptr(),
@@ -448,6 +489,9 @@ impl Entry<'_> {
         let mut previous: Option<NonNull<Callback>> = None;
         let mut cursor = node.callbacks;
         while let Some(record) = cursor {
+            // SAFETY: Every `Callback` in `node.callbacks` is exclusively owned by `self` and was
+            // allocated as a `CallbackValue<T>` in `on_free`; on match we unlink `record` before
+            // invoking its matching `release_callback::<T>(record, false)` once.
             unsafe {
                 let next = record.as_ref().next;
                 if record.as_ref().id == id.0 {
@@ -471,6 +515,13 @@ impl Entry<'_> {
 }
 impl Drop for Entry<'_> {
     fn drop(&mut self) {
+        // SAFETY: `Entry` is `!Send` and `Registry::enter`'s `# Safety` contract guarantees active
+        // module and sleepable process context on the entering task through `Drop`. Because `&mut self`
+        // gives exclusive ownership of the entry's callback list on this thread (no other handle can
+        // traverse `callbacks` during `Drop`), reading `next` before invoking `run` and advancing
+        // `callbacks` to `next` immediately afterward releases each callback at most once with no
+        // lock held; `self.pointer` is then unlinked from `registry` under `self.registry.lock()`
+        // before being dropped and freed once, and `task` plus any module pin are released.
         unsafe {
             // enter's process/task-context contract covers this Drop and all
             // callbacks. No lock is held while executing arbitrary callbacks.
