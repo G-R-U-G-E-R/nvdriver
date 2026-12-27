@@ -107,7 +107,7 @@ pub enum ProbeOutcome {
     Passed { metric: f32 },
     /// Rung failed stability/integrity (ECC delta, Xid, checksum mismatch, or runtime CUDA error).
     Failed { reason: String },
-    /// Benchmark setup failed before launching slices (`cuInit`, PTX load, allocation).
+    /// Setup failed or the observed evidence cannot identify a bad rung.
     /// Callers restore the previous setting without blacklisting the rung.
     SetupError { reason: String },
     /// The requested clock rung was not confirmed by live hwmon telemetry (gated/deferred/capped).
@@ -1116,11 +1116,11 @@ where
     )
 }
 
-fn sm_ecc_outcome(failure: ProbeOutcome, rail: bool) -> ProbeOutcome {
+fn sm_failure_outcome(failure: ProbeOutcome, rail: bool, confirmed: bool) -> ProbeOutcome {
     match failure {
-        // NVML totals cover both SM and DRAM. They invalidate the probe but
-        // cannot identify a bad GPC clock on a driver-managed HBM board.
-        ProbeOutcome::Failed { reason } if rail => ProbeOutcome::SetupError { reason },
+        ProbeOutcome::Failed { reason } if rail && !confirmed => {
+            ProbeOutcome::SetupError { reason }
+        }
         other => other,
     }
 }
@@ -1136,9 +1136,9 @@ pub(crate) fn run_sm_probe_with_policy<FBusy, FFault, FClk>(
     duration: Duration,
     expected_mhz: f32,
     clock_tol_mhz: f32,
-    mut is_busy: FBusy,
-    mut check_fault: FFault,
-    mut read_gpc_clock_mhz: FClk,
+    is_busy: FBusy,
+    check_fault: FFault,
+    read_gpc_clock_mhz: FClk,
 ) -> ProbeOutcome
 where
     FBusy: FnMut() -> bool,
@@ -1153,7 +1153,33 @@ where
     let Some(cuda) = CudaApi::open() else {
         return ProbeOutcome::Unavailable;
     };
-    let nvml = NvmlApi::open();
+    run_sm_probe_with_apis(
+        cuda,
+        NvmlApi::open(),
+        rail,
+        bdf,
+        duration,
+        expected_mhz,
+        clock_tol_mhz,
+        is_busy,
+        check_fault,
+        read_gpc_clock_mhz,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_sm_probe_with_apis(
+    cuda: Arc<CudaApi>,
+    nvml: Option<NvmlApi>,
+    rail: bool,
+    bdf: &str,
+    duration: Duration,
+    expected_mhz: f32,
+    clock_tol_mhz: f32,
+    mut is_busy: impl FnMut() -> bool,
+    mut check_fault: impl FnMut(bool) -> Option<ProbeOutcome>,
+    mut read_gpc_clock_mhz: impl FnMut() -> Option<u32>,
+) -> ProbeOutcome {
     let ecc_before = nvml.as_ref().and_then(|n| n.read_volatile_ecc(bdf));
 
     let (mut guard, sm_count) = match CuContextGuard::create(Arc::clone(&cuda), bdf) {
@@ -1195,6 +1221,26 @@ where
     let peak = std::cell::Cell::new(None::<u32>);
     let confirmed = || sm_clock_confirmed(peak.get(), expected_mhz, clock_tol_mhz);
     let mut poll_fault = || check_fault(confirmed());
+    // A CUDA error can return before the next fault poll or even before
+    // the first sample. Drain any concurrent Xid before restoring the map.
+    let failure = |outcome, poll: &mut dyn FnMut() -> Option<ProbeOutcome>| {
+        if rail
+            && matches!(
+                outcome,
+                ProbeOutcome::Failed { .. } | ProbeOutcome::TimedOut { .. }
+            )
+        {
+            // Only a confirmed SM event can supersede an existing failure.
+            // A queued ECC record must not undo the wait loop's SM verdict.
+            if let Some(fault @ ProbeOutcome::Failed { .. }) = poll() {
+                return sm_failure_outcome(fault, rail, confirmed());
+            }
+        }
+        sm_failure_outcome(outcome, rail, confirmed())
+    };
+    let failed = |reason, poll: &mut dyn FnMut() -> Option<ProbeOutcome>| {
+        failure(ProbeOutcome::Failed { reason }, poll)
+    };
 
     while slices < 2 || start.elapsed() < duration {
         if is_busy() {
@@ -1225,9 +1271,7 @@ where
             )
         };
         if st != CUDA_SUCCESS {
-            return ProbeOutcome::Failed {
-                reason: format!("cuLaunchKernel(sm) failed: {st}"),
-            };
+            return failed(format!("cuLaunchKernel(sm) failed: {st}"), &mut poll_fault);
         }
         if let Err(outcome) = guard.wait_slice_bounded(
             "sm",
@@ -1244,55 +1288,62 @@ where
                 peak.set(Some(peak.get().map_or(clk, |p| p.max(clk))));
             },
         ) {
-            return outcome;
+            return failure(outcome, &mut poll_fault);
         }
         let st = unsafe {
             (cuda.cu_memcpy_dtoh)(host_out.as_mut_ptr().cast(), d_out, total_threads * 8)
         };
         if st != CUDA_SUCCESS {
-            return ProbeOutcome::Failed {
-                reason: format!("cuMemcpyDtoH(sm) failed: {st}"),
-            };
+            return failed(format!("cuMemcpyDtoH(sm) failed: {st}"), &mut poll_fault);
         }
         // Every block executes identical per-lane math (`tid.x`), so all blocks MUST produce
         // bit-identical finite checksums AND undamped running bit-signatures matching the CPU
         // reference and repeating identically across slices.
         for pair in &host_out {
             if !f32::from_bits(pair[0]).is_finite() {
-                return ProbeOutcome::Failed {
-                    reason: "SM LRF stress produced non-finite output".into(),
-                };
+                return failed(
+                    "SM LRF stress produced non-finite output".into(),
+                    &mut poll_fault,
+                );
             }
         }
         let first_block: Vec<[u32; 2]> = host_out[..threads as usize].to_vec();
         if first_block != ref_pairs {
-            return ProbeOutcome::Failed {
-                reason: "SM LRF checksum or running signature did not match reference recurrence"
-                    .into(),
-            };
+            return failed(
+                "SM LRF checksum or running signature did not match reference recurrence".into(),
+                &mut poll_fault,
+            );
         }
         for blk in 1..blocks as usize {
             let off = blk * (threads as usize);
             for lane in 0..threads as usize {
                 if host_out[off + lane] != first_block[lane] {
-                    return ProbeOutcome::Failed {
-                        reason: format!("SM LRF checksum mismatch on block {blk} lane {lane}"),
-                    };
+                    return failed(
+                        format!("SM LRF checksum mismatch on block {blk} lane {lane}"),
+                        &mut poll_fault,
+                    );
                 }
             }
         }
         if let Some(ref exp) = baseline {
             if exp != &first_block {
-                return ProbeOutcome::Failed {
-                    reason: "SM LRF checksum diverged across slices".into(),
-                };
+                return failed(
+                    "SM LRF checksum diverged across slices".into(),
+                    &mut poll_fault,
+                );
             }
         } else {
             baseline = Some(first_block);
         }
 
         if let Some(fail) = check_ecc_delta(nvml.as_ref(), bdf, ecc_before, "SM/DRAM") {
-            return sm_ecc_outcome(fail, rail);
+            if rail {
+                if let Some(fault) = poll_fault() {
+                    return fault;
+                }
+            }
+            // Aggregate SM/DRAM ECC alone never identifies the GPC rung.
+            return sm_failure_outcome(fail, rail, false);
         }
         total_flops += (total_threads as f64) * f64::from(iters) * 64.0;
         slices += 1;
@@ -1398,11 +1449,11 @@ mod tests {
             reason: "SM/DRAM ECC delta".into(),
         };
         assert!(matches!(
-            sm_ecc_outcome(delta(), true),
+            sm_failure_outcome(delta(), true, false),
             ProbeOutcome::SetupError { .. }
         ));
         assert!(matches!(
-            sm_ecc_outcome(delta(), false),
+            sm_failure_outcome(delta(), false, false),
             ProbeOutcome::Failed { .. }
         ));
     }
@@ -1436,6 +1487,7 @@ mod tests {
         pub static DESTROY_FAIL_COUNT: AtomicUsize = AtomicUsize::new(0);
         pub static DESTROY_CALLS: AtomicUsize = AtomicUsize::new(0);
         pub static DESTROY_RC: AtomicI32 = AtomicI32::new(CUDA_SUCCESS);
+        pub static LAUNCH_RC: AtomicI32 = AtomicI32::new(CUDA_SUCCESS);
 
         unsafe extern "C" fn ok_init(_: c_uint) -> c_int {
             CUDA_SUCCESS
@@ -1509,7 +1561,7 @@ mod tests {
             _: *mut *mut c_void,
             _: *mut *mut c_void,
         ) -> c_int {
-            CUDA_SUCCESS
+            LAUNCH_RC.swap(CUDA_SUCCESS, Ordering::SeqCst)
         }
 
         pub fn api() -> Arc<CudaApi> {
@@ -1537,6 +1589,50 @@ mod tests {
     }
 
     static MOCK_CUDA_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn sm_launch_wait_and_checksum_failures_need_rail_confirmation() {
+        let _guard = MOCK_CUDA_TEST_LOCK.lock().unwrap();
+        for rail in [true, false] {
+            for (launch, query, expected) in [
+                (700, CUDA_SUCCESS, "cuLaunchKernel"),
+                (CUDA_SUCCESS, 700, "cuEventQuery"),
+                (CUDA_SUCCESS, CUDA_SUCCESS, "checksum"),
+            ] {
+                mock_cuda::LAUNCH_RC.store(launch, std::sync::atomic::Ordering::SeqCst);
+                *mock_cuda::QUERY_SEQ.lock().unwrap() = vec![query];
+                let outcome = run_sm_probe_with_apis(
+                    mock_cuda::api(),
+                    None,
+                    rail,
+                    "0000:fd:00.0",
+                    Duration::ZERO,
+                    1290.0,
+                    1.0,
+                    || false,
+                    |confirmed| {
+                        assert!(!confirmed);
+                        None
+                    },
+                    || panic!("the first slice cannot confirm a rung"),
+                );
+                match outcome {
+                    ProbeOutcome::SetupError { reason } if rail => {
+                        assert!(reason.contains(expected))
+                    }
+                    ProbeOutcome::Failed { reason } if !rail => assert!(reason.contains(expected)),
+                    other => panic!("unexpected outcome: {other:?}"),
+                }
+            }
+        }
+        let confirmed = ProbeOutcome::Failed {
+            reason: "checksum".into(),
+        };
+        assert!(matches!(
+            sm_failure_outcome(confirmed, true, true),
+            ProbeOutcome::Failed { .. }
+        ));
+    }
 
     #[test]
     fn sm_fault_needs_an_in_flight_sample_at_the_requested_rung() {

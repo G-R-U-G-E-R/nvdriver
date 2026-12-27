@@ -78,7 +78,8 @@ stop tuning. Drivers without these switches retain the standard policy.
   excludes a second watcher and standalone `apply` or `calibrate` while
   watch runs. After interruption (including service stop or exhausted
   teardown), the next watcher, `apply` or `calibrate` records any interrupted
-  GPC trial and persists boot P0 before applying clocks. Inspect the GPU and
+  GPC trial and persists boot P0 before applying clocks. A replacement
+  watcher retries that delivery even while the log is backlogged. Inspect the GPU and
   use explicit recalibration before trusting a higher ceiling again.
   A replacement watcher cannot exclude a GPU with an open marker or
   unfinished reset cleanup. Retry any failed reset with the original
@@ -111,6 +112,9 @@ stop tuning. Drivers without these switches retain the standard policy.
   does not infer a safe clock from the previous profile or the next rung.
   A gap detected during a delivery retry also revokes the selected ceilings
   before watch starts another log interval.
+  A CUDA or checksum failure without an in-flight clock confirmation stops
+  the Rail probe without blacklisting the request. When ECC and SM errors
+  arrive together, the SM error counts against the confirmed GPC step only.
 
 For a manually configured GPU, `verify` tests the **current** HBM and GPC
 using the existing CUDA probes. It requires one idle GPU with a stable ID.
