@@ -2722,8 +2722,7 @@ fn poll_legacy_ina3221(
                     retryable: false,
                 };
             }
-            let mw = (100..=450_000)
-                .contains(&reading.total_mw)
+            let mw = nv_rs_core::gpu::thermal_power::is_valid_power_mw(reading.total_mw)
                 .then_some(reading.total_mw);
             LegacyIna3221Poll::Identified(mw)
         }

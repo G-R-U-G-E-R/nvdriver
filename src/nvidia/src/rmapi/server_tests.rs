@@ -29,7 +29,7 @@ impl Objects for AnyClass {
     fn destruct(&mut self, object: &ObjectRef) {
         self.destroyed.push(object.handle);
     }
-    fn control(&mut self, _: &ObjectRef, _: &ControlMethod, _: &mut [u8]) -> NvStatus {
+    fn control(&mut self, _: &Caller, _: &ObjectRef, _: &ControlMethod, _: &mut [u8]) -> NvStatus {
         status::NOT_SUPPORTED
     }
 }
@@ -251,7 +251,7 @@ impl<F: Fn(u32, u32) -> bool> Objects for Edges<F> {
     fn destruct(&mut self, object: &ObjectRef) {
         self.destroyed.push(object.handle);
     }
-    fn control(&mut self, _: &ObjectRef, _: &ControlMethod, _: &mut [u8]) -> NvStatus {
+    fn control(&mut self, _: &Caller, _: &ObjectRef, _: &ControlMethod, _: &mut [u8]) -> NvStatus {
         status::NOT_SUPPORTED
     }
     fn depends_on(&self, candidate: &ObjectRef, object: &ObjectRef) -> bool {
@@ -711,7 +711,13 @@ impl Objects for Dependant {
         status::OK
     }
     fn destruct(&mut self, _: &ObjectRef) {}
-    fn control(&mut self, object: &ObjectRef, _: &ControlMethod, _: &mut [u8]) -> NvStatus {
+    fn control(
+        &mut self,
+        _: &Caller,
+        object: &ObjectRef,
+        _: &ControlMethod,
+        _: &mut [u8],
+    ) -> NvStatus {
         self.controlled.push(object.handle);
         status::OK
     }
@@ -1428,7 +1434,7 @@ impl Objects for Reached {
         status::OK
     }
     fn destruct(&mut self, _: &ObjectRef) {}
-    fn control(&mut self, _: &ObjectRef, _: &ControlMethod, _: &mut [u8]) -> NvStatus {
+    fn control(&mut self, _: &Caller, _: &ObjectRef, _: &ControlMethod, _: &mut [u8]) -> NvStatus {
         self.0 += 1;
         status::OK
     }
@@ -2603,7 +2609,7 @@ impl Objects for WithChildren {
         status::OK
     }
     fn destruct(&mut self, _: &ObjectRef) {}
-    fn control(&mut self, _: &ObjectRef, _: &ControlMethod, _: &mut [u8]) -> NvStatus {
+    fn control(&mut self, _: &Caller, _: &ObjectRef, _: &ControlMethod, _: &mut [u8]) -> NvStatus {
         status::NOT_SUPPORTED
     }
 }
@@ -3023,7 +3029,13 @@ fn constructor_internal_children_enforce_max_resource_depth() {
         fn destruct(&mut self, object: &ObjectRef) {
             self.destroyed.push(object.handle);
         }
-        fn control(&mut self, _: &ObjectRef, _: &ControlMethod, _: &mut [u8]) -> NvStatus {
+        fn control(
+            &mut self,
+            _: &Caller,
+            _: &ObjectRef,
+            _: &ControlMethod,
+            _: &mut [u8],
+        ) -> NvStatus {
             status::OK
         }
     }
@@ -3418,11 +3430,12 @@ impl Objects for WithEuid {
     }
     fn control(
         &mut self,
+        caller: &Caller,
         object: &ObjectRef,
         method: &ControlMethod,
         params: &mut [u8],
     ) -> NvStatus {
-        self.0.control(object, method, params)
+        self.0.control(caller, object, method, params)
     }
     fn caller_euid(&self) -> u32 {
         self.1

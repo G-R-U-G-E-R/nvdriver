@@ -5153,14 +5153,19 @@ pub fn pmgr_pwr_monitor_info(params: &mut [u8]) -> NvStatus {
 }
 
 /// 0x2080a613 `_nv058590rm` (`NV2080_CTRL_CMD_PMGR_PWR_MONITOR_GET_STATUS`, 16916 bytes):
-/// Reports live V100-SXM2-32GB board power draw in milliwatts.
+/// Reports live board power draw in milliwatts and accumulated energy in millijoules
+/// (`stock divergence SD-3278`).
 #[inline(never)]
-pub fn pmgr_pwr_monitor_status_with_mw(power_mw: u32, params: &mut [u8]) -> NvStatus {
+pub fn pmgr_pwr_monitor_status_with_energy(
+    power_mw: u32,
+    energy_mj: u64,
+    params: &mut [u8],
+) -> NvStatus {
     if params.len() < 16916 {
         return status::INVALID_PARAM_STRUCT;
     }
     zero_slice(params);
-    const WORDS: [(usize, u32); 26] = [
+    const WORDS: [(usize, u32); 24] = [
         (0x000, 0xff),
         (0x004, 0x83),
         (0x008, 0x9a4c), // 39,500 mW totalGpuPowermW
@@ -5168,11 +5173,9 @@ pub fn pmgr_pwr_monitor_status_with_mw(power_mw: u32, params: &mut [u8]) -> NvSt
         (0x010, 0x9a4c),
         (0x014, 0xc8a),
         (0x018, 0xbb_8000),
-        (0x01c, 0x3a65),
         (0x024, 0x9a4c),
         (0x028, 0xc8a),
         (0x02c, 0xbb_8000),
-        (0x030, 0x3a65),
         (0x038, 0xeade_57e0),
         (0x03c, 0x18eb_7fc7),
         (0x210, 0x303),
@@ -5189,6 +5192,8 @@ pub fn pmgr_pwr_monitor_status_with_mw(power_mw: u32, params: &mut [u8]) -> NvSt
         (0xe38, 0x455),
     ];
     apply_words(params, &WORDS);
+    crate::le::idx::put_u64(params, 0x01c, energy_mj);
+    crate::le::idx::put_u64(params, 0x030, energy_mj);
     if power_mw == 0 {
         return status::NOT_SUPPORTED;
     }
@@ -5196,6 +5201,12 @@ pub fn pmgr_pwr_monitor_status_with_mw(power_mw: u32, params: &mut [u8]) -> NvSt
     put(params, 0x010, power_mw);
     put(params, 0x024, power_mw);
     status::OK
+}
+
+/// 0x2080a613 with live milliwatts and the legacy energy template.
+#[inline(never)]
+pub fn pmgr_pwr_monitor_status_with_mw(power_mw: u32, params: &mut [u8]) -> NvStatus {
+    pmgr_pwr_monitor_status_with_energy(power_mw, 0x3a65, params)
 }
 
 /// 0x2080a613 with default 39.50 W idle fallback.

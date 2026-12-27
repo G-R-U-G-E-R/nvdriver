@@ -1782,6 +1782,15 @@ pub struct LiveEngine {
     /// Lazily-allocated GV100 MMU v2 root page directory (`PDE3`) for the RM-managed
     /// default VA space (used by `libnvcuvid.so.1` / `libnvidia-encode.so.1` channels).
     pub rm_default_pdb: u64,
+    /// Per-VA-space native root page directories (`(space_id, pdb_phys)`) allocated lazily for
+    /// explicit `Constructed::New` spaces on pre-GSP GPUs. Stock keeps one root per VA space;
+    /// P0-3 isolates clients at equal VAs instead of sharing `rm_default_pdb`.
+    pub native_space_pdbs: KernelVec<(u64, u64)>,
+    /// Native space roots whose global-context map failed and whose partial tree could not
+    /// be retired yet (`(space_id, pdb_phys)`). They are not usable page directories: a
+    /// retry of `ensure_native_space_pdb` completes the retirement, recycles the root and
+    /// rebuilds it before returning a root to the caller.
+    pub native_space_pdb_quarantine: KernelVec<(u64, u64)>,
     /// True if the most recent failed default-space map could not confirm rollback of written PTEs.
     pub last_map_unconfirmed: bool,
     /// True if the most recent failed default-space map wrote at least one PTE before failing
@@ -2063,6 +2072,8 @@ impl LiveEngine {
             retired_pages: RetiredPages::EMPTY,
             dummy_page: 0,
             rm_default_pdb: 0,
+            native_space_pdbs: KernelVec::new(),
+            native_space_pdb_quarantine: KernelVec::new(),
             last_map_unconfirmed: false,
             last_map_touched_ptes: false,
             runlist_bufs: [[0; 2]; MAX_RUNLISTS],
@@ -2259,6 +2270,8 @@ impl LiveEngine {
         self.failed_pte_restores_overflow = false;
         self.unresolved_pd_migrations.clear_and_free();
         self.external_pd_roots.clear_and_free();
+        self.native_space_pdbs.clear_and_free();
+        self.native_space_pdb_quarantine.clear_and_free();
     }
 
     /// Allocates a coherent 16 KiB sysmem ring and enables GV100 replayable MMU fault
@@ -3299,8 +3312,556 @@ impl LiveEngine {
         Some(self.rm_default_pdb)
     }
 
+    /// Lazily allocates the root page directory (`PDE3`) for one explicit native VA space
+    /// (`space_id != 0`) on a pre-GSP GPU. Stock keeps one root per VA space, so two spaces
+    /// cannot collide at the same VA (S-VULKAN / S-EGL P0-3: 0x51 NO_MEMORY in default root).
+    ///
+    /// `Ok(None)`: not a native per-space root request (space 0, inactive engine, no GPU).
+    /// `Err`: allocation failed; a caller must not fall back to the shared default root.
+    #[inline(never)]
+    pub fn ensure_native_space_pdb(&mut self, space_id: u64) -> Result<Option<u64>, NvStatus> {
+        if space_id == 0 || !self.active || self.pci.is_null() {
+            return Ok(None);
+        }
+        if let Some(&(_, pdb)) = self
+            .native_space_pdbs
+            .iter()
+            .find(|&&(id, _)| id == space_id)
+        {
+            return Ok(Some(pdb));
+        }
+        // A previous build of this space failed after its global-context map and could not
+        // retire the partial tree: finish that retirement and recycle the root before a
+        // new root is built. The quarantined root is never returned as a ready directory.
+        if self
+            .native_space_pdb_quarantine
+            .iter()
+            .any(|&(id, _)| id == space_id)
+        {
+            match self.settle_quarantined_native_space_pdb(space_id) {
+                Ok(()) => {}
+                Err(()) => return Err(status::NO_MEMORY),
+            }
+        }
+        // Reserve the cache slot before touching the arena so a push failure can never
+        // orphan an allocated root (and a reserve failure allocates nothing).
+        if !self
+            .native_space_pdbs
+            .reserve_total(self.native_space_pdbs.len().saturating_add(1))
+            || !self
+                .native_space_pdb_quarantine
+                .reserve_total(self.native_space_pdb_quarantine.len().saturating_add(1))
+            || !self
+                .free_blocks
+                .reserve_total(self.free_blocks.len().saturating_add(1))
+        {
+            return Err(status::NO_MEMORY);
+        }
+        let root_bytes = if self.arch_mode.is_maxwell() {
+            0x4000
+        } else {
+            0x1000
+        };
+        let saved_cursor = self.vram_cursor;
+        // MMU-v2 roots are 4 KiB arena blocks: reuse a released block from `free_blocks`
+        // before advancing the bump cursor, so repeated create/map/unmap/free cycles do not
+        // exhaust the arena. Maxwell's 16 KiB MMU-v1 root has no 4 KiB reuse list.
+        let (root, reused) = if root_bytes == 0x1000 {
+            match self.free_blocks.pop() {
+                Some(block) => (block, true),
+                None => match self.alloc_vram(root_bytes, 0x1000) {
+                    Some(block) => (block, false),
+                    None => return Err(status::NO_MEMORY),
+                },
+            }
+        } else {
+            match self.alloc_vram(root_bytes, 0x1000) {
+                Some(block) => (block, false),
+                None => return Err(status::NO_MEMORY),
+            }
+        };
+        if self.pramin_zero_checked(root, root_bytes).is_err()
+            || self.flush_bus_checked().is_err()
+        {
+            if reused {
+                self.release_block(root);
+            } else {
+                self.vram_cursor = saved_cursor;
+            }
+            return Err(status::NO_MEMORY);
+        }
+        // The saved golden GR context (used by a native channel without a private MAIN
+        // clone) reads the three global GR buffers at their global VAs; map them into
+        // this space root as well, or the first GR work faults (Xid 31, VA limit).
+        let maps_globals =
+            self.uses_mmu_v2() && (self.bundle_cb_phys != 0 || self.pagepool_phys != 0 || self.attrib_cb_phys != 0);
+        if maps_globals {
+            if let Err(st) = self.uvm_map_global_ctx_in_pde3(root) {
+                // Retire whatever tree the failed mapper left linked to `root` before the
+                // root page itself is recycled; never rewind `vram_cursor` here because the
+                // mapper can already have returned intermediate page tables to
+                // `free_pt_4k`/`free_pt_8k` or quarantined them. If retirement cannot be
+                // confirmed, quarantine the root: it stays owned but is not a ready
+                // directory, and a retry finishes its retirement and rebuilds it.
+                if self.retire_native_space_pdb_tree(root) {
+                    self.release_block(root);
+                } else {
+                    let _ = self.native_space_pdb_quarantine.push((space_id, root));
+                }
+                return Err(st);
+            }
+        }
+        if self.native_space_pdbs.push((space_id, root)).is_none() {
+            // `reserve_total` above guarantees room; handle defensively without losing ownership.
+            if maps_globals {
+                if self.retire_native_space_pdb_tree(root) {
+                    self.release_block(root);
+                }
+            } else if reused {
+                self.release_block(root);
+            } else {
+                self.vram_cursor = saved_cursor;
+            }
+            return Err(status::NO_MEMORY);
+        }
+        Ok(Some(root))
+    }
+
+    /// Drops the cached root of native VA space `space_id` after its last alias and hardware
+    /// reference retired. The whole MMU-v2 page-table tree (global-context mappings included)
+    /// is unlinked and its bus flush + TLB invalidation confirmed before any table page or the
+    /// root page is recycled; when retirement cannot be confirmed the cache entry and root are
+    /// kept so a later release retries.
+    #[inline(never)]
+    pub fn release_cached_native_space_pdb(&mut self, space_id: u64) {
+        if space_id == 0 {
+            return;
+        }
+        let _ = self.settle_quarantined_native_space_pdb(space_id);
+        let Some(pos) = self
+            .native_space_pdbs
+            .as_slice()
+            .iter()
+            .position(|&(id, _)| id == space_id)
+        else {
+            return;
+        };
+        let (_, root) = self.native_space_pdbs.as_slice()[pos];
+        let root_bytes = if self.arch_mode.is_maxwell() {
+            0x4000
+        } else {
+            0x1000
+        };
+        // Reserve the free-list slot before retirement: a failed reservation leaves the
+        // tree linked, so the cache hit in `ensure_native_space_pdb` cannot hand out a
+        // root whose tree was already unlinked.
+        if root_bytes == 0x1000
+            && (!self.free_blocks.reserve_total(self.free_blocks.len().saturating_add(1))
+                || !self.retire_native_space_pdb_tree(root))
+        {
+            return;
+        }
+        let last = self.native_space_pdbs.len() - 1;
+        if pos != last {
+            let tail = self.native_space_pdbs.as_slice()[last];
+            self.native_space_pdbs.as_mut_slice()[pos] = tail;
+        }
+        let _ = self.native_space_pdbs.pop();
+        if root_bytes == 0x1000 {
+            self.release_block(root);
+        }
+    }
+
+    /// Finishes the retirement of a quarantined native space root (`space_id`): once the
+    /// tree unlink and TLB invalidation are confirmed the root page is recycled and the
+    /// quarantine entry removed. Returns `Err(())` while retirement stays unconfirmed.
+    #[inline(never)]
+    fn settle_quarantined_native_space_pdb(&mut self, space_id: u64) -> Result<(), ()> {
+        let Some(pos) = self
+            .native_space_pdb_quarantine
+            .as_slice()
+            .iter()
+            .position(|&(id, _)| id == space_id)
+        else {
+            return Ok(());
+        };
+        let (_, root) = self.native_space_pdb_quarantine.as_slice()[pos];
+        let root_bytes = if self.arch_mode.is_maxwell() {
+            0x4000
+        } else {
+            0x1000
+        };
+        if root_bytes == 0x1000
+            && (!self.free_blocks.reserve_total(self.free_blocks.len().saturating_add(1))
+                || !self.recover_quarantined_native_root_pte_restores(root)
+                || !self.retire_native_space_pdb_tree(root))
+        {
+            return Err(());
+        }
+        let last = self.native_space_pdb_quarantine.len() - 1;
+        if pos != last {
+            let tail = self.native_space_pdb_quarantine.as_slice()[last];
+            self.native_space_pdb_quarantine.as_mut_slice()[pos] = tail;
+        }
+        let _ = self.native_space_pdb_quarantine.pop();
+        if root_bytes == 0x1000 {
+            self.release_block(root);
+        }
+        Ok(())
+    }
+
+    /// Clears failed PTE restores that belong to a quarantined native-space root and confirms
+    /// the invalidation before the root's tree is retired. A quarantined root was never
+    /// handed out, so a PTE whose rollback failed is cleared to zero and its record moved to
+    /// `AwaitingInvalidation`; the confirmed bus flush + TLB invalidation then drops it. A
+    /// record that targets the root page itself is left blocking, and live roots never reach
+    /// this path, keeping the `retire_native_space_pdb_tree` guard for them.
+    #[inline(never)]
+    fn recover_quarantined_native_root_pte_restores(&mut self, root: u64) -> bool {
+        if self.failed_pte_restores.as_slice().iter().any(|r| r.pte_addr == root) {
+            return false;
+        }
+        let mut pending = false;
+        for index in 0..self.failed_pte_restores.len() {
+            let restore = self.failed_pte_restores.as_slice()[index];
+            if restore.pdb != root {
+                continue;
+            }
+            pending = true;
+            if restore.state == PteRecoveryState::AwaitingInvalidation {
+                continue;
+            }
+            let addr = if restore.pte_addr != 0 {
+                restore.pte_addr
+            } else {
+                match self.unmap_leaf_checked(restore.pdb, restore.pde0, restore.va) {
+                    Ok((0, _, _)) => 0,
+                    Ok((table, first, _)) => table + first * 8,
+                    Err(_) => return false,
+                }
+            };
+            if addr != 0 && self.pramin_write64_checked(addr, 0).is_err() {
+                return false;
+            }
+            let slot = &mut self.failed_pte_restores.as_mut_slice()[index];
+            slot.pte_addr = addr;
+            slot.state = PteRecoveryState::AwaitingInvalidation;
+        }
+        if !pending {
+            return true;
+        }
+        if self.flush_bus_checked().is_err() || self.flush_tlb_checked(root).is_err() {
+            return false;
+        }
+        self.on_full_invalidation_confirmed(PdRetirement::AbandonedOnly);
+        !self
+            .failed_pte_restores
+            .as_slice()
+            .iter()
+            .any(|r| r.pdb == root || r.pte_addr == root)
+    }
+
+    /// Reads one intermediate MMU-v2 directory entry of the 4 KiB walk: `Ok(None)` for an
+    /// empty slot, `Ok(Some(child))` for a valid vidmem table link, `Err` for an all-ones
+    /// read sentinel or an unsupported aperture/format.
+    #[inline(never)]
+    fn read_v2_child_entry_checked(&self, entry_addr: u64) -> Result<Option<u64>, NvStatus> {
+        let entry = self.pramin_read64_checked(entry_addr)?;
+        if Self::mmu_entry_half_all_ones(entry) {
+            return Err(status::INVALID_STATE);
+        }
+        match entry & 0x7 {
+            0x0 if entry == 0 => Ok(None),
+            0x2 => Ok(Some((entry >> 8) << 12)),
+            _ => Err(status::NOT_SUPPORTED),
+        }
+    }
+
+    /// Reads one PDE0 slot of the MMU-v2 tree for retirement: the low half must be zero
+    /// (4 KiB-only mappings) and the high half is either empty or a valid 4 KiB leaf link.
+    #[inline(never)]
+    fn read_v2_pde0_slot_checked(&self, slot_addr: u64) -> Result<Option<u64>, NvStatus> {
+        let low = self.pramin_read64_checked(slot_addr)?;
+        if Self::mmu_entry_half_all_ones(low) {
+            return Err(status::INVALID_STATE);
+        }
+        if low != 0 {
+            // A 64 KiB big-page child cannot be walked and retired by this path.
+            return Err(status::NOT_SUPPORTED);
+        }
+        self.read_v2_child_entry_checked(slot_addr + 8)
+    }
+
+    /// Verifies a 4 KiB leaf PTE table is readable for retirement: mapped PTE values are
+    /// allowed (global-context mappings stay populated), but a full/half all-ones read
+    /// sentinel is not trusted.
+    #[inline(never)]
+    fn v2_leaf_table_readable_checked(&self, pte4k: u64) -> Result<(), NvStatus> {
+        for idx in 0..512u64 {
+            let val = self.pramin_read64_checked(pte4k + idx * 8)?;
+            if Self::mmu_entry_half_all_ones(val) {
+                return Err(status::INVALID_STATE);
+            }
+        }
+        Ok(())
+    }
+
+    /// Counts the page-table pages reachable from `root` (`need_4k` 4 KiB pages, `need_8k`
+    /// 8 KiB PDE0 pages) and validates every link format without mutating anything.
+    #[inline(never)]
+    fn scan_native_space_pdb_tree(&self, root: u64) -> Result<(usize, usize), NvStatus> {
+        let mut need_4k = 0usize;
+        let mut need_8k = 0usize;
+        for i3 in 0..4u64 {
+            let Some(pde2) = self.read_v2_child_entry_checked(root + i3 * 8)? else {
+                continue;
+            };
+            need_4k = need_4k.saturating_add(1);
+            for i2 in 0..512u64 {
+                let Some(pde1) = self.read_v2_child_entry_checked(pde2 + i2 * 8)? else {
+                    continue;
+                };
+                need_4k = need_4k.saturating_add(1);
+                for i1 in 0..512u64 {
+                    let Some(pde0) = self.read_v2_child_entry_checked(pde1 + i1 * 8)? else {
+                        continue;
+                    };
+                    need_8k = need_8k.saturating_add(1);
+                    for i0 in 0..256u64 {
+                        let Some(pte4k) = self.read_v2_pde0_slot_checked(pde0 + i0 * 16)? else {
+                            continue;
+                        };
+                        self.v2_leaf_table_readable_checked(pte4k)?;
+                        need_4k = need_4k.saturating_add(1);
+                    }
+                }
+            }
+        }
+        Ok((need_4k, need_8k))
+    }
+
+    /// Unlinks every intermediate link of the MMU-v2 tree under `root` (leaf-most first,
+    /// ending with the four PDE3 slots), quarantining each detached child page so its
+    /// ownership survives until a confirmed bus flush + TLB invalidation returns it to the
+    /// `free_pt_4k`/`free_pt_8k` pools. `unresolved_pt_detaches` must have been reserved for
+    /// `need_4k + need_8k` new entries. Returns `false` on the first unconfirmed write; any
+    /// link whose clear write may have stored is still recorded with `parent_cleared = false`
+    /// so a later retry clears and retires it.
+    #[inline(never)]
+    fn unlink_native_space_pdb_tree(&mut self, root: u64) -> bool {
+        let mut detach = |this: &mut Self,
+                          pde3_index: u8,
+                          slot: u64,
+                          child: u64,
+                          bytes: u64,
+                          cleared: bool| {
+            this.record_unresolved_pt_detach(
+                root,
+                pde3_index,
+                slot,
+                child,
+                bytes,
+                cleared,
+                true,
+                true,
+            );
+        };
+        for i3 in 0..4u64 {
+            let pde2 = match self.read_v2_child_entry_checked(root + i3 * 8) {
+                Ok(Some(pde2)) => pde2,
+                Ok(None) => continue,
+                Err(_) => return false,
+            };
+            for i2 in 0..512u64 {
+                let pde1 = match self.read_v2_child_entry_checked(pde2 + i2 * 8) {
+                    Ok(Some(pde1)) => pde1,
+                    Ok(None) => continue,
+                    Err(_) => return false,
+                };
+                for i1 in 0..512u64 {
+                    let pde0 = match self.read_v2_child_entry_checked(pde1 + i1 * 8) {
+                        Ok(Some(pde0)) => pde0,
+                        Ok(None) => continue,
+                        Err(_) => return false,
+                    };
+                    for i0 in 0..256u64 {
+                        let slot_start = pde0 + i0 * 16;
+                        let slot = slot_start + 8;
+                        let pte4k = match self.read_v2_pde0_slot_checked(slot_start) {
+                            Ok(Some(pte4k)) => pte4k,
+                            Ok(None) => continue,
+                            Err(_) => return false,
+                        };
+                        match self.pramin_write64_checked(slot, 0) {
+                            Ok(()) => detach(self, i3 as u8, slot, pte4k, 0x1000, true),
+                            Err((_, may_have_stored)) => {
+                                if may_have_stored {
+                                    detach(self, i3 as u8, slot, pte4k, 0x1000, false);
+                                }
+                                return false;
+                            }
+                        }
+                    }
+                    let slot = pde1 + i1 * 8;
+                    match self.pramin_write64_checked(slot, 0) {
+                        Ok(()) => detach(self, i3 as u8, slot, pde0, 0x2000, true),
+                        Err((_, may_have_stored)) => {
+                            if may_have_stored {
+                                detach(self, i3 as u8, slot, pde0, 0x2000, false);
+                            }
+                            return false;
+                        }
+                    }
+                }
+                let slot = pde2 + i2 * 8;
+                match self.pramin_write64_checked(slot, 0) {
+                    Ok(()) => detach(self, i3 as u8, slot, pde1, 0x1000, true),
+                    Err((_, may_have_stored)) => {
+                        if may_have_stored {
+                            detach(self, i3 as u8, slot, pde1, 0x1000, false);
+                        }
+                        return false;
+                    }
+                }
+            }
+            let slot = root + i3 * 8;
+            match self.pramin_write64_checked(slot, 0) {
+                Ok(()) => detach(self, i3 as u8, slot, pde2, 0x1000, true),
+                Err((_, may_have_stored)) => {
+                    if may_have_stored {
+                        detach(self, i3 as u8, slot, pde2, 0x1000, false);
+                    }
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// Retires the complete MMU-v2 page-table tree of native space root `root` (global
+    /// context mappings included): validates the tree, pre-reserves the free-pool and
+    /// quarantine capacity, unlinks every intermediate link (quarantining detached pages),
+    /// then confirms a checked bus flush + TLB invalidation before any page returns to
+    /// `free_pt_4k`/`free_pt_8k`. Returns `false` without releasing any page when the tree
+    /// has unresolved migration/quarantine/restore state or when unlink/invalidation is
+    /// unconfirmed; the caller must then keep the root and its cache entry so a later
+    /// release retries the remaining retirement.
+    #[inline(never)]
+    pub fn retire_native_space_pdb_tree(&mut self, root: u64) -> bool {
+        if !self.active || self.pci.is_null() || root == 0 || !self.uses_mmu_v2() {
+            return false;
+        }
+        if self.pdb_has_unresolved_migration(root)
+            || self
+                .failed_pte_restores
+                .as_slice()
+                .iter()
+                .any(|r| r.pdb == root || r.pte_addr == root)
+            || (self.prepared_map_pdb == root && !self.prepared_map_links.is_empty())
+        {
+            return false;
+        }
+        let root_end = root.saturating_add(0x1000);
+        let is_root_detach = |entry: &UnresolvedPtDetach| {
+            entry.pde3 == root
+                || (entry.parent_entry_phys >= root && entry.parent_entry_phys < root_end)
+        };
+        // A previous unlink attempt may have failed after a slot clear write that may or may
+        // not have stored. Clear those slots now (or accept an already-zero slot) so every
+        // pending root detach is parent-cleared before it is reclaimed below.
+        let pending = self.unresolved_pt_detaches.len();
+        for idx in 0..pending {
+            let entry = self.unresolved_pt_detaches.as_slice()[idx];
+            if !is_root_detach(&entry) || entry.parent_cleared {
+                continue;
+            }
+            let expected = ((entry.child_phys >> 12) << 8) | 2;
+            let cleared = match self.pramin_read64_checked(entry.parent_entry_phys) {
+                Ok(0) => true,
+                Ok(v) if v == expected => {
+                    self.pramin_write64_checked(entry.parent_entry_phys, 0).is_ok()
+                }
+                _ => false,
+            };
+            if !cleared {
+                return false;
+            }
+            let slot = &mut self.unresolved_pt_detaches.as_mut_slice()[idx];
+            slot.parent_cleared = true;
+            slot.detach_started = true;
+        }
+        let Ok((need_4k, need_8k)) = self.scan_native_space_pdb_tree(root) else {
+            return false;
+        };
+        // `on_full_invalidation_confirmed` reclaims every parent-cleared quarantine record
+        // once the global flush lands, so reserve free-pool capacity for those too.
+        let mut existing_4k = 0usize;
+        let mut existing_8k = 0usize;
+        for entry in self.unresolved_pt_detaches.as_slice() {
+            if !entry.parent_cleared {
+                continue;
+            }
+            match entry.child_bytes {
+                0x1000 => existing_4k = existing_4k.saturating_add(1),
+                0x2000 => existing_8k = existing_8k.saturating_add(1),
+                _ => {}
+            }
+        }
+        let Some(links) = need_4k.checked_add(need_8k) else {
+            return false;
+        };
+        let Some(link_cap) = self.unresolved_pt_detaches.len().checked_add(links) else {
+            return false;
+        };
+        let Some(cap_4k) = self
+            .free_pt_4k
+            .len()
+            .checked_add(need_4k)
+            .and_then(|n| n.checked_add(existing_4k))
+        else {
+            return false;
+        };
+        let Some(cap_8k) = self
+            .free_pt_8k
+            .len()
+            .checked_add(need_8k)
+            .and_then(|n| n.checked_add(existing_8k))
+        else {
+            return false;
+        };
+        if !self.free_pt_4k.reserve_total(cap_4k)
+            || !self.free_pt_8k.reserve_total(cap_8k)
+            || !self.unresolved_pt_detaches.reserve_total(link_cap)
+        {
+            return false;
+        }
+        if !self.unlink_native_space_pdb_tree(root) {
+            return false;
+        }
+        if self.flush_bus_checked().is_err() || self.flush_tlb_checked(root).is_err() {
+            return false;
+        }
+        // Confirmed global invalidation: reclaims the `parent_cleared` quarantine records
+        // just pushed (and any earlier parent-cleared records) into the free pools.
+        self.on_full_invalidation_confirmed(PdRetirement::AbandonedOnly);
+        let still_pending = self
+            .unresolved_pt_detaches
+            .as_slice()
+            .iter()
+            .any(is_root_detach);
+        !still_pending
+    }
+
     fn is_default_pdb(&self, pde3: u64) -> bool {
-        self.rm_default_pdb != 0 && pde3 == self.rm_default_pdb
+        (self.rm_default_pdb != 0 && pde3 == self.rm_default_pdb)
+            || self
+                .native_space_pdbs
+                .iter()
+                .any(|&(_, pdb)| pde3 != 0 && pdb == pde3)
+            || self
+                .native_space_pdb_quarantine
+                .iter()
+                .any(|&(_, pdb)| pde3 != 0 && pdb == pde3)
     }
 
     fn pt_floor(&self, is_default_root: bool) -> u64 {
@@ -6650,6 +7211,8 @@ impl LiveEngine {
         self.last_map_unconfirmed = false;
         self.last_map_touched_ptes = false;
         self.rm_default_pdb = 0;
+        self.native_space_pdbs.clear_and_free();
+        self.native_space_pdb_quarantine.clear_and_free();
         for slot in self.p2p_peers.iter_mut() {
             unsafe { core::ptr::write_volatile(slot, P2pPeerSlot::empty()) };
         }
@@ -8360,6 +8923,8 @@ impl LiveEngine {
             self.bar1_identity_bytes = 0;
         }
         self.rm_default_pdb = 0;
+        self.native_space_pdbs.clear_and_free();
+        self.native_space_pdb_quarantine.clear_and_free();
         self.last_map_unconfirmed = false;
         self.last_map_touched_ptes = false;
         if !self.runtime_bar1_reserved && !self.has_retirement_work() {
@@ -9091,6 +9656,8 @@ impl LiveEngine {
         self.last_map_unconfirmed = false;
         self.last_map_touched_ptes = false;
         self.rm_default_pdb = 0;
+        self.native_space_pdbs.clear_and_free();
+        self.native_space_pdb_quarantine.clear_and_free();
         self.active = false;
         self.dummy_page = 0;
         if let Some(dummy) = self.alloc_vram(0x1000, 0x1000) {
@@ -10484,6 +11051,24 @@ impl Engine for LiveEngine {
 
     fn default_page_dir(&mut self, _gpu: u32) -> Option<u64> {
         self.ensure_rm_default_pdb()
+    }
+
+    fn native_space_pdb(&mut self, _gpu: u32, space_id: u64) -> Result<Option<u64>, NvStatus> {
+        self.ensure_native_space_pdb(space_id)
+    }
+
+    fn native_space_pdb_cached(&self, _gpu: u32, space_id: u64) -> Option<u64> {
+        // A quarantined root is still owned by this engine until its retirement is
+        // confirmed, so the caller must keep it out of reuse and retry the release.
+        self.native_space_pdbs
+            .iter()
+            .chain(self.native_space_pdb_quarantine.iter())
+            .find(|&&(id, _)| id == space_id)
+            .map(|&(_, pdb)| pdb)
+    }
+
+    fn release_native_space_pdb(&mut self, _gpu: u32, space_id: u64) {
+        self.release_cached_native_space_pdb(space_id);
     }
 
     fn map_default_sysmem(
@@ -14477,6 +15062,32 @@ impl Engine for LiveEnginePool {
         self.by_gpu_mut(gpu).and_then(|e| e.default_page_dir(gpu))
     }
 
+    fn native_space_pdb(&mut self, gpu: u32, space_id: u64) -> Result<Option<u64>, NvStatus> {
+        match self.by_gpu_mut(gpu) {
+            Some(e) => e.ensure_native_space_pdb(space_id),
+            None => Ok(None),
+        }
+    }
+
+    fn native_space_pdb_cached(&self, gpu: u32, space_id: u64) -> Option<u64> {
+        self.engines
+            .iter()
+            .find(|e| e.gpu_id == gpu)
+            .and_then(|e| {
+                e.native_space_pdbs
+                    .iter()
+                    .chain(e.native_space_pdb_quarantine.iter())
+                    .find(|&&(id, _)| id == space_id)
+                    .map(|&(_, pdb)| pdb)
+            })
+    }
+
+    fn release_native_space_pdb(&mut self, gpu: u32, space_id: u64) {
+        if let Some(e) = self.by_gpu_mut(gpu) {
+            e.release_cached_native_space_pdb(space_id);
+        }
+    }
+
     fn map_default_sysmem(
         &mut self,
         gpu: u32,
@@ -17450,6 +18061,7 @@ mod tests {
         fn space(&self, _: u32, handle: u32) -> Result<nv_rs_core::rmapi::channel::SpaceInfo, NvStatus> {
             Ok(nv_rs_core::rmapi::channel::SpaceInfo {
                 handle,
+                space_id: 0,
                 space: nv_rs_core::rmapi::vaspace::VaSpace {
                     externally_owned: true,
                     ..nv_rs_core::rmapi::vaspace::VaSpace::DEVICE_DEFAULT
@@ -18772,6 +19384,568 @@ mod tests {
             (floor + 0x4000, floor + 0x3000, floor + 0x1000, floor)
         );
         assert_eq!(eng.alloc_vram_pt_for_root(0x1000, true), None);
+        eng.clear_and_free();
+    }
+
+    #[test]
+    fn native_space_pdbs_are_allocated_per_space_and_cached() {
+        let mock = MockPraminGuard::install();
+        let (cursor, floor, _) = gv100_vram_window(0x4_0000_0000);
+        let mut engine = LiveEngine::new();
+        engine.active = true;
+        engine.pci = mock.pci();
+        engine.arch_mode = EngineArchMode::VoltaGv100;
+        engine.vram_floor = floor;
+        engine.vram_cursor = cursor;
+        let default_pdb = engine.ensure_rm_default_pdb().unwrap();
+        assert_eq!(
+            engine.ensure_native_space_pdb(0),
+            Ok(None),
+            "space_id 0 is not per-space"
+        );
+        let pdb_a = engine.ensure_native_space_pdb(11).unwrap().unwrap();
+        let pdb_b = engine.ensure_native_space_pdb(12).unwrap().unwrap();
+        assert_ne!(pdb_a, 0);
+        assert_ne!(pdb_b, 0);
+        assert_ne!(pdb_a, pdb_b, "distinct native spaces need distinct roots");
+        assert_ne!(pdb_a, default_pdb);
+        assert_ne!(pdb_b, default_pdb);
+        assert_eq!(
+            engine.ensure_native_space_pdb(11),
+            Ok(Some(pdb_a)),
+            "cached root"
+        );
+        assert_eq!(engine.ensure_native_space_pdb(12), Ok(Some(pdb_b)));
+        assert_eq!(engine.native_space_pdbs.len(), 2);
+        // A per-space native root is a default-style root for page-table placement: under a
+        // clamped GP100 window it may allocate down to `vram_floor` instead of reserving the
+        // 16 MiB explicit-PDB headroom (which would fail with the 12 MiB arena).
+        assert!(engine.is_default_pdb(pdb_a));
+        assert!(engine.is_default_pdb(default_pdb));
+        assert!(!engine.is_default_pdb(0));
+        // Releasing the last alias drops the cache entry and returns the root page to the
+        // reusable block list; the next map reuses that released page before advancing the
+        // arena cursor.
+        let cursor_before_release = engine.vram_cursor;
+        engine.release_cached_native_space_pdb(11);
+        assert_eq!(engine.native_space_pdbs.len(), 1);
+        assert!(
+            engine.free_blocks.as_slice().contains(&pdb_a),
+            "released MMU-v2 root must be reusable"
+        );
+        let pdb_a2 = engine.ensure_native_space_pdb(11).unwrap().unwrap();
+        assert_ne!(pdb_a2, 0);
+        assert_eq!(pdb_a2, pdb_a, "released root page is reused, not re-bumped");
+        assert_eq!(engine.vram_cursor, cursor_before_release);
+        assert_eq!(engine.native_space_pdbs.len(), 2);
+        // Deactivate/clear drops the cache; the space gets a freshly allocated root.
+        engine.clear_and_free();
+        engine.rm_default_pdb = 0;
+        assert!(engine.native_space_pdbs.is_empty());
+        let pdb_a3 = engine.ensure_native_space_pdb(11).unwrap().unwrap();
+        assert_ne!(pdb_a3, 0);
+        assert_eq!(engine.native_space_pdbs.len(), 1);
+        engine.clear_and_free();
+    }
+
+    fn v2_native_test_engine(mock: &MockPraminGuard) -> LiveEngine {
+        let (cursor, floor, _) = gv100_vram_window(0x4_0000_0000);
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::VoltaGv100;
+        eng.vram_floor = floor;
+        eng.vram_cursor = cursor;
+        eng
+    }
+
+    /// Reads the MMU-v2 chain `root -> pde2 -> pde1 -> pde0 -> pte4k` of `va` from the mock:
+    /// `(pde2, pde1, pde0, leaf_slot, pte4k)`.
+    fn v2_tree_of(mock: &MockPraminGuard, root: u64, va: u64) -> (u64, u64, u64, u64, u64) {
+        let i3 = (va >> 47) & 0x3;
+        let i2 = (va >> 38) & 0x1ff;
+        let i1 = (va >> 29) & 0x1ff;
+        let i0 = (va >> 21) & 0xff;
+        mock.with(|m| {
+            let pde2 = (m.read64(root + i3 * 8) >> 8) << 12;
+            let pde1 = (m.read64(pde2 + i2 * 8) >> 8) << 12;
+            let pde0 = (m.read64(pde1 + i1 * 8) >> 8) << 12;
+            let slot = pde0 + i0 * 16 + 8;
+            let pte4k = (m.read64(slot) >> 8) << 12;
+            (pde2, pde1, pde0, slot, pte4k)
+        })
+    }
+
+    fn sorted_pool(pool: &KernelVec<u64>) -> Vec<u64> {
+        let mut pages = pool.as_slice().to_vec();
+        pages.sort_unstable();
+        pages
+    }
+
+    #[test]
+    fn retire_native_space_pdb_tree_unlinks_tree_and_recycles_table_pages() {
+        let mock = MockPraminGuard::install();
+        let mut eng = v2_native_test_engine(&mock);
+        let root = eng.ensure_native_space_pdb(11).unwrap().unwrap();
+        let va = 0x2000_0000u64;
+        assert_eq!(
+            eng.map_vram_in_pdb_full(root, va, 0x40_0000, 0x2000, 0, false, false, false),
+            status::OK
+        );
+        let (pde2, pde1, pde0, leaf_slot, pte4k) = v2_tree_of(&mock, root, va);
+        assert_ne!(pte4k, 0);
+
+        let cursor_before = eng.vram_cursor;
+        assert!(eng.retire_native_space_pdb_tree(root));
+        assert_eq!(mock.with(|m| m.read64(root)), 0);
+        assert_eq!(mock.with(|m| m.read64(pde2)), 0);
+        assert_eq!(mock.with(|m| m.read64(pde1)), 0);
+        assert_eq!(mock.with(|m| m.read64(leaf_slot)), 0);
+        assert!(eng.unresolved_pt_detaches.is_empty());
+        let mut expected_4k = vec![pde2, pde1, pte4k];
+        expected_4k.sort_unstable();
+        assert_eq!(sorted_pool(&eng.free_pt_4k), expected_4k);
+        assert_eq!(eng.free_pt_8k.as_slice(), &[pde0]);
+        assert_eq!(eng.vram_cursor, cursor_before);
+        // Retirement stops at the tree: the caller still owns and releases the root page.
+        assert_eq!(eng.native_space_pdbs.as_slice(), &[(11, root)]);
+        assert!(!eng.free_blocks.as_slice().contains(&root));
+
+        eng.release_cached_native_space_pdb(11);
+        assert!(eng.native_space_pdbs.is_empty());
+        assert!(eng.free_blocks.as_slice().contains(&root));
+        assert_eq!(eng.vram_cursor, cursor_before);
+
+        // Repeated create/map/release cycles reuse the released root and table pages instead
+        // of advancing the bump arena.
+        for _ in 0..4 {
+            let reused_root = eng.ensure_native_space_pdb(11).unwrap().unwrap();
+            assert_eq!(reused_root, root);
+            assert_eq!(eng.vram_cursor, cursor_before);
+            assert_eq!(
+                eng.map_vram_in_pdb_full(reused_root, va, 0x40_0000, 0x1000, 0, false, false, false),
+                status::OK
+            );
+            eng.release_cached_native_space_pdb(11);
+            assert!(eng.native_space_pdbs.is_empty());
+            assert_eq!(eng.free_pt_4k.len(), 3);
+            assert_eq!(eng.free_pt_8k.len(), 1);
+            assert_eq!(eng.vram_cursor, cursor_before);
+        }
+        // Space 0 and an unknown space are no-ops.
+        eng.release_cached_native_space_pdb(0);
+        eng.release_cached_native_space_pdb(9999);
+        eng.clear_and_free();
+    }
+
+    #[test]
+    fn release_cached_native_space_pdb_keeps_root_until_retirement_is_confirmed() {
+        let mock = MockPraminGuard::install();
+        let mut eng = v2_native_test_engine(&mock);
+        let root = eng.ensure_native_space_pdb(11).unwrap().unwrap();
+        assert_eq!(
+            eng.map_vram_in_pdb_full(root, 0, 0x40_0000, 0x1000, 0, false, false, false),
+            status::OK
+        );
+        let (pde2, pde1, pde0, _leaf_slot, pte4k) = v2_tree_of(&mock, root, 0);
+        let cursor_before = eng.vram_cursor;
+
+        mock.with(|m| m.fail_tlb_flush = true);
+        eng.release_cached_native_space_pdb(11);
+        assert_eq!(eng.native_space_pdbs.as_slice(), &[(11, root)]);
+        assert!(!eng.free_blocks.as_slice().contains(&root));
+        assert!(eng.free_pt_4k.is_empty());
+        assert!(eng.free_pt_8k.is_empty());
+        assert!(!eng.unresolved_pt_detaches.is_empty());
+        assert!(eng.unresolved_pt_detaches.as_slice().iter().all(|e| e.parent_cleared));
+        assert_eq!(mock.with(|m| m.read64(root)), 0);
+
+        mock.with(|m| m.fail_tlb_flush = false);
+        eng.release_cached_native_space_pdb(11);
+        assert!(eng.native_space_pdbs.is_empty());
+        assert!(eng.free_blocks.as_slice().contains(&root));
+        assert!(eng.unresolved_pt_detaches.is_empty());
+        let mut expected_4k = vec![pde2, pde1, pte4k];
+        expected_4k.sort_unstable();
+        assert_eq!(sorted_pool(&eng.free_pt_4k), expected_4k);
+        assert_eq!(eng.free_pt_8k.as_slice(), &[pde0]);
+        assert_eq!(eng.vram_cursor, cursor_before);
+        eng.clear_and_free();
+    }
+
+    #[test]
+    fn retire_native_space_pdb_tree_refuses_unsettled_or_invalid_trees() {
+        let mock = MockPraminGuard::install();
+        let mut eng = v2_native_test_engine(&mock);
+        let root = eng.ensure_native_space_pdb(11).unwrap().unwrap();
+        assert_eq!(
+            eng.map_vram_in_pdb_full(root, 0, 0x40_0000, 0x1000, 0, false, false, false),
+            status::OK
+        );
+        let (pde2, pde1, pde0, leaf_slot, _pte4k) = v2_tree_of(&mock, root, 0);
+        let e3 = mock.with(|m| m.read64(root));
+        let e2 = mock.with(|m| m.read64(pde2));
+        let e1 = mock.with(|m| m.read64(pde1));
+        let e0 = mock.with(|m| m.read64(leaf_slot));
+        let intact = |m: &MockPraminGuard| {
+            assert_eq!(m.with(|x| x.read64(root)), e3);
+            assert_eq!(m.with(|x| x.read64(pde2)), e2);
+            assert_eq!(m.with(|x| x.read64(pde1)), e1);
+            assert_eq!(m.with(|x| x.read64(leaf_slot)), e0);
+        };
+
+        assert!(!eng.retire_native_space_pdb_tree(0));
+        eng.active = false;
+        assert!(!eng.retire_native_space_pdb_tree(root));
+        eng.active = true;
+        let pci = eng.pci;
+        eng.pci = core::ptr::null_mut();
+        assert!(!eng.retire_native_space_pdb_tree(root));
+        eng.pci = pci;
+        eng.arch_mode = EngineArchMode::Maxwell(ChipId::Gm107);
+        assert!(!eng.retire_native_space_pdb_tree(root));
+        eng.arch_mode = EngineArchMode::VoltaGv100;
+        assert!(eng.unresolved_pd_migrations.reserve_one());
+        eng.record_unresolved_pd_migration(UnresolvedPdMigration {
+            va_space: 1,
+            old: video_root(root),
+            new: video_root(root + 0x10_0000),
+            copy_pde3_src: None,
+            recovery_pde3: root,
+            restore_new_pde3: None,
+            abandoned: false,
+        });
+        assert!(!eng.retire_native_space_pdb_tree(root));
+        eng.unresolved_pd_migrations.clear_len();
+        let _ = eng.failed_pte_restores.push(FailedPteRestore {
+            pdb: root,
+            pde0: 0,
+            va: 0,
+            pte_addr: pde0,
+            state: PteRecoveryState::MapRollback,
+        });
+        assert!(!eng.retire_native_space_pdb_tree(root));
+        eng.failed_pte_restores.clear_len();
+        let _ = eng.failed_pte_restores.push(FailedPteRestore {
+            pdb: 0,
+            pde0: 0,
+            va: 0,
+            pte_addr: root,
+            state: PteRecoveryState::MapRollback,
+        });
+        assert!(!eng.retire_native_space_pdb_tree(root));
+        eng.failed_pte_restores.clear_len();
+        // An all-ones read sentinel in the root slot fails validation.
+        mock.with(|m| {
+            m.ones_read_phys = Some(root);
+            m.ones_read_skip = 0;
+            m.ones_read_remaining = 1;
+        });
+        assert!(!eng.retire_native_space_pdb_tree(root));
+        mock.with(|m| {
+            m.ones_read_phys = None;
+            m.ones_read_remaining = 0;
+        });
+        // A 64 KiB big-page child in a PDE0 slot is not walkable by retirement.
+        mock.with(|m| m.write64(pde0, 0x1234));
+        assert!(!eng.retire_native_space_pdb_tree(root));
+        mock.with(|m| m.write64(pde0, 0));
+        // An unsupported child link format fails the scan.
+        mock.with(|m| m.write64(pde1, 1));
+        assert!(!eng.retire_native_space_pdb_tree(root));
+        mock.with(|m| m.write64(pde1, e1));
+        // A pending root detach whose slot holds neither 0 nor the expected child entry.
+        assert!(eng.unresolved_pt_detaches.reserve_one());
+        eng.record_unresolved_pt_detach(root, 0, root, root + 0x5000, 0x1000, false, true, true);
+        assert!(!eng.retire_native_space_pdb_tree(root));
+        eng.unresolved_pt_detaches.clear_len();
+        intact(&mock);
+        assert!(eng.free_pt_4k.is_empty());
+        assert!(eng.free_pt_8k.is_empty());
+        assert_eq!(eng.native_space_pdbs.as_slice(), &[(11, root)]);
+
+        // A failed unlink write quarantines the link as not parent-cleared and releases
+        // nothing; the retry clears that slot, unlinks the rest and recycles every page.
+        mock.with(|m| {
+            m.fail_write_phys = Some(leaf_slot);
+            m.fail_write_remaining = None;
+        });
+        assert!(!eng.retire_native_space_pdb_tree(root));
+        assert!(eng.free_pt_4k.is_empty());
+        assert!(eng.free_pt_8k.is_empty());
+        assert_eq!(mock.with(|m| m.read64(leaf_slot)), e0);
+        assert_eq!(eng.unresolved_pt_detaches.len(), 1);
+        assert!(!eng.unresolved_pt_detaches.as_slice()[0].parent_cleared);
+        assert_eq!(eng.unresolved_pt_detaches.as_slice()[0].child_phys, (e0 >> 8) << 12);
+        mock.with(|m| m.fail_write_phys = None);
+        assert!(eng.retire_native_space_pdb_tree(root));
+        assert_eq!(mock.with(|m| m.read64(root)), 0);
+        assert_eq!(mock.with(|m| m.read64(leaf_slot)), 0);
+        assert!(eng.unresolved_pt_detaches.is_empty());
+        assert_eq!(eng.free_pt_4k.len(), 3);
+        assert_eq!(eng.free_pt_8k.len(), 1);
+
+        eng.clear_and_free();
+
+        // A root with prepared (uncommitted) map links is refused and keeps its links.
+        let mut eng = v2_native_test_engine(&mock);
+        let root_b = eng.ensure_native_space_pdb(12).unwrap().unwrap();
+        assert_eq!(eng.begin_prepared_v2_tables(root_b, 0x2000_0000, 0x1000), status::OK);
+        assert!(!eng.retire_native_space_pdb_tree(root_b));
+        assert_ne!(mock.with(|m| m.read64(root_b)), 0);
+        eng.finish_prepared_v2_tables(root_b, false);
+        assert!(eng.retire_native_space_pdb_tree(root_b));
+        eng.clear_and_free();
+    }
+
+    #[test]
+    fn maxwell_native_root_release_drops_entry_without_mmu_v2_retirement() {
+        let mock = MockPraminGuard::install();
+        let (cursor, floor, _) = gv100_vram_window(0x4_0000_0000);
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::Maxwell(ChipId::Gm107);
+        eng.vram_floor = floor;
+        eng.vram_cursor = cursor;
+        let reusable = cursor + 0x1000;
+        eng.free_blocks.push(reusable).unwrap();
+        let root = eng.ensure_native_space_pdb(21).unwrap().unwrap();
+        assert_ne!(root, reusable, "Maxwell's 16 KiB root does not come from the 4 KiB reuse list");
+        assert_eq!(eng.free_blocks.as_slice(), &[reusable]);
+        assert_eq!(eng.native_space_pdbs.as_slice(), &[(21, root)]);
+        let cursor_before = eng.vram_cursor;
+        eng.release_cached_native_space_pdb(21);
+        assert!(eng.native_space_pdbs.is_empty());
+        assert_eq!(eng.free_blocks.as_slice(), &[reusable]);
+        assert!(!eng.free_blocks.as_slice().contains(&root));
+        assert_eq!(eng.vram_cursor, cursor_before);
+        eng.release_cached_native_space_pdb(21);
+        eng.clear_and_free();
+    }
+
+    #[test]
+    fn ensure_native_space_pdb_reuses_free_block_and_rolls_back_failures() {
+        let mock = MockPraminGuard::install();
+
+        // A reused block whose zeroing fails goes back to the reuse list.
+        let mut eng = v2_native_test_engine(&mock);
+        let block = eng.vram_cursor;
+        eng.free_blocks.push(block).unwrap();
+        let cursor_before = eng.vram_cursor;
+        mock.with(|m| {
+            m.fail_write_phys = Some(block);
+            m.fail_write_remaining = None;
+        });
+        assert_eq!(eng.ensure_native_space_pdb(11), Err(status::NO_MEMORY));
+        assert_eq!(eng.free_blocks.as_slice(), &[block]);
+        assert_eq!(eng.vram_cursor, cursor_before);
+        assert!(eng.native_space_pdbs.is_empty());
+
+        // A reused block whose bus flush fails also goes back.
+        mock.with(|m| {
+            m.fail_write_phys = None;
+            m.fail_bus_flush_after = Some(m.bus_flushes);
+        });
+        assert_eq!(eng.ensure_native_space_pdb(11), Err(status::NO_MEMORY));
+        assert_eq!(eng.free_blocks.as_slice(), &[block]);
+        assert_eq!(eng.vram_cursor, cursor_before);
+        assert!(eng.native_space_pdbs.is_empty());
+
+        // A fresh root whose bus flush fails rewinds the bump cursor instead.
+        eng.clear_and_free();
+        let mut eng = v2_native_test_engine(&mock);
+        let cursor_fresh = eng.vram_cursor;
+        mock.with(|m| m.fail_bus_flush_after = Some(m.bus_flushes));
+        assert_eq!(eng.ensure_native_space_pdb(12), Err(status::NO_MEMORY));
+        assert_eq!(eng.vram_cursor, cursor_fresh);
+        assert!(eng.free_blocks.is_empty());
+        assert!(eng.native_space_pdbs.is_empty());
+
+        // A failed global-context map retires the (empty) tree and recycles the root page.
+        mock.with(|m| m.fail_bus_flush_after = None);
+        eng.clear_and_free();
+        let mut eng = v2_native_test_engine(&mock);
+        eng.vram_floor = 0x1000_0000;
+        eng.vram_cursor = 0x1000_1000;
+        eng.bundle_cb_phys = 0x40_0000;
+        assert_eq!(eng.ensure_native_space_pdb(13), Err(status::NO_MEMORY));
+        assert!(eng.native_space_pdbs.is_empty());
+        assert_eq!(eng.vram_cursor, 0x1000_0000);
+        assert_eq!(eng.free_blocks.as_slice(), &[0x1000_0000]);
+
+        // When that retirement is unconfirmed the root stays owned in quarantine, never in
+        // the ready cache: a later release confirms and recycles it.
+        eng.clear_and_free();
+        let mut eng = v2_native_test_engine(&mock);
+        eng.vram_floor = 0x1000_0000;
+        eng.vram_cursor = 0x1000_1000;
+        eng.bundle_cb_phys = 0x40_0000;
+        mock.with(|m| m.fail_tlb_flush = true);
+        assert_eq!(eng.ensure_native_space_pdb(14), Err(status::NO_MEMORY));
+        assert!(eng.native_space_pdbs.is_empty());
+        assert_eq!(eng.native_space_pdb_quarantine.as_slice(), &[(14, 0x1000_0000)]);
+        // The quarantined root is still owned (so it cannot be reused while its
+        // retirement is unconfirmed) but is never reported as a ready directory.
+        assert_eq!(eng.native_space_pdb_cached(0, 14), Some(0x1000_0000));
+        assert!(eng.free_blocks.is_empty());
+        mock.with(|m| m.fail_tlb_flush = false);
+        eng.release_cached_native_space_pdb(14);
+        assert!(eng.native_space_pdb_quarantine.is_empty());
+        assert!(eng.native_space_pdbs.is_empty());
+        assert_eq!(eng.native_space_pdb_cached(0, 14), None);
+        assert_eq!(eng.free_blocks.as_slice(), &[0x1000_0000]);
+
+        // Retrying `ensure_native_space_pdb` on a quarantined root never returns the failed
+        // root as ready: while retirement is unconfirmed the retry fails and keeps it in
+        // quarantine; once confirmed the retry retires it, rebuilds the root (with the
+        // global-context mappings) and returns the rebuilt directory.
+        eng.clear_and_free();
+        let mut eng = v2_native_test_engine(&mock);
+        eng.vram_floor = 0x0100_0000;
+        eng.vram_cursor = 0x2000_1000;
+        eng.bundle_cb_phys = 0x40_0000;
+        mock.with(|m| m.fail_tlb_flush = true);
+        assert!(eng.ensure_native_space_pdb(14).is_err());
+        assert_eq!(eng.native_space_pdb_quarantine.as_slice(), &[(14, 0x2000_0000)]);
+        assert_eq!(eng.ensure_native_space_pdb(14), Err(status::NO_MEMORY));
+        assert!(eng.native_space_pdbs.is_empty());
+        assert_eq!(eng.native_space_pdb_quarantine.as_slice(), &[(14, 0x2000_0000)]);
+        mock.with(|m| m.fail_tlb_flush = false);
+        let rebuilt = eng.ensure_native_space_pdb(14).unwrap().unwrap();
+        assert_ne!(rebuilt, 0);
+        assert_eq!(eng.native_space_pdbs.as_slice(), &[(14, rebuilt)]);
+        assert!(eng.native_space_pdb_quarantine.is_empty());
+        assert_eq!(eng.native_space_pdb_cached(0, 14), Some(rebuilt));
+        // The rebuilt root carries the global-context mapping the failed build missed:
+        // check the leaf PTE itself, not only the table chain.
+        let (pde2, pde1, pde0, _, leaf_table) = v2_tree_of(&mock, rebuilt, GOLDEN_BUNDLE_CB_VA);
+        assert_ne!(pde2, 0);
+        assert_ne!(pde1, 0);
+        assert_ne!(pde0, 0);
+        assert_ne!(leaf_table, 0);
+        let leaf_slot = leaf_table + ((GOLDEN_BUNDLE_CB_VA >> 12) & 0x1ff) * 8;
+        let expected_pte = nv_rs_core::uvm::mmu_v2::make_pte_4k(
+            eng.bundle_cb_phys,
+            true,
+            nv_rs_core::uvm::va_space::Protection::ReadWriteAtomic,
+            true,
+        );
+        assert_eq!(mock.with(|m| m.read64(leaf_slot)), expected_pte);
+        eng.clear_and_free();
+
+        // A failed global-context PTE write whose rollback also fails leaves a
+        // `MapRollback` restore for the quarantined root. Retrying while that PTE cannot
+        // be cleared keeps the root quarantined; once MMIO recovers the retry clears the
+        // restore, confirms the invalidation, retires the tree and rebuilds the root.
+        eng.clear_and_free();
+        let mut eng = v2_native_test_engine(&mock);
+        eng.vram_floor = 0x0100_0000;
+        eng.vram_cursor = 0x2000_1000;
+        eng.bundle_cb_phys = 0x40_0000;
+        let pte4k = 0x2000_1000 - 0x6000;
+        let pte_addr = pte4k + ((GOLDEN_BUNDLE_CB_VA >> 12) & 0x1ff) * 8;
+        // Skip the two zeroing dwords of the leaf table; fail the PTE write and its rollback.
+        mock.with(|m| {
+            m.fail_write_phys = Some(pte_addr);
+            m.fail_write_remaining = None;
+            m.skip_fail_write_hits = 2;
+        });
+        assert!(eng.ensure_native_space_pdb(15).is_err());
+        assert!(eng.native_space_pdbs.is_empty());
+        assert_eq!(eng.native_space_pdb_quarantine.as_slice(), &[(15, 0x2000_0000)]);
+        assert_eq!(eng.failed_pte_restores.len(), 1);
+        assert_eq!(eng.failed_pte_restores.as_slice()[0].state, PteRecoveryState::MapRollback);
+        assert_eq!(
+            eng.ensure_native_space_pdb(15),
+            Err(status::NO_MEMORY),
+            "a failed restore that cannot be cleared keeps the root quarantined"
+        );
+        assert_eq!(eng.native_space_pdb_quarantine.as_slice(), &[(15, 0x2000_0000)]);
+        mock.with(|m| {
+            m.fail_write_phys = None;
+            m.skip_fail_write_hits = 0;
+        });
+        let rebuilt = eng.ensure_native_space_pdb(15).unwrap().unwrap();
+        assert!(eng.native_space_pdb_quarantine.is_empty());
+        assert!(eng.failed_pte_restores.is_empty());
+        assert_eq!(eng.native_space_pdbs.as_slice(), &[(15, rebuilt)]);
+        assert_eq!(eng.native_space_pdb_cached(0, 15), Some(rebuilt));
+        let (pde2, pde1, pde0, _, leaf_table) = v2_tree_of(&mock, rebuilt, GOLDEN_BUNDLE_CB_VA);
+        assert_ne!(pde2, 0);
+        assert_ne!(pde1, 0);
+        assert_ne!(pde0, 0);
+        assert_ne!(leaf_table, 0);
+        let leaf_slot = leaf_table + ((GOLDEN_BUNDLE_CB_VA >> 12) & 0x1ff) * 8;
+        let expected_pte = nv_rs_core::uvm::mmu_v2::make_pte_4k(
+            eng.bundle_cb_phys,
+            true,
+            nv_rs_core::uvm::va_space::Protection::ReadWriteAtomic,
+            true,
+        );
+        assert_eq!(mock.with(|m| m.read64(leaf_slot)), expected_pte);
+        eng.clear_and_free();
+    }
+
+    /// A root whose reuse-list slot cannot be reserved stays owned in the ready cache or the
+    /// quarantine instead of being dropped, and a later release retries and recycles it.
+    #[test]
+    fn native_root_release_keeps_ownership_when_free_list_cannot_grow() {
+        let mock = MockPraminGuard::install();
+        let mut eng = v2_native_test_engine(&mock);
+        let root = eng.ensure_native_space_pdb(16).unwrap().unwrap();
+        let va = 0x2000_0000u64;
+        assert_eq!(
+            eng.map_vram_in_pdb_full(root, va, 0x40_0000, 0x1000, 0, false, false, false),
+            status::OK
+        );
+        let (pde2, _, _, leaf_slot, _) = v2_tree_of(&mock, root, va);
+        assert_ne!(mock.with(|m| m.read64(pde2)), 0);
+        // Drop the reserved free-list capacity so the release must grow it, then fail
+        // every allocation: the reservation fails before retirement, so the tree stays
+        // linked, the entry stays in the ready cache and the root is not lost.
+        eng.free_blocks.clear_and_free();
+        {
+            let _oom = crate::kernel_vec::test_oom::FailAfterGuard::fail_after(0);
+            eng.release_cached_native_space_pdb(16);
+        }
+        assert_eq!(eng.native_space_pdbs.as_slice(), &[(16, root)]);
+        assert!(!eng.free_blocks.as_slice().contains(&root));
+        assert_ne!(
+            mock.with(|m| m.read64(root + ((va >> 47) & 0x3) * 8)),
+            0,
+            "a failed free-list reservation must leave the root tree linked"
+        );
+        assert_ne!(mock.with(|m| m.read64(pde2)), 0);
+        assert_ne!(mock.with(|m| m.read64(leaf_slot)), 0);
+        // The retry recycles the root into the reuse list and retires the tree.
+        eng.release_cached_native_space_pdb(16);
+        assert!(eng.native_space_pdbs.is_empty());
+        assert!(eng.free_blocks.as_slice().contains(&root));
+        assert_eq!(mock.with(|m| m.read64(root + ((va >> 47) & 0x3) * 8)), 0);
+        assert_eq!(mock.with(|m| m.read64(leaf_slot)), 0);
+        eng.clear_and_free();
+
+        // Same for a quarantined root: while the free list cannot grow the entry stays in
+        // quarantine, and the next settlement recycles it.
+        let mut eng = v2_native_test_engine(&mock);
+        eng.vram_floor = 0x0100_0000;
+        eng.vram_cursor = 0x2000_1000;
+        eng.bundle_cb_phys = 0x40_0000;
+        mock.with(|m| m.fail_tlb_flush = true);
+        assert!(eng.ensure_native_space_pdb(17).is_err());
+        assert_eq!(eng.native_space_pdb_quarantine.as_slice(), &[(17, 0x2000_0000)]);
+        mock.with(|m| m.fail_tlb_flush = false);
+        eng.free_blocks.clear_and_free();
+        {
+            let _oom = crate::kernel_vec::test_oom::FailAfterGuard::fail_after(0);
+            eng.release_cached_native_space_pdb(17);
+        }
+        assert_eq!(eng.native_space_pdb_quarantine.as_slice(), &[(17, 0x2000_0000)]);
+        assert!(eng.free_blocks.is_empty());
+        eng.release_cached_native_space_pdb(17);
+        assert!(eng.native_space_pdb_quarantine.is_empty());
+        assert!(eng.free_blocks.as_slice().contains(&0x2000_0000));
         eng.clear_and_free();
     }
 
@@ -29481,6 +30655,7 @@ mod tests {
         fn space(&self, _: u32, handle: u32) -> Result<nv_rs_core::rmapi::channel::SpaceInfo, NvStatus> {
             Ok(nv_rs_core::rmapi::channel::SpaceInfo {
                 handle,
+                space_id: 0,
                 space: nv_rs_core::rmapi::vaspace::VaSpace {
                     externally_owned: true,
                     ..nv_rs_core::rmapi::vaspace::VaSpace::DEVICE_DEFAULT

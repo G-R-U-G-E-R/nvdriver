@@ -7837,8 +7837,6 @@ static void kms_dp_refresh_sink_caps_locked(struct nv_rs_kms_device *dev, u32 dp
 
 	kms_dp_sink_make_fake(&slot);
 	if (!dev || !dev->h_client || dpy_id == 0U || !connected) {
-		kms_dp_log_caps(dpy_id, 0U, false, 0U, 0U, false, 0U, 0U, false,
-				KMS_DP_FAKE_LINK_BW, KMS_DP_FAKE_LANES, false);
 		kms_dp_sink_store(dev, dpy_id, &slot, gen);
 		return;
 	}

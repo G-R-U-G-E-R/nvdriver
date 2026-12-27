@@ -1,4 +1,4 @@
-//! The GV100 board-power samples returned by 0x2080a60b.
+//! The physical GPU board-power samples returned by 0x2080a60b.
 
 use crate::le::idx::{put_u32, put_u64, zero};
 use crate::rmapi::status;
@@ -23,6 +23,10 @@ impl PowerLog {
         place: 0,
         used: 0,
     };
+
+    pub fn is_empty(&self) -> bool {
+        self.used == 0
+    }
 
     pub fn clear(&mut self) {
         self.place = 0;

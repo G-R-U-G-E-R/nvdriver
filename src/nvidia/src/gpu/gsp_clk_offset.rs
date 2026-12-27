@@ -51,7 +51,8 @@ const GV100_PROG_MASK: u32 = (1 << GV100_CLOCK_DOMAINS.len()) - 1;
 const GV100_GROUP_TYPE: u8 = 0xff;
 const DOMAIN_PRESENT: u16 = 0x0101;
 
-/// GV100 client clock-domain info (`_nv057515rm`, `0x20809029`).
+/// GV100 client clock-domain info (`_nv057515rm`, `0x20809029`), in the 580 layout, or the 620 one for a block
+/// of the 620 size (`r620_translate::SIZE_620_CLK_CLIENT_DOMAINS_INFO`).
 #[inline(never)]
 pub(crate) fn gv100_clk_domains_info(params: &mut [u8]) -> nv_rs_abi::NvStatus {
     use crate::rmapi::status;
@@ -70,6 +71,12 @@ pub(crate) fn gv100_clk_domains_info(params: &mut [u8]) -> nv_rs_abi::NvStatus {
         // There are no linked client VF points (stock divergence SD-281).
         idx::put_u16(params, start + 24, u16::MAX);
     }
+    // A 620 caller's block (908 B) has its records 4 bytes further on, and the byte at +0x08 says whether the
+    // offsets go through the client controls. 620 has GV100 disabled (`g_hal_archimpl.h:65` of 620.85.02), so there
+    // is no stock answer to follow: it is set because this driver answers `0x2080_9030` on GV100
+    // (`gv100_clk_domains_control`).
+    crate::rmapi::r620_translate::clk_client_domains_info_580_to_620(params);
+    crate::rmapi::r620_translate::clk_client_domains_info_set_client_path(params, true);
     status::OK
 }
 

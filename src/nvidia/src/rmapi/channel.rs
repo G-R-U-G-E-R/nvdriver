@@ -960,6 +960,25 @@ pub trait Engine {
         self.dummy_page(gpu)
     }
 
+    /// Root page directory for one explicitly owned native VA space on a pre-GSP GPU
+    /// (`LiveEngine::ensure_native_space_pdb`): stock keeps one directory per space, so two
+    /// clients of one process cannot collide at the same VA in the shared default root.
+    /// `Ok(None)` means the engine has no per-space native root (use the shared default root);
+    /// `Err` means private-root creation failed and must not fall back to the shared root.
+    fn native_space_pdb(&mut self, _gpu: u32, _space_id: u64) -> Result<Option<u64>, NvStatus> {
+        Ok(None)
+    }
+
+    /// Returns the cached native root page directory of `space_id` without allocating
+    /// one. Default `None` when the engine keeps no per-space native root.
+    fn native_space_pdb_cached(&self, _gpu: u32, _space_id: u64) -> Option<u64> {
+        None
+    }
+
+    /// Releases the cached native root of `space_id` once its last alias and hardware
+    /// reference retired (pre-GSP per-space roots only; default no-op).
+    fn release_native_space_pdb(&mut self, _gpu: u32, _space_id: u64) {}
+
     /// Maps a `0x3e` system-memory allocation (`os_token`, `page_count` 4 KiB pages) at GPU
     /// virtual address `va` in the GPU's RM-managed default VA space and flushes the MMU TLB.
     /// `read_only`: the PTEs get READ_ONLY (MMU v2 bit 6).
@@ -1930,6 +1949,9 @@ pub struct SpaceInfo {
     /// The 0x90f1 object; 0 for the default space of the device.
     pub handle: u32,
     pub space: VaSpace,
+    /// Monotonic `SpaceEntry::space_id` of the space (device `default_space_id` for handle 0),
+    /// used to key a per-space native root PDB.
+    pub space_id: u64,
     pub directory: Option<PageDir>,
 }
 
@@ -3402,7 +3424,20 @@ impl<A: RmAlloc> Table<A> {
         let directory = if let Some(dir) = space.directory {
             dir
         } else if !space.space.externally_owned {
-            let Some(pdb) = engine.default_page_dir(request.gpu) else {
+            let native_pdb = if space.space.native_default_root {
+                match engine.native_space_pdb(request.gpu, space.space_id) {
+                    Ok(pdb) => pdb,
+                    Err(st) => {
+                        cleanup_rm_group(self, engine);
+                        return st;
+                    }
+                }
+            } else {
+                None
+            };
+            // Only an engine without per-space native roots may use the shared default
+            // root; a failed private-root creation was returned above, never substituted.
+            let Some(pdb) = native_pdb.or_else(|| engine.default_page_dir(request.gpu)) else {
                 cleanup_rm_group(self, engine);
                 return status::NOT_SUPPORTED;
             };
@@ -3787,6 +3822,48 @@ impl<A: RmAlloc> Table<A> {
         let shares = &self.shares;
         let group = physical.group;
         let dummy = engine.dummy_page(gpu);
+        // Resolve per-space native roots for other context shares before the closures below
+        // borrow `engine` for `apply`: `space_of` cannot call `engine.native_space_pdb`.
+        let mut native_dirs: DynVec<(u32, PageDir)> = DynVec::new();
+        for share in shares.iter().flatten() {
+            if share.client != physical.client
+                || share.group != group.handle
+                || share.veid == physical.veid
+            {
+                continue;
+            }
+            let Ok(info) = resolver.space(physical.client, share.space) else {
+                continue;
+            };
+            if info.directory.is_some()
+                || !info.space.native_default_root
+                || info.space.externally_owned
+            {
+                continue;
+            }
+            let directory = if share.space == physical.space.handle {
+                physical.directory
+            } else {
+                match engine.native_space_pdb(gpu, info.space_id) {
+                    Ok(Some(pdb)) => PageDir {
+                        address: pdb,
+                        entries: 0,
+                        sysmem: false,
+                    },
+                    Ok(None) => continue,
+                    Err(st) => {
+                        engine.instance_end(gpu, instance, Phase::Directory);
+                        return Err(st);
+                    }
+                }
+            };
+            if !native_dirs.iter().any(|&(veid, _)| veid == share.veid)
+                && !native_dirs.try_push((share.veid, directory))
+            {
+                engine.instance_end(gpu, instance, Phase::Directory);
+                return Err(status::NO_MEMORY);
+            }
+        }
         let mut space_of = |veid: u32| {
             if physical.legacy {
                 return Ok((veid < LEGACY_SUBCONTEXTS).then_some(base));
@@ -3801,7 +3878,7 @@ impl<A: RmAlloc> Table<A> {
             }
             // Another context share of the group, in its own address space. (Not in
             // the executed cases.)
-            let space = shares
+            let Some((share_space, info)) = shares
                 .iter()
                 .flatten()
                 .find(|share| {
@@ -3809,15 +3886,30 @@ impl<A: RmAlloc> Table<A> {
                         && share.group == group.handle
                         && share.veid == veid
                 })
-                .and_then(|share| resolver.space(physical.client, share.space).ok());
-            let Some(SpaceInfo {
-                directory: Some(directory),
-                space,
-                ..
-            }) = space
+                .and_then(|share| {
+                    resolver
+                        .space(physical.client, share.space)
+                        .ok()
+                        .map(|info| (share.space, info))
+                })
             else {
                 return Ok(None);
             };
+            let directory = if let Some(directory) = info.directory {
+                directory
+            } else if info.space.native_default_root && !info.space.externally_owned {
+                if share_space == physical.space.handle {
+                    physical.directory
+                } else if let Some(&(_, directory)) = native_dirs.iter().find(|&&(v, _)| v == veid)
+                {
+                    directory
+                } else {
+                    return Ok(None);
+                }
+            } else {
+                return Ok(None);
+            };
+            let space = info.space;
             let root = (directory.address, directory.sysmem);
             if !roots.contains(&root) && !roots.try_push(root) {
                 return Err(status::NO_MEMORY);

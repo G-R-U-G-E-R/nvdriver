@@ -18,6 +18,7 @@ use nv_rs_core::gpu::{
 
 pub(super) struct Live {
     pub(super) surface: pmu_bar2::SurfaceClaim,
+    pub(super) energy: nv_rs_core::gpu::thermal_power::EnergyAccumulator,
     gpu: u32,
     profile: Sxm2Profile,
     epoch: u32,
@@ -104,8 +105,10 @@ fn compatible() -> bool {
 
 impl Board for PmuIo<'_, '_> {
     fn memory_budget(&mut self, request: u32, mw: u32, celsius: Option<u8>) -> (u32, bool) {
-        let Some(live) = field!(self, rail_live).as_ref() else { return (0, false) };
+        let Some(live) = field!(self, rail_live).as_mut() else { return (0, false) };
         rm::set_live_hbm_celsius(live.gpu, celsius);
+        let now = crate::clock::LinuxClock.monotonic_ns();
+        rm::add_live_energy_mj(live.gpu, live.energy.record(now, Some(mw)));
         let policy = field!(self, memory_power_limit);
         let effective = policy.tick(request, Some(mw), celsius);
         (effective, policy.permits_memory_raise(celsius))
@@ -571,6 +574,7 @@ fn prepare<'a>(
     }
     *field!(io, rail_live) = Some(Live {
         surface: field!(io, space).claim_surface()?,
+        energy: Default::default(),
         gpu,
         profile,
         epoch: rm::hbm_instability_epoch(gpu),
@@ -716,8 +720,10 @@ fn run_checked(
     // SAFETY: process context on the runtime thread. Wait one monitor period.
     unsafe { nv_rs_os_sleep_us(100_000) };
     let history = init_hbm_ecc(field!(io, hbm_ecc));
-    poll_and_publish_ecc(io.registers, history);
+    poll_and_publish_ecc(io.registers, history, true);
+    rm::reset_live_energy_mj(field!(io, rail_live).as_ref()?.gpu);
     let (limit, initial) = rail.arm(field!(io, transport), io, field!(io, volt_rpc_buf))?;
+    poll_and_publish_ecc(io.registers, history, true);
     // RM clients can query the GPU before the first periodic tick.
     publish(io, limit, initial.mw)?;
     let live = field!(io, rail_live).as_mut()?;

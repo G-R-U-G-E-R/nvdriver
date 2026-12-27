@@ -5604,6 +5604,8 @@ fn forward_r620_resized_gsp(
     let mirror_therm_map = g.hwmon_therm_map();
     let mirror_volt_rail = g.primary_hwmon_volt_rail();
     let mirror_pwr_rails = g.hwmon_pwr_rails_for_mirror().copied();
+    // 580 GSP-RM has no byte for it in its `0x2080_9029` answer; 620 GSP-RM sets it per chip.
+    let clk_client_path = g.boot_id().clk_client_vf_offsets();
     let r = g.rm_control_in_scratch(client, object, cmd, target_len, |v580| {
         r620::encode_single_req(cmd, params, v580)?;
         Ok(())
@@ -5635,6 +5637,9 @@ fn forward_r620_resized_gsp(
                 Ok(()) => 0,
                 Err(st) => st,
             };
+            if st == 0 && cmd == r620::CMD_CLK_CLIENT_DOMAINS_GET_INFO {
+                r620::clk_client_domains_info_set_client_path(params, clk_client_path);
+            }
             if st == 0 {
                 if matches!(
                     cmd,
@@ -25349,7 +25354,8 @@ mod tests {
             // Flat parameters (no nested buffer) are forwarded to GSP-RM unchanged.
             assert!(ga10x_route_forwards_flat(cmd, true));
             assert!(!ga10x_route_forwards_flat(cmd, false));
-            // Exactly the declared size passes; a different size is INVALID_ARGUMENT.
+            // Exactly the declared size passes (and the 620 size of GET_INFO, 908 B, which the R620
+            // translation forwards at 904 B); a different size is INVALID_ARGUMENT.
             // 0x2080_d031 has command bits 0xc000 set (GSS-legacy privileged) and needs an
             // administrator; the host stub is non-admin, so only kernel callers pass here.
             let non_admin = if cmd == co::CMD_CLK_DOMAINS_SET_CONTROL {
@@ -25358,8 +25364,14 @@ mod tests {
                 Ok(())
             };
             assert_eq!(validate(cmd, size as usize, false, false, None), non_admin);
+            let r620 = if cmd == co::CMD_CLK_DOMAINS_GET_INFO {
+                Ok(())
+            } else {
+                Err(ST_INVALID_ARGUMENT)
+            };
+            assert_eq!(validate(cmd, size as usize + 4, false, false, None), r620);
             assert_eq!(
-                validate(cmd, size as usize + 4, false, false, None),
+                validate(cmd, size as usize + 8, false, false, None),
                 Err(ST_INVALID_ARGUMENT)
             );
             // Kernel callers (the boot-time offset path has its own clamp) pass the gate.
@@ -27450,6 +27462,193 @@ mod tests {
             );
             assert_eq!(rd(&sent, 16), size as u32);
             assert_eq!(&sent[H..], &want_params[..]);
+        }
+    }
+
+    /// A 620 caller's `0x2080_9029` (908 B) goes to 580 GSP-RM at its 904 B size, and the 580 answer comes back
+    /// with the domain records moved from `+0x08` to `+0x0c` (`r620_translate::clk_client_domains_info_580_to_620`)
+    /// and the client-path byte at `+0x08` set as 620 GSP-RM sets it for the chip (`BootId::clk_client_vf_offsets`):
+    /// `1` on a GA102, `0` on the test GPU's default chip.
+    #[test]
+    fn r620_clock_domain_info_is_forwarded_at_the_580_size_and_widened() {
+        use nv_rs_core::gpu::gsp_rpc::RM_CONTROL_HEADER_BYTES as H;
+        use nv_rs_core::rmapi::channel::NoEngine;
+        use nv_rs_core::rmapi::r620_translate::{
+            SIZE_580_CLK_CLIENT_DOMAINS_INFO as S580, SIZE_620_CLK_CLIENT_DOMAINS_INFO as S620,
+        };
+
+        let owner = 0x777bu64;
+        let cmd = 0x2080_9029u32;
+        let mut answer = std::vec![0u8; S580];
+        for (i, b) in answer.iter_mut().enumerate() {
+            *b = 0x3cu8 ^ (i % 29) as u8;
+        }
+        let reply = gsp_control_reply(cmd, &answer);
+        for (idx, ga102) in [false, true].into_iter().enumerate() {
+            let gpu = 0x0007_0e21u32 + idx as u32;
+            let client = 0xc1e0_0e21u32 + ((idx as u32) << 16);
+            let subdev = 0x2080_0e21u32 + ((idx as u32) << 16);
+            let mut params = std::vec![0u8; S620];
+            let mut top = [0u8; 32];
+            wr(&mut top, 0, client);
+            wr(&mut top, 4, subdev);
+            wr(&mut top, 8, cmd);
+            wr(&mut top, 24, S620 as u32);
+            wr(&mut top, 28, ST_BUSY_RETRY);
+            let mut nested = [0u8; 0];
+            let mut node = Node::new();
+            let (res, sent, client_path) = crate::ga10x_gsp::with_test_rm_replies(
+                &[(fw::function::GSP_RM_CONTROL, &reply)],
+                |gsp| {
+                    let (res, client_path) = ga10x::with_test_control_gpu(gpu, gsp, || {
+                        let g = ga10x::get(gpu).expect("test gpu");
+                        if ga102 {
+                            g.test_set_ga102();
+                        }
+                        let client_path = g.boot_id().clk_client_vf_offsets();
+                        assert!(add(Mirror {
+                            gpu,
+                            owner,
+                            client,
+                            object: client,
+                            ..EMPTY
+                        }));
+                        assert!(add(Mirror {
+                            gpu,
+                            owner,
+                            client,
+                            parent: client,
+                            object: subdev,
+                            class: 0x2080,
+                            ..EMPTY
+                        }));
+                        let r = pre(
+                            &mut node,
+                            &mut NoEngine,
+                            owner,
+                            true,
+                            0x2a,
+                            &mut top,
+                            &mut params,
+                            &mut nested,
+                        );
+                        drop_client(gpu, client);
+                        (r, client_path)
+                    });
+                    (res, gsp.test_cmdq_payload(0, H + S580), client_path)
+                },
+            );
+            assert_eq!(client_path, ga102, "GA102 sets the byte; the default test chip does not");
+            assert_eq!(res, Some(0));
+            assert_eq!(rd(&top, 28), 0);
+            assert_eq!([rd(&sent, 0), rd(&sent, 4), rd(&sent, 8)], [client, subdev, cmd]);
+            assert_eq!(rd(&sent, 16), S580 as u32, "forwarded at the 580 size");
+            assert!(sent[H..].iter().all(|&b| b == 0), "output-only request");
+            assert_eq!(&params[..8], &answer[..8]);
+            assert_eq!(&params[8..12], &[u8::from(ga102), 0, 0, 0]);
+            assert_eq!(&params[12..], &answer[8..]);
+        }
+    }
+
+    /// A 620 caller's clock-domain GET_CONTROL (`0x2080_901b`) and SET_CONTROL (`0x2080_d01c`), 2,108 B, go to 580
+    /// GSP-RM at its 1,980 B size with the records moved from the `0x40` to the `0x3c` stride, and the answer comes
+    /// back widened (`r620_translate::clk_domains_control_copy`): the 620-only record bytes zero for GET, the caller's
+    /// for SET (stock divergence SD-3315).
+    #[test]
+    fn r620_clock_domain_control_is_forwarded_at_the_580_size_both_ways() {
+        use nv_rs_core::gpu::gsp_rpc::RM_CONTROL_HEADER_BYTES as H;
+        use nv_rs_core::rmapi::channel::NoEngine;
+        use nv_rs_core::rmapi::r620_translate::{
+            SIZE_580_CLK_DOMAINS_CONTROL as S580, SIZE_620_CLK_DOMAINS_CONTROL as S620,
+        };
+
+        // SET_CONTROL is privileged (export flags 0x44): the host stub of `nv_rs_os_capable_admin` says no, so the
+        // kernel's own client sends it
+        for (idx, (cmd, owner)) in [(0x2080_901bu32, 0x777cu64), (0x2080_d01c, KERNEL_MODESET_OWNER)]
+            .into_iter()
+            .enumerate()
+        {
+            let gpu = 0x0007_0f21u32 + idx as u32;
+            let client = 0xc1e0_0f21u32 + ((idx as u32) << 16);
+            let subdev = 0x2080_0f21u32 + ((idx as u32) << 16);
+            let mut answer = std::vec![0u8; S580];
+            for (i, b) in answer.iter_mut().enumerate() {
+                *b = 0x5au8 ^ (i % 31) as u8;
+            }
+            let reply = gsp_control_reply(cmd, &answer);
+            let mut params = std::vec![0u8; S620];
+            for (i, b) in params.iter_mut().enumerate() {
+                *b = 0xc3u8 ^ (i % 37) as u8;
+            }
+            if cmd == 0x2080_d01c {
+                // a SET forwards only with the 620-only record bytes zero (SD-3315)
+                for rec in 0..32 {
+                    params[0x3c + rec * 0x40 + 0x3c..][..4].fill(0);
+                }
+            }
+            let request = params.clone();
+            let mut top = [0u8; 32];
+            wr(&mut top, 0, client);
+            wr(&mut top, 4, subdev);
+            wr(&mut top, 8, cmd);
+            wr(&mut top, 24, S620 as u32);
+            wr(&mut top, 28, ST_BUSY_RETRY);
+            let mut nested = [0u8; 0];
+            let mut node = Node::new();
+            let (res, sent) = crate::ga10x_gsp::with_test_rm_replies(
+                &[(fw::function::GSP_RM_CONTROL, &reply)],
+                |gsp| {
+                    let res = ga10x::with_test_control_gpu(gpu, gsp, || {
+                        assert!(add(Mirror {
+                            gpu,
+                            owner,
+                            client,
+                            object: client,
+                            ..EMPTY
+                        }));
+                        assert!(add(Mirror {
+                            gpu,
+                            owner,
+                            client,
+                            parent: client,
+                            object: subdev,
+                            class: 0x2080,
+                            ..EMPTY
+                        }));
+                        let r = pre(
+                            &mut node,
+                            &mut NoEngine,
+                            owner,
+                            true,
+                            0x2a,
+                            &mut top,
+                            &mut params,
+                            &mut nested,
+                        );
+                        drop_client(gpu, client);
+                        r
+                    });
+                    (res, gsp.test_cmdq_payload(0, H + S580))
+                },
+            );
+            assert_eq!(res, Some(0), "{cmd:#x}");
+            assert_eq!(rd(&top, 28), 0);
+            assert_eq!([rd(&sent, 0), rd(&sent, 4), rd(&sent, 8)], [client, subdev, cmd]);
+            assert_eq!(rd(&sent, 16), S580 as u32, "forwarded at the 580 size");
+            let body = &sent[H..];
+            assert_eq!(&body[..0x3c], &request[..0x3c], "header, domain mask at +0x04");
+            for rec in 0..32 {
+                let (at580, at620) = (0x3c + rec * 0x3c, 0x3c + rec * 0x40);
+                assert_eq!(&body[at580..][..0x3c], &request[at620..][..0x3c], "sent record {rec}");
+                assert_eq!(&params[at620..][..0x3c], &answer[at580..][..0x3c], "answered record {rec}");
+                let tail = &params[at620 + 0x3c..at620 + 0x40];
+                if cmd == 0x2080_901b {
+                    assert_eq!(tail, &[0; 4]);
+                } else {
+                    assert_eq!(tail, &request[at620 + 0x3c..at620 + 0x40]);
+                }
+            }
+            assert_eq!(&params[..0x3c], &answer[..0x3c]);
         }
     }
 

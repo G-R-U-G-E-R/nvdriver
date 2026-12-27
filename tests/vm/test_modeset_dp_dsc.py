@@ -37,7 +37,11 @@ typedef int64_t s64;
 #define NV_RS_KMS_MAX_HEADS 4U
 #define NV_KMS_H_DISP_COMMON 0x00000073U
 #define NV_KMS_H_NVDISPLAY   0x0000c770U
-static void pr_info(const char *fmt, ...) { (void)fmt; }
+static unsigned int dpcd_caps_logs;
+static void pr_info(const char *fmt, ...) {
+    if (strstr(fmt, "DPCD caps:"))
+        dpcd_caps_logs++;
+}
 static void pr_warn(const char *fmt, ...) { (void)fmt; }
 #define pr_warn_ratelimited pr_info
 #define msleep(ms) (sleep_calls++, last_sleep_ms = (ms))
@@ -998,6 +1002,19 @@ int c_test_main(void) {
     assert(log_ev[7].cmd == NV0073_CMD_DP_AUXCH_CTRL && log_ev[7].arg0 == 0x08U &&
            log_ev[7].arg1 == 0x120U && log_ev[7].arg3 == 0U);
 
+    /* Refreshing disconnected ports installs fake caps without probing or logging. */
+    reset_mock();
+    reset_dev_masks(&dev);
+    dpcd_caps_logs = 0;
+    for (u32 repeat = 0; repeat < 2; repeat++) {
+        for (u32 bit = 12; bit <= 13; bit++) {
+            u32 id = 1U << bit;
+            u32 gen = kms_dp_sink_begin_obs(&dev, id);
+            kms_dp_refresh_sink_caps_gsp(&dev, id, false, gen);
+            assert(dev.dp_sink[bit].state == KMS_DP_SINK_FAKE);
+        }
+    }
+    assert(log_n == 0U && dpcd_caps_logs == 0U);
     /* 8e. Failed DPCD 0x0000E at refresh installs fake DPCD. The AUX hard fail
      * queries GET_CONNECT_STATE. Training then uses the fake HBR3 ceiling, not
      * the unread base HBR2 bytes. */
@@ -1015,6 +1032,7 @@ int c_test_main(void) {
         kms_dp_refresh_sink_caps_gsp(&dev, 0x2000U, true, gen);
     }
     assert(dev.dp_sink[13].state == KMS_DP_SINK_FAKE);
+    assert(dpcd_caps_logs == 1U);
     assert(log_n == 2U && log_ev[0].arg1 == 0x0eU);
     assert(log_ev[1].cmd == NV0073_CMD_SYSTEM_GET_CONNECT_STATE);
     reset_mock();

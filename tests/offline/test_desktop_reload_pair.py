@@ -88,7 +88,7 @@ class ModuleRunsFileTests(unittest.TestCase):
                       f"nv_rs_module_runs_file {module} {work / 'file.ko'} {work / 'sys'}\n")
             return subprocess.run(["bash", "-c", script], env={"PATH": "/usr/bin:/bin",
                                   "NV_RS_SYS_MODULE": str(work / "absent")},
-                                  capture_output=True, text=True, timeout=10).returncode
+                                  capture_output=True, text=True, check=False, timeout=10).returncode
 
     def test_the_same_build_runs(self):
         self.assertEqual(self.runs("nvidia_rs_modeset", "sha1"), 0)
@@ -128,7 +128,7 @@ class PublishPairTests(unittest.TestCase):
             script = (f"source {ROOT / 'tools/desktop_release.sh'}\n{refuse}{check}{link}"
                       f"rc=0; nv_rs_publish_pair {first} {second} 0644 {'pairs' if pairs else ''} || rc=$?; echo $rc\n")
             result = subprocess.run(["bash", "-c", script], env={"PATH": "/usr/bin:/bin"},
-                                    capture_output=True, text=True, timeout=10)
+                                    capture_output=True, text=True, check=False, timeout=10)
             self.assertEqual(result.returncode, 0, result.stderr)
             files = {p.name: p.read_bytes() for p in work.iterdir()}
             return int(result.stdout.split()[-1]), files
@@ -336,7 +336,9 @@ class RestoreBridgeTests(unittest.TestCase):
                 f'insmod() {{\n    echo "insmod $*"\n    case "$1" in\n{refused_cases}    esac\n}}\n'
                 f"{restore_fn}\nrc=0; restore_module nvidia_rs_modeset_bridge || rc=$?\necho rc=$rc\n"
             )
-            result = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=10, cwd=work)
+            result = subprocess.run(
+                ["bash", "-c", script], capture_output=True, text=True, check=False, timeout=10, cwd=work
+            )
             self.assertEqual(result.returncode, 0, result.stderr)
             self.running_copy = running.read_bytes() if running.exists() else None
             self.assertFalse(Path(f"{running}.new").exists())

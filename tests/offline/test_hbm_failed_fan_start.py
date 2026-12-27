@@ -71,7 +71,7 @@ class HbmFailedFanStartTests(unittest.TestCase):
         hold = runtime.index("let mut hold =")
         gate = runtime.index("if ce_ready {", hold)
         self.assertLess(gate, runtime.index("crate::bar1_bringup::run_runtime_hold(", hold))
-        for marker in ("if !sxm2::run(", "hold(io, &mut on_tick, hbm_verified, runtime_result)"):
+        for marker in ("if !sxm2::run(", "hold(io, &mut tick, hbm_verified, runtime_result, Some(tick_aux))"):
             with self.subTest(owner=marker):
                 start = runtime.index(marker, gate)
                 indent = runtime[runtime.rindex("\n", 0, start):start]
@@ -82,9 +82,9 @@ class HbmFailedFanStartTests(unittest.TestCase):
         check = runtime.index("let ce_ready = runtime_prepare_ce_and_video(")
         self.assertIn("hbm_verified,", runtime[check:gate])
         self.assertLess(runtime.index("let hbm_verified = tick_aux.hbm_session.is_clock_verified("),
-                        runtime.index("hold(io, &mut on_tick, hbm_verified,"))
+                         runtime.index("hold(io, &mut tick, hbm_verified,"))
         self.assertLess(runtime.index("let verified = sxm2::ready_for_clients(io);"),
-                        runtime.index("hold(io, tick, verified,"))
+                         runtime.index("hold(io, &mut |regs, _| tick(regs), verified,"))
         self.assertIn("&& io.registers.retained_gv100_hbm().is_none();", runtime)
         self.assertIn("let precharged = goes_on && io.registers.device_id().is_ok_and(|id| runtime_hbm_precharge(io, id));", BRINGUP_RS.read_text(encoding="utf-8"))
 
