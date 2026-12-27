@@ -7,7 +7,7 @@ import tempfile
 import unittest
 
 from desktop_profile_sandbox import profile_registry_binds
-from test_uninstall_unbind_order import sandbox_works
+from test_uninstall_unbind_order import sandbox_empty_dir_args, sandbox_works
 
 ROOT = Path(__file__).resolve().parents[2]
 RELEASE = "615.71.09"
@@ -31,8 +31,9 @@ modinfo() {
 }
 '''
 # The bridge/core pair check reads real modules (tests/offline/test_check_module_pair.py, test_desktop_reload_pair.py);
-# the empty files here pass it.
-PAIR_PASSES = "python3() { return 0; }\n"
+# the empty files here pass it. Only that check is stubbed: the release check still reads the profile registry
+# (driver_profile.py, tools/desktop_release.sh), and a stub that answered it too would leave no release supported.
+PAIR_PASSES = 'python3() { case "$*" in *check_module_pair.py*) return 0 ;; esac; command python3 "$@"; }\n'
 
 
 def stage1(arguments):
@@ -68,7 +69,7 @@ def run_reload(published_arguments, bridge=b"", core=b"", tools=(), hooks=HOOKS 
              "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64",
              "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--tmpfs", "/run",
              "--ro-bind-try", "/etc/alternatives", "/etc/alternatives",
-             "--tmpfs", "/usr/local/sbin",
+             *sandbox_empty_dir_args(("/usr/local/sbin",)),
              "--dir", "/run/systemd/system",
              "--bind", tmp, "/work", *profile_registry_binds(), "--bind", str(work / "boot"), "/boot",
              "--ro-bind", str(work / "lockdown"), "/sys/kernel/security/lockdown",

@@ -83,13 +83,13 @@ pub struct Message {
     pub completion: Completion,
 }
 fn put16(bytes: &mut [u8], at: usize, value: u32) {
-    bytes[at..at + 2].copy_from_slice(&(value as u16).to_le_bytes());
+    crate::le::idx::put_u16(bytes, at, value as u16);
 }
 fn put32(bytes: &mut [u8], at: usize, value: u32) {
-    bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
+    crate::le::idx::put_u32(bytes, at, value);
 }
 fn put64(bytes: &mut [u8], at: usize, value: u64) {
-    bytes[at..at + 8].copy_from_slice(&value.to_le_bytes());
+    crate::le::idx::put_u64(bytes, at, value);
 }
 pub fn group_message(identity: Identity, operation: u8) -> Message {
     let mut bytes = [0; 120];

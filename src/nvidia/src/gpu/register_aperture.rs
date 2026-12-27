@@ -74,9 +74,9 @@ impl Aperture {
             (0x60, gpu.get()),
             (0x70, mapping.get()),
         ] {
-            object.bytes[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+            crate::le::idx::put_u64(&mut object.bytes, offset, value);
         }
-        object.bytes[0x80..0x84].copy_from_slice(&length.get().to_le_bytes());
+        crate::le::idx::put_u32(&mut object.bytes, 0x80, length.get());
         Ok(object)
     }
     pub fn logical_base(&self) -> NonZeroU64 {

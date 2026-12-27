@@ -188,11 +188,51 @@ pub fn write_rm_args(out: &mut [u8], a: &RmArgs) -> Result<()> {
     wr32(out, at(l.gpu_instance), a.gpu_instance)
 }
 
+/// Turns the arguments [`write_rm_args`] wrote for a normal boot into those of a resume
+/// (`kgspPopulateGspRmInitArgs_IMPL` with `pGspInitArgs`): only the PM-transition flag, not where the stack is, and
+/// `old_level` and `flags` in `srInitArguments`.
+pub fn set_resume_args(rm_args: &mut [u8], old_level: u32, flags: u32) -> Result<()> {
+    wr64(rm_args, rm_args::flags(), rm_args::flag_in_pm_transition())?;
+    wr32(rm_args, rm_args::sr_init(), old_level)?;
+    wr32(rm_args, rm_args::sr_init() + 4, flags)
+}
+
 #[cfg(test)]
 mod tests {
     extern crate std;
     use super::*;
     use crate::gpu::ga10x_gsp::{rd32, rd64};
+
+    #[test]
+    fn resume_args_change_only_the_flags_and_the_sr_arguments() {
+        let mut page = [0u8; 256];
+        let args = RmArgs {
+            shared_mem_pa: 0x1234_5000,
+            pte_count: 129,
+            page_table_bytes: 0x1000,
+            command_queue_bytes: 0x4_0000,
+            stack_in_dmem: true,
+            gpu_instance: 3,
+        };
+        write_rm_args(&mut page, &args).unwrap();
+        let boot = page;
+        set_resume_args(&mut page, 3, 1 << 3).unwrap();
+        assert_eq!(
+            rd64(&page, rm_args::flags()).unwrap(),
+            rm_args::flag_in_pm_transition(),
+            "the stack's place is GSP-RM's to restore"
+        );
+        let sr = rm_args::sr_init();
+        assert_eq!(
+            (rd32(&page, sr).unwrap(), rd32(&page, sr + 4).unwrap()),
+            (3, 8)
+        );
+        for (at, (new, old)) in page.iter().zip(&boot).enumerate() {
+            let changed = (rm_args::flags()..rm_args::flags() + 8).contains(&at)
+                || (sr..sr + 8).contains(&at);
+            assert!(changed || new == old, "byte {at:#x}");
+        }
+    }
 
     #[test]
     fn default_queue_page_table_matches_get_msg_queue_params() {
@@ -615,10 +655,6 @@ mod tests {
         assert!(!pairs.iter().any(|(n, _)| n == b"RMElcg\0"));
     }
 
-    mod static_vectors {
-        include!("../profile/v615_71_09/vectors/static_info.rs");
-    }
-
     /// The value the reference harness printed for `name`, from the Rust decoder's result.
     fn field(o: &StaticInfo, name: &str) -> std::string::String {
         use std::format;
@@ -733,16 +769,36 @@ mod tests {
 
     #[test]
     fn static_info_matches_reference_key_handler() {
+        /// Every profile's `vectors/static_info.rs`, with the profile it was recorded from.
+        macro_rules! static_info_vectors {
+            ($($m:ident),*) => {
+                $(mod $m {
+                    include!(concat!("../profile/", stringify!($m), "/vectors/static_info.rs"));
+                })*
+                // (case, NVKV words, NV_STATUS, fields): each file's `Case`
+                #[allow(clippy::type_complexity)]
+                const STATIC_INFO_PROFILES: &[(
+                    &crate::profile::DriverProfile,
+                    &[(&str, &[u64], u32, &[(&str, &str)])],
+                )] = &[$((&crate::profile::$m::PROFILE, $m::CASES)),*];
+            };
+        }
+        crate::profile::with_profiles!(static_info_vectors);
         let mut o = std::boxed::Box::new(StaticInfo::ZERO);
-        for &(case, words, status, fields) in static_vectors::CASES {
-            let kv: std::vec::Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-            let r = decode_static_info(&kv, words.len() as u64, &mut o);
-            let got_status = r.err().map_or(0, |e| e.nv_status());
-            assert_eq!(got_status, status, "{case}: status");
-            for &(name, value) in fields {
-                assert_eq!(field(&o, name), value, "{case}: {name}");
+        for &(profile, cases) in STATIC_INFO_PROFILES {
+            crate::profile::set_thread_override(Some(Some(profile)));
+            let v = profile.version;
+            for &(case, words, status, fields) in cases {
+                let kv: std::vec::Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+                let r = decode_static_info(&kv, words.len() as u64, &mut o);
+                let got_status = r.err().map_or(0, |e| e.nv_status());
+                assert_eq!(got_status, status, "{v} {case}: status");
+                for &(name, value) in fields {
+                    assert_eq!(field(&o, name), value, "{v} {case}: {name}");
+                }
             }
         }
+        crate::profile::set_thread_override(None);
     }
 }
 
@@ -1547,26 +1603,29 @@ fn string_copy(dest: &mut [u8], src: &[u8]) {
 
 /// `gpuGetRmEngineTypeCapsFromGMCEngineIdMasks_IMPL`: mask `i` covers NVGMC engine type `start + i`, bit `j` its
 /// instance `j`; mapped RM engine types other than NULL set their caps bit.
-fn engine_caps_from_gmc_masks(caps: &mut [u32; 3], masks: &[u8], start: u64) {
+fn engine_caps_from_gmc_mask(caps: &mut [u32; 3], mask: u64, engine_type: u32) {
     let gmc_to_rm = crate::profile::keys().gmc_to_rm;
-    for (i, chunk) in masks.as_chunks::<8>().0.iter().enumerate() {
-        let mask = u64::from_le_bytes(*chunk);
-        let engine_type = (start + i as u64) as u32;
-        for j in 0..64u32 {
-            if mask & (1u64 << j) == 0 {
-                continue;
-            }
-            let id = (engine_type & 0xffff) | ((j & 0xffff) << 16);
-            if let Some(&(_, rm)) = gmc_to_rm.iter().find(|&&(gmc, _)| gmc == id) {
-                // every mapped type is below RM_ENGINE_TYPE_LAST, which fits the 3 words (tools/gmc_keys.py
-                // refuses a release where it does not); `get_mut` keeps a bad profile from becoming an oops
-                if rm != 0 {
-                    if let Some(word) = caps.get_mut((rm / 32) as usize) {
-                        *word |= 1 << (rm % 32);
-                    }
+    for j in 0..64u32 {
+        if mask & (1u64 << j) == 0 {
+            continue;
+        }
+        let id = (engine_type & 0xffff) | ((j & 0xffff) << 16);
+        if let Some(&(_, rm)) = gmc_to_rm.iter().find(|&&(gmc, _)| gmc == id) {
+            // every mapped type is below RM_ENGINE_TYPE_LAST, which fits the 3 words (tools/gmc_keys.py
+            // refuses a release where it does not); `get_mut` keeps a bad profile from becoming an oops
+            if rm != 0 {
+                if let Some(word) = caps.get_mut((rm / 32) as usize) {
+                    *word |= 1 << (rm % 32);
                 }
             }
         }
+    }
+}
+
+fn engine_caps_from_gmc_masks(caps: &mut [u32; 3], masks: &[u8], start: u64) {
+    for (i, chunk) in masks.as_chunks::<8>().0.iter().enumerate() {
+        let mask = crate::le::idx::u64(chunk, 0);
+        engine_caps_from_gmc_mask(caps, mask, (start + i as u64) as u32);
     }
 }
 
@@ -1587,12 +1646,10 @@ pub fn decode_static_info(
             (Value::U32(v), false) if it.index < max_index => Some(u64::from(v)),
             (Value::U64(v), true) if it.index < max_index => Some(v),
             (Value::Array32(b), false) if b.len() == 4 && it.index < max_index => {
-                Some(u64::from(u32::from_le_bytes([b[0], b[1], b[2], b[3]])))
+                Some(u64::from(crate::le::idx::u32(b, 0)))
             }
             (Value::Array64(b), true) if b.len() == 8 && it.index < max_index => {
-                let mut w = [0u8; 8];
-                crate::gpu::ga10x_gsp::copy(&mut w, b);
-                Some(u64::from_le_bytes(w))
+                Some(crate::le::idx::u64(b, 0))
             }
             _ => None,
         }
@@ -1642,7 +1699,7 @@ pub fn decode_static_info(
             k if k == sc.ecid_info => match it.value {
                 Value::Array64(b) if it.index == 0 && b.len() <= 16 => {
                     for (i, c) in b.as_chunks::<8>().0.iter().enumerate() {
-                        o.ecid[i] = u64::from_le_bytes(*c);
+                        o.ecid[i] = crate::le::idx::u64(c, 0);
                     }
                     true
                 }
@@ -1693,7 +1750,7 @@ pub fn decode_static_info(
             }
             k if k == sc.engine_mask => match it.value {
                 Value::U64(v) => {
-                    engine_caps_from_gmc_masks(&mut o.engine_caps, &v.to_le_bytes(), it.index);
+                    engine_caps_from_gmc_mask(&mut o.engine_caps, v, it.index as u32);
                     true
                 }
                 Value::Array64(b) => {
@@ -1932,14 +1989,15 @@ pub fn classify_status_record(
     use crate::gpu::gsp_rpc::{
         GmcApiHeader, GMCAPI_HEADER_BYTES, NVDM_TYPE_GMCAPI, NVDM_TYPE_RM_RPC,
     };
-    let le32 =
-        |o: usize| u32::from_le_bytes([payload[o], payload[o + 1], payload[o + 2], payload[o + 3]]);
     if nvdm_type == NVDM_TYPE_RM_RPC {
         // rpc_message_header_v: function at 12, sequence at 24; a record too short to hold them is no RPC
         if payload.len() < 28 {
             return StatusRecord::Ignored;
         }
-        let (function, sequence) = (le32(12), le32(24));
+        let (function, sequence) = (
+            crate::le::idx::u32(payload, 12),
+            crate::le::idx::u32(payload, 24),
+        );
         if function == expected_func && sequence == expected_sequence {
             return StatusRecord::Awaited;
         }
@@ -2060,20 +2118,18 @@ impl HsBinaryParams {
         if b.len() < hs_params::bytes() {
             return None;
         }
-        let r32 = |o: usize| u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]);
-        let r64 = |o: usize| u64::from(r32(o)) | (u64::from(r32(o + 4)) << 32);
         Some(Self {
-            imem_phys_addr: r64(hs_params::imem_phys_addr()),
-            dmem_phys_addr: r64(hs_params::dmem_phys_addr()),
-            ucode_imem_va: r32(hs_params::ucode_imem_va()),
-            ucode_imem_pa: r32(hs_params::ucode_imem_pa()),
-            ucode_imem_size: r32(hs_params::ucode_imem_size()),
-            ucode_dmem_va: r32(hs_params::ucode_dmem_va()),
-            ucode_dmem_pa: r32(hs_params::ucode_dmem_pa()),
-            ucode_dmem_size: r32(hs_params::ucode_dmem_size()),
-            hs_sig_dmem_addr: r32(hs_params::hs_sig_dmem_addr()),
-            engine_id_mask: r32(hs_params::engine_id_mask()),
-            ucode_id: r32(hs_params::ucode_id()),
+            imem_phys_addr: crate::le::idx::u64(b, hs_params::imem_phys_addr()),
+            dmem_phys_addr: crate::le::idx::u64(b, hs_params::dmem_phys_addr()),
+            ucode_imem_va: crate::le::idx::u32(b, hs_params::ucode_imem_va()),
+            ucode_imem_pa: crate::le::idx::u32(b, hs_params::ucode_imem_pa()),
+            ucode_imem_size: crate::le::idx::u32(b, hs_params::ucode_imem_size()),
+            ucode_dmem_va: crate::le::idx::u32(b, hs_params::ucode_dmem_va()),
+            ucode_dmem_pa: crate::le::idx::u32(b, hs_params::ucode_dmem_pa()),
+            ucode_dmem_size: crate::le::idx::u32(b, hs_params::ucode_dmem_size()),
+            hs_sig_dmem_addr: crate::le::idx::u32(b, hs_params::hs_sig_dmem_addr()),
+            engine_id_mask: crate::le::idx::u32(b, hs_params::engine_id_mask()),
+            ucode_id: crate::le::idx::u32(b, hs_params::ucode_id()),
         })
     }
 }

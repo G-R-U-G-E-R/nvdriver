@@ -136,9 +136,7 @@ pub fn write_ring_pages(
         let chunk = rem.len().min(MSG_PAGE_BYTES);
         idx::copy(&mut ring[base..base + chunk], &rem[..chunk]);
         if chunk < MSG_PAGE_BYTES {
-            for b in &mut ring[base + chunk..base + MSG_PAGE_BYTES] {
-                *b = core::hint::black_box(0);
-            }
+            idx::zero(&mut ring[base + chunk..base + MSG_PAGE_BYTES]);
         }
         rem = &rem[chunk..];
         page = (page + 1) % ring_pages;
@@ -1045,7 +1043,7 @@ pub fn write_boot_payloads(
 
     sink.write(GspPayloadBuffer::Radix3Data, 0, fwimage)?;
     let tail = sizes.radix3_total_bytes - layout.data_offset() - sizes.fwimage_bytes;
-    zero_words(&mut scratch[..0x1000]);
+    idx::zero(&mut scratch[..0x1000]);
     if tail != 0 {
         sink.write(
             GspPayloadBuffer::Radix3Data,
@@ -1075,17 +1073,6 @@ pub fn write_boot_payloads(
     }
 
     Ok(sizes)
-}
-
-/// Zeroes a page with 64-bit stores; `fill` would lower to a `memset` call that the
-/// kernel-module codegen gate rejects.
-fn zero_words(buf: &mut [u8]) {
-    // `black_box` stops the compiler folding this loop into a `memset` call, which the
-    // kernel-module codegen gate rejects.
-    let (words, _) = buf.as_chunks_mut::<8>();
-    for word in words {
-        *word = core::hint::black_box(0u64).to_le_bytes();
-    }
 }
 
 const fn align_up(value: u64, align: u64) -> u64 {
@@ -1326,13 +1313,13 @@ pub fn execute_gsp_boot_with_abi<H: SequencerHost>(
     // 2. Enqueue initial boot RPCs before GSP-RM completes early init:
     //    populate real `GspSystemInfo` (gpuPhysAddr, fbSize, chipId, bus/dev) instead of zeros.
     let mut sys_info = [0u8; 64];
-    sys_info[0..8].copy_from_slice(&cfg.fb_size.to_le_bytes());
-    sys_info[8..12].copy_from_slice(&cfg.boot_id.chip_id.to_le_bytes());
-    sys_info[12..16].copy_from_slice(&cfg.boot_id.architecture.to_le_bytes());
-    sys_info[16..20].copy_from_slice(&cfg.boot_id.implementation.to_le_bytes());
-    sys_info[20..24].copy_from_slice(&u32::from(cfg.confidential_compute).to_le_bytes());
-    sys_info[24..32].copy_from_slice(&cfg.wpr_meta_dma.to_le_bytes());
-    sys_info[32..40].copy_from_slice(&cfg.radix3_elf_dma.to_le_bytes());
+    crate::le::idx::put_u64(&mut sys_info, 0, cfg.fb_size);
+    crate::le::idx::put_u32(&mut sys_info, 8, cfg.boot_id.chip_id);
+    crate::le::idx::put_u32(&mut sys_info, 12, cfg.boot_id.architecture);
+    crate::le::idx::put_u32(&mut sys_info, 16, cfg.boot_id.implementation);
+    crate::le::idx::put_u32(&mut sys_info, 20, u32::from(cfg.confidential_compute));
+    crate::le::idx::put_u64(&mut sys_info, 24, cfg.wpr_meta_dma);
+    crate::le::idx::put_u64(&mut sys_info, 32, cfg.radix3_elf_dma);
     send_boot_rpc(
         host,
         &mut indices,
@@ -1444,7 +1431,7 @@ impl GspContinuationAssembler {
         if self.written + take > out.len() {
             return Err(NvStatus(0x02)); // NV_ERR_BUFFER_TOO_SMALL
         }
-        out[self.written..self.written + take].copy_from_slice(&chunk[..take]);
+        crate::le::idx::copy(&mut out[self.written..self.written + take], &chunk[..take]);
         self.written += take;
         self.chunks += 1;
         Ok(self.written >= self.expected_len)

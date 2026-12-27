@@ -237,7 +237,7 @@ impl<R: RegistryOwner, const N: usize> ResourceBackend for Devices<R, N> {
             let device = self.entries[parent_slot].as_ref().ok_or(INVALID_STATE)?;
             let instance = match params.len() {
                 0 => 0,
-                4 => u32::from_le_bytes(params.try_into().unwrap()),
+                4 => nv_rs_core::le::idx::u32(params, 0),
                 _ => return Err(NvStatus::INVALID_ARGUMENT),
             };
             if instance >= 8 {
@@ -363,7 +363,7 @@ impl<R: RegistryOwner, const N: usize> ResourceBackend for Devices<R, N> {
                 Ok(s) => s,
                 Err(e) => return e,
             };
-            params.copy_from_slice(&snapshot.gpu_mask.count_ones().to_le_bytes());
+            nv_rs_core::le::idx::put_u32(params, 0, snapshot.gpu_mask.count_ones());
             return NvStatus::OK;
         }
         NvStatus::NOT_SUPPORTED

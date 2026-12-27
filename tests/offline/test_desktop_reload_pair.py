@@ -15,12 +15,13 @@ from test_uninstall_unbind_order import sandbox_works
 
 ROOT = Path(__file__).resolve().parents[2]
 PAIR_TOOLS = ("check_module_pair.py", "check_modeset_symbol_conformance.py", "bridge_modversions.py", "stock_abi.py")
+SUBPROCESS_TIMEOUT = 30
 
 
 def assemble(source):
     with tempfile.TemporaryDirectory() as tmp:
         (Path(tmp) / "m.s").write_text(source)
-        subprocess.run(["as", "-o", f"{tmp}/m.o", f"{tmp}/m.s"], check=True)
+        subprocess.run(["as", "-o", f"{tmp}/m.o", f"{tmp}/m.s"], check=True, timeout=SUBPROCESS_TIMEOUT)
         return (Path(tmp) / "m.o").read_bytes()
 
 
@@ -63,19 +64,31 @@ class ModuleRunsFileTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)
             (work / "a.s").write_text(".text\nentry:\nret\n")
-            subprocess.run(["as", "-o", work / "a.o", work / "a.s"], check=True)
+            subprocess.run(["as", "-o", work / "a.o", work / "a.s"], check=True, timeout=SUBPROCESS_TIMEOUT)
             for name, build_id in (("loaded.ko", loaded_build_id), ("file.ko", ko_build_id)):
                 flags = [f"--build-id={build_id}"] if build_id else []
-                subprocess.run(["ld", "-r", *flags, "-o", work / name, work / "a.o"], check=True)
+                subprocess.run(
+                    ["ld", "-r", *flags, "-o", work / name, work / "a.o"],
+                    check=True,
+                    timeout=SUBPROCESS_TIMEOUT,
+                )
             notes = work / "sys/nvidia_rs_modeset/notes"
             notes.mkdir(parents=True)
-            subprocess.run(["objcopy", f"--dump-section=.note.gnu.build-id={notes / '.note.gnu.build-id'}",
-                            work / "loaded.ko", work / "scratch.o"], check=True)
+            subprocess.run(
+                [
+                    "objcopy",
+                    f"--dump-section=.note.gnu.build-id={notes / '.note.gnu.build-id'}",
+                    work / "loaded.ko",
+                    work / "scratch.o",
+                ],
+                check=True,
+                timeout=SUBPROCESS_TIMEOUT,
+            )
             script = (f"source {ROOT / 'tools/desktop_release.sh'}\n"
                       f"nv_rs_module_runs_file {module} {work / 'file.ko'} {work / 'sys'}\n")
             return subprocess.run(["bash", "-c", script], env={"PATH": "/usr/bin:/bin",
                                   "NV_RS_SYS_MODULE": str(work / "absent")},
-                                  capture_output=True, text=True, timeout=10).returncode
+                                  capture_output=True, text=True, check=False, timeout=10).returncode
 
     def test_the_same_build_runs(self):
         self.assertEqual(self.runs("nvidia_rs_modeset", "sha1"), 0)
@@ -115,7 +128,7 @@ class PublishPairTests(unittest.TestCase):
             script = (f"source {ROOT / 'tools/desktop_release.sh'}\n{refuse}{check}{link}"
                       f"rc=0; nv_rs_publish_pair {first} {second} 0644 {'pairs' if pairs else ''} || rc=$?; echo $rc\n")
             result = subprocess.run(["bash", "-c", script], env={"PATH": "/usr/bin:/bin"},
-                                    capture_output=True, text=True, timeout=10)
+                                    capture_output=True, text=True, check=False, timeout=10)
             self.assertEqual(result.returncode, 0, result.stderr)
             files = {p.name: p.read_bytes() for p in work.iterdir()}
             return int(result.stdout.split()[-1]), files
@@ -266,7 +279,7 @@ class PublishPairTests(unittest.TestCase):
         restore = source[source.index("restore_module() {"):]
         restore = restore[:restore.index("        nvidia_modeset)")]
         self.assertIn('cp -- "${OLD_BRIDGE_KO}" "${NV_RS_RUNNING_BRIDGE}.new"', restore)
-        start = source[source.index("NV_RS_RUNNING_BRIDGE=/run/"):source.index("# That copy is only a recovery")]
+        start = source[source.index('OLD_BRIDGE_KO=""\n'):source.index("# That copy is only a recovery")]
         self.assertIn('nv_rs_module_runs_file nvidia_rs_modeset_bridge "${NV_RS_RUNNING_BRIDGE}"', start)
         self.assertLess(source.index('rm -f -- "${NV_RS_RUNNING_BRIDGE}"\n'), source.index("=== Reload complete ==="))
 
@@ -279,7 +292,11 @@ class PublishPairTests(unittest.TestCase):
         # the kept core goes only through nv_rs_publish_pair, once the installed pair is whole again
         self.assertNotIn("nv_rs_pair_keep", trap)
         # An inherited path must never become a root cleanup target, even on an early exit.
-        self.assertLess(source.index("NV_RS_RUNNING_BRIDGE=/run/"), source.index("trap 'rm -f -- "))
+        # It is assigned in tools/desktop_release.sh, which the reload reads in before it sets the trap.
+        release = (ROOT / "tools/desktop_release.sh").read_text()
+        self.assertIn("\nNV_RS_RUNNING_BRIDGE=/run/", release)
+        self.assertNotIn("NV_RS_RUNNING_BRIDGE=", source)
+        self.assertLess(source.index('. "${REPO_ROOT}/tools/desktop_release.sh"'), source.index("trap 'rm -f -- "))
         self.assertIn('"${NV_RS_RUNNING_BRIDGE}.new"', trap)
         self.assertNotIn('"${NV_RS_RUNNING_BRIDGE}" ', trap)
 
@@ -319,7 +336,9 @@ class RestoreBridgeTests(unittest.TestCase):
                 f'insmod() {{\n    echo "insmod $*"\n    case "$1" in\n{refused_cases}    esac\n}}\n'
                 f"{restore_fn}\nrc=0; restore_module nvidia_rs_modeset_bridge || rc=$?\necho rc=$rc\n"
             )
-            result = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=10, cwd=work)
+            result = subprocess.run(
+                ["bash", "-c", script], capture_output=True, text=True, check=False, timeout=10, cwd=work
+            )
             self.assertEqual(result.returncode, 0, result.stderr)
             self.running_copy = running.read_bytes() if running.exists() else None
             self.assertFalse(Path(f"{running}.new").exists())

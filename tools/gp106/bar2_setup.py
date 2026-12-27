@@ -24,7 +24,6 @@ _nv039592rm (the kernel half of KernelBus InitLocked) and _nv039604rm
 """
 import hashlib
 import json
-import os
 import re
 import struct
 import sys
@@ -110,7 +109,7 @@ def bind(chip):
 
 def object_diff(first, second):
     """Byte offsets whose value differs inside a captured object block."""
-    return [f"{offset:#x}" for offset, (a, b) in enumerate(zip(first, second)) if a != b]
+    return [f"{offset:#x}" for offset, (a, b) in enumerate(zip(first, second, strict=True)) if a != b]
 
 
 def prepare(case, chip):

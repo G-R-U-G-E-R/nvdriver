@@ -224,11 +224,11 @@ pub struct Arguments {
 impl Arguments {
     pub fn to_bytes(self) -> [u8; ARGUMENT_BYTES] {
         let mut out = [0; ARGUMENT_BYTES];
-        out[..4].copy_from_slice(&self.cpu_frequency_hz.to_le_bytes());
-        out[0x1c..0x24].copy_from_slice(&self.surface_address.to_le_bytes());
-        out[0x24..0x28].copy_from_slice(&self.surface_params.to_le_bytes());
-        out[0x28..0x2c].copy_from_slice(&self.flags.to_le_bytes());
-        out[0x2c..].copy_from_slice(&self.word_cb0.to_le_bytes());
+        crate::le::idx::put_u32(&mut out, 0, self.cpu_frequency_hz);
+        crate::le::idx::put_u64(&mut out, 0x1c, self.surface_address);
+        crate::le::idx::put_u32(&mut out, 0x24, self.surface_params);
+        crate::le::idx::put_u32(&mut out, 0x28, self.flags);
+        crate::le::idx::put_u32(&mut out, 0x2c, self.word_cb0);
         out
     }
 }
@@ -427,7 +427,7 @@ fn write_arguments<S: Io>(
     let mode = if protected { PROTECTED } else { 0 };
     io.write32(DMEMC, (offset & 0xffff) | AUTO_WRITE | mode)?;
     for word in bytes.as_chunks::<4>().0 {
-        io.write32(DMEMD, u32::from_le_bytes(*word))?;
+        io.write32(DMEMD, crate::le::idx::u32(word, 0))?;
         if protected {
             io.read32(DMEMC)?;
         }

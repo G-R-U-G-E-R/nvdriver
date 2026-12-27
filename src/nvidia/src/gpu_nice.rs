@@ -1003,24 +1003,17 @@ impl Default for GpuNiceTable {
 
 #[inline]
 fn zero_comm_buf(dst: &mut [u8; 16]) {
-    let mut i = 0usize;
-    while i < 16 {
-        dst[i] = core::hint::black_box(0);
-        i += 1;
-    }
+    crate::le::idx::zero(dst);
 }
 
 #[inline]
 fn copy_comm_buf(dst: &mut [u8; 16], src: &[u8]) {
-    let mut i = 0usize;
-    while i < 15 && i < src.len() && src[i] != 0 {
-        dst[i] = core::hint::black_box(src[i]);
-        i += 1;
+    let mut len = 0usize;
+    while len < 15 && len < src.len() && src[len] != 0 {
+        len += 1;
     }
-    while i < 16 {
-        dst[i] = core::hint::black_box(0);
-        i += 1;
-    }
+    crate::le::idx::copy(&mut dst[..len], &src[..len]);
+    crate::le::idx::zero(&mut dst[len..]);
 }
 
 impl GpuNiceTable {
@@ -2358,6 +2351,20 @@ impl GpuNiceTable {
                 self.tsgs[t].subdevice_handle = 0;
             }
             t += 1;
+        }
+    }
+
+    /// The group `old` lives on under its handle `new`: so do its records.
+    pub fn rename_tsg(&mut self, client: u32, old: u32, new: u32) {
+        for tsg in self.tsgs.iter_mut() {
+            if tsg.active && (tsg.client, tsg.handle) == (client, old) {
+                tsg.handle = new;
+            }
+        }
+        for channel in self.channels.iter_mut() {
+            if channel.active && (channel.client, channel.tsg_handle) == (client, old) {
+                channel.tsg_handle = new;
+            }
         }
     }
 

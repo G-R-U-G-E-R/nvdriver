@@ -121,6 +121,8 @@ impl<O> Publication<O> {
     /// work drain and all relevant TLB/instance fetch quiescence are complete.
     /// Runlist acceptance or a semaphore completion alone is insufficient.
     pub unsafe fn into_owner_after_quiescence(mut self) -> (O, PublicationState) {
+        // SAFETY: Caller upholds the `# Safety` quiescence contract above; `self` is consumed by
+        // value and does not implement `Drop`, so `self.owner` is taken once and never accessed again.
         unsafe { (core::mem::ManuallyDrop::take(&mut self.owner), self.state) }
     }
     pub fn into_unpublished(self) -> Result<O, Self> {

@@ -221,7 +221,7 @@ impl<B: CpuCopyIo> Gather<B> {
         if self.regions[0].is_none() && self.regions[1].is_some() {
             return Err(Error::Bounds);
         }
-        output[0x1c..0x20].copy_from_slice(&2u32.to_le_bytes()); // actual016731→016916
+        crate::le::idx::put_u32(output, 0x1c, 2); // actual016731→016916
         let mut count = 0;
         for index in 0..2 {
             let Some(region) = self.regions[index].as_mut() else {
@@ -253,14 +253,14 @@ impl<B: CpuCopyIo> Gather<B> {
             .into_iter()
             .enumerate()
             {
-                output[at + word * 4..at + word * 4 + 4].copy_from_slice(&value.to_le_bytes());
+                crate::le::idx::put_u32(output, at + word * 4, value);
             }
             let Some(shadow) = region.shadow.as_mut() else {
-                output[at + 24..at + 28].copy_from_slice(&0u32.to_le_bytes());
+                crate::le::idx::put_u32(output, at + 24, 0);
                 continue;
             };
             let shadow_start = self.io.physical_at(shadow, 0).map_err(Error::Unavailable)?;
-            output[at + 24..at + 28].copy_from_slice(&((shadow_start >> 8) as u32).to_le_bytes());
+            crate::le::idx::put_u32(output, at + 24, (shadow_start >> 8) as u32);
             let copy_bytes = self.io.bytes(shadow).map_err(Error::Unavailable)?;
             if copy_bytes > u64::from(limits.max_copy_bytes)
                 || copy_bytes > u64::from(u32::MAX)
@@ -353,13 +353,13 @@ impl<B: CpuCopyIo> Gather<B> {
         }
         // Selected+368=016963 is a proven return0. Original016932 clears both output
         // words then looks up request-id1; any executed nonzero result is diagnostic.
-        output[0x10..0x18].fill(0);
+        crate::le::idx::zero(&mut output[0x10..0x18]);
         let info = self
             .io
             .request_info(&self.regions)
             .map_err(Error::Service)?;
-        output[0x10..0x14].copy_from_slice(&info.region.to_le_bytes());
-        output[0x14..0x18].copy_from_slice(&info.offset.to_le_bytes());
+        crate::le::idx::put_u32(output, 0x10, info.region);
+        crate::le::idx::put_u32(output, 0x14, info.offset);
         Ok(Receipt {
             regions: count,
             copied_gpus: self.copied_gpus,

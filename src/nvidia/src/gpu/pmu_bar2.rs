@@ -143,7 +143,7 @@ struct Range {
 }
 
 /// Logical size of the PMU logger allocation (`_nv052320rm`).
-pub const LOGGER_BYTES: u64 = 0x19d0;
+const LOGGER_BYTES: u64 = super::pmu_sample_rings::BUFFER_BYTES as u64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Pending {
@@ -715,19 +715,7 @@ impl Space {
         if owned.next().is_some() {
             return None;
         }
-        const FIRST: u32 = 120 * 16;
-        const SECOND: u32 = 72 * 64;
-        const _: () = assert!((FIRST + SECOND) as u64 <= LOGGER_BYTES);
-        let mut rpc = [0; 64];
-        rpc[1] = 4;
-        crate::le::idx::put_u64(&mut rpc, 20, va);
-        let dma = (super::pmu_ls_start::DMA_INDEX_VIRTUAL << 29) | LOGGER_BYTES as u32;
-        crate::le::idx::put_u32(&mut rpc, 28, dma);
-        crate::le::idx::put_u32(&mut rpc, 40, FIRST);
-        rpc[48] = 1;
-        crate::le::idx::put_u32(&mut rpc, 52, FIRST);
-        crate::le::idx::put_u32(&mut rpc, 56, SECOND);
-        Some(rpc)
+        Some(super::pmu_sample_rings::request(va))
     }
 
     /// The CPU mapping of the whole surface (_nv052575rm -> _nv018651rm).

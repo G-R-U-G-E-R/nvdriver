@@ -12,6 +12,9 @@ unsafe extern "C" {
 }
 pub fn current() -> Result<Context, i32> {
     let mut result = Context::default();
+    // SAFETY: `&mut result` is a valid, aligned `#[repr(C)]` `Context` on the stack with the exact
+    // 16-byte layout of `struct nv_rs_thread_context`, and `nv_rs_thread_current` only writes
+    // through it before returning.
     match unsafe { nv_rs_thread_current(&mut result) } {
         0 => Ok(result),
         errno => Err(errno),

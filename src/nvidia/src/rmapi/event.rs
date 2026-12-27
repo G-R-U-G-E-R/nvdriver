@@ -104,10 +104,10 @@ impl<A: RmAlloc> Default for Table<A> {
 }
 
 fn word(bytes: &[u8], offset: usize) -> u32 {
-    u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap())
+    crate::le::idx::u32(bytes, offset)
 }
 fn put(bytes: &mut [u8], offset: usize, value: u32) {
-    bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    crate::le::idx::put_u32(bytes, offset, value);
 }
 
 /// `NV2080_NOTIFIERS_FIFO_EVENT_MTHD` (`cl2080_notification.h`): the FIFO method event.
@@ -365,18 +365,18 @@ impl<A: RmAlloc> Table<A> {
         let (record_serial, callback_fn, callback_arg) = match request.class {
             CLASS_OS_EVENT => {
                 // osUserHandleToKernelPtr: the descriptor names an OS event record of the client.
-                let fd = u64::from_le_bytes(params[16..24].try_into().unwrap());
+                let fd = crate::le::idx::u64(params, 16);
                 let Some(record) = u32::try_from(fd)
                     .ok()
                     .and_then(|fd| self.record(request.client, fd))
                 else {
                     return status::OBJECT_NOT_FOUND;
                 };
-                params[16..24].copy_from_slice(&record.serial.to_le_bytes());
+                crate::le::idx::put_u64(params, 16, record.serial);
                 (record.serial, 0, 0)
             }
             CLASS_KERNEL_CALLBACK => {
-                let func = u64::from_le_bytes(params[16..24].try_into().unwrap());
+                let func = crate::le::idx::u64(params, 16);
                 if func == 0 {
                     return status::INVALID_ARGUMENT;
                 }

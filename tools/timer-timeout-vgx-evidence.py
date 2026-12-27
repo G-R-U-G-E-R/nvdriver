@@ -3,106 +3,34 @@
 import argparse
 import hashlib
 import json
-import os
 from pathlib import Path
-import platform
 import struct
+import sys
 
 ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_ANALYSIS_ROOT = Path('/home/geodd/nvidia-driver/analysis-580.178.04')
+if str(ROOT / 'tools') not in sys.path:
+    sys.path.insert(0, str(ROOT / 'tools'))
+
+from _elf64_reader import (
+    DEFAULT_ANALYSIS_ROOT,
+    find_nvidia_ko as _find_nvidia_ko,
+    find_rm_object as _find_rm_object,
+    load_elf64_symbols as _load_symbols,
+    parse_elf64_sections as _parse_elf64,
+)
 
 
 def find_rm_object(explicit: Path | None = None) -> Path:
-    if explicit is not None:
-        if explicit.is_file():
-            return explicit
-        raise SystemExit(f'Explicit --rm-object not found: {explicit}')
-    env_rm = os.environ.get('NV_RS_RM_OBJECT')
-    if env_rm:
-        p = Path(env_rm)
-        if p.is_file():
-            return p
-        raise SystemExit(f'NV_RS_RM_OBJECT not found: {p}')
-    candidates = []
-    if os.environ.get('NV_RS_KERNEL_SRC'):
-        base = Path(os.environ['NV_RS_KERNEL_SRC'])
-        candidates.extend([base / 'nvidia/nv-kernel.o_binary', base])
-    analysis = Path(os.environ.get('NV_RS_ANALYSIS_ROOT', str(DEFAULT_ANALYSIS_ROOT)))
-    candidates.append(analysis / 'extracted/kernel/nvidia/nv-kernel.o_binary')
-    candidates.extend([
-        Path('/usr/src/nvidia-580.178.04/nvidia/nv-kernel.o_binary'),
-        Path('/usr/src/nvidia-srv-580.178.04/nvidia/nv-kernel.o_binary'),
-    ])
-    for candidate in candidates:
-        if candidate.is_file():
-            return candidate
-    raise SystemExit('Cannot find 580.178.04 nv-kernel.o_binary; set NV_RS_RM_OBJECT or pass --rm-object')
+    return _find_rm_object(
+        explicit,
+        strict_explicit=True,
+        strict_env=True,
+        analysis_root=DEFAULT_ANALYSIS_ROOT,
+    )
 
 
 def find_nvidia_ko(explicit: Path | None = None) -> Path:
-    if explicit is not None:
-        if explicit.is_file():
-            return explicit
-        raise SystemExit(f'Explicit --nvidia-ko not found: {explicit}')
-    env_ko = os.environ.get('NV_RS_NVIDIA_KO')
-    if env_ko:
-        p = Path(env_ko)
-        if p.is_file():
-            return p
-        raise SystemExit(f'NV_RS_NVIDIA_KO not found: {p}')
-    release = platform.release()
-    candidates = [
-        Path(f'/lib/modules/{release}/updates/dkms/nvidia.ko'),
-        Path('/lib/modules/5.15.0-202-generic/updates/dkms/nvidia.ko'),
-    ]
-    for candidate in candidates:
-        if candidate.is_file():
-            return candidate
-    raise SystemExit('Cannot find installed nvidia.ko; set NV_RS_NVIDIA_KO or pass --nvidia-ko')
-
-
-def _parse_elf64(raw: bytes):
-    if len(raw) < 64 or raw[:4] != b'\x7fELF' or raw[4] != 2 or raw[5] != 1:
-        raise SystemExit('input is not a valid 64-bit little-endian ELF file')
-    e_shoff, = struct.unpack_from('<Q', raw, 40)
-    e_shentsize, e_shnum, e_shstrndx = struct.unpack_from('<HHH', raw, 58)
-    sh0 = struct.unpack_from('<IIQQQQIIQQ', raw, e_shoff)
-    if e_shnum == 0:
-        e_shnum = sh0[5]
-    if e_shstrndx == 0xFFFF:
-        e_shstrndx = sh0[6]
-    hdrs = [struct.unpack_from('<IIQQQQIIQQ', raw, e_shoff + i * e_shentsize) for i in range(e_shnum)]
-    str_off, str_size = hdrs[e_shstrndx][4], hdrs[e_shstrndx][5]
-    shstr = raw[str_off:str_off + str_size]
-    sections = []
-    by_name = {}
-    for idx, h in enumerate(hdrs):
-        nul = shstr.find(b'\x00', h[0])
-        name = shstr[h[0]:nul if nul != -1 else len(shstr)].decode('utf-8', errors='replace')
-        sections.append((name, h))
-        by_name[name] = idx
-    return sections, by_name
-
-
-def _load_symbols(raw: bytes, sections, sym_idx: int):
-    _, h = sections[sym_idx]
-    entsize = h[9] or 24
-    str_h = sections[h[6]][1]
-    strtab = raw[str_h[4]:str_h[4] + str_h[5]]
-    ext = None
-    for _, sh in sections:
-        if sh[1] == 18 and sh[6] == sym_idx:
-            ext = struct.unpack_from(f'<{sh[5] // 4}I', raw, sh[4])
-            break
-    syms = []
-    for i in range(h[5] // entsize):
-        st_name, st_info, _st_other, st_shndx, st_value, st_size = struct.unpack_from('<IBBHQQ', raw, h[4] + i * entsize)
-        if st_shndx == 0xFFFF and ext is not None and i < len(ext):
-            st_shndx = ext[i]
-        nul = strtab.find(b'\x00', st_name)
-        name = strtab[st_name:nul if nul != -1 else len(strtab)].decode('utf-8', errors='replace')
-        syms.append((name, st_shndx, st_value, st_size, st_info & 0xF))
-    return syms
+    return _find_nvidia_ko(explicit, strict_explicit=True, strict_env=True)
 
 
 def symbol(path: Path, name: str) -> dict:

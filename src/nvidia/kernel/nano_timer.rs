@@ -51,6 +51,10 @@ pub struct NanoTimer<C: Callback> {
     payload: Option<NonNull<Payload<C>>>,
 }
 unsafe extern "C" fn fire<C: Callback>(raw: *mut c_void) {
+    // SAFETY: `nv_rs_nano_create*` registers `fire::<C>` only with the initialized, properly
+    // aligned `Payload<C>` pointer allocated in `create_with`, and `nv_rs_nano_destroy` joins
+    // all running callbacks before `Payload<C>` is dropped or freed. Only the `Sync`
+    // `callback` field is borrowed here.
     unsafe {
         // Only the Sync callback field is borrowed across CPUs. The task-local
         // GpuLease field is never accessed by this interrupt trampoline.
@@ -67,6 +71,8 @@ impl<C: Callback> NanoTimer<C> {
     /// active module context; on invalid-context Drop, the complete owner leaks.
     #[allow(clippy::result_large_err)] // returning ownership needs no allocation
     pub unsafe fn create(gpu: GpuLease, callback: C) -> Result<Self, CreateFailure<C>> {
+        // SAFETY: Caller upholds the `create` safety contract, which matches `create_with`,
+        // and `nv_rs_nano_create` is the matching Linux hrtimer constructor.
         unsafe { Self::create_with(gpu, callback, nv_rs_nano_create) }
     }
     /// Closed580 uses timer_list: ns/1000 truncated to u32, then jiffies.
@@ -75,6 +81,8 @@ impl<C: Callback> NanoTimer<C> {
     /// profile, not GPU architecture or a guessed timer resolution, chooses this.
     #[allow(clippy::result_large_err)]
     pub unsafe fn create_jiffy(gpu: GpuLease, callback: C) -> Result<Self, CreateFailure<C>> {
+        // SAFETY: Caller upholds the `create_jiffy` safety contract, which matches `create_with`,
+        // and `nv_rs_nano_create_jiffy` is the matching Linux jiffy timer constructor.
         unsafe { Self::create_with(gpu, callback, nv_rs_nano_create_jiffy) }
     }
     #[allow(clippy::result_large_err)]
@@ -87,6 +95,9 @@ impl<C: Callback> NanoTimer<C> {
             *mut *mut c_void,
         ) -> i32,
     ) -> Result<Self, CreateFailure<C>> {
+        // SAFETY: Caller upholds the `create`/`create_jiffy` safety contract. Allocation
+        // non-nullness and alignment for `Payload<C>` are checked before `ptr::write`; on
+        // `create` failure the payload is read back and freed without exposing it to callbacks.
         unsafe {
             if let Err(error) = gpu.identity() {
                 return Err(CreateFailure {
@@ -133,15 +144,21 @@ impl<C: Callback> NanoTimer<C> {
     }
     pub fn callback(&self) -> Result<&C, i32> {
         let payload = self.payload.ok_or(-19)?;
+        // SAFETY: `payload` is an owned, initialized, aligned `Payload<C>` that stays live
+        // until `close` runs after `nv_rs_nano_destroy`; only a shared `&C` is borrowed.
         Ok(unsafe { &(*payload.as_ptr()).callback })
     }
     /// Raw Linux relative duration. The RM event wrapper's minimum1ns policy
     /// belongs to that wrapper, not this OS primitive. Restart replaces expiry.
     pub fn start_relative(&self, ns: u64) -> Result<(), i32> {
         let payload = self.payload.ok_or(-19)?;
+        // SAFETY: `payload` is a live initialized `Payload<C>` owned by `self`; `fire` never
+        // accesses the `gpu` field, and `start_relative` borrows `gpu` only for `identity()`.
         unsafe {
             (*payload.as_ptr()).gpu.identity()?;
         }
+        // SAFETY: `self.timer` is the live timer handle returned by `nv_rs_nano_create*` and
+        // stays valid until `close` destroys it.
         let code = unsafe { nv_rs_nano_start(self.timer.ok_or(-19)?.as_ptr(), ns) };
         if code == 0 {
             Ok(())
@@ -153,6 +170,8 @@ impl<C: Callback> NanoTimer<C> {
     /// armed timer was canceled, not whether earlier callbacks have executed.
     pub fn cancel(&mut self) -> Result<bool, i32> {
         let mut active = 0;
+        // SAFETY: `self.timer` is the live timer handle owned by `self`, and `&mut active` is
+        // a valid writable `u32` out-pointer.
         let code = unsafe { nv_rs_nano_cancel(self.timer.ok_or(-19)?.as_ptr(), &mut active) };
         if code == 0 {
             Ok(active != 0)
@@ -163,12 +182,19 @@ impl<C: Callback> NanoTimer<C> {
     /// Failure retains registration, callback storage and GPU/module pin.
     pub fn close(&mut self) -> Result<(), i32> {
         let timer = self.timer.ok_or(-19)?;
+        // SAFETY: `timer` is the live registration owned by `self`; on `code == 0`,
+        // `nv_rs_nano_destroy` has synchronously joined any running callback and released the
+        // C timer object, and `self.timer` is cleared immediately below.
         let code = unsafe { nv_rs_nano_destroy(timer.as_ptr()) };
         if code != 0 {
             return Err(code);
         }
         self.timer = None;
         let payload = self.payload.take().ok_or(-5)?;
+        // SAFETY: `nv_rs_nano_destroy` joined the timer callback. Owners must separately
+        // join deferred work borrowing the payload before close (see `timer_event`).
+        // `take()` gives us sole ownership to drop `callback` once, move `gpu` out
+        // before freeing `payload`, and drop `gpu` last.
         unsafe {
             // Destructor and C free finish before releasing the GPU/module pin.
             ptr::drop_in_place(ptr::addr_of_mut!((*payload.as_ptr()).callback));

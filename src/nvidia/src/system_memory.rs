@@ -14,16 +14,16 @@ impl Params {
         ))
     }
     pub fn u32_at(&self, offset: usize) -> u32 {
-        u32::from_le_bytes(self.0[offset..offset + 4].try_into().unwrap())
+        crate::le::idx::u32(&self.0, offset)
     }
     pub fn u64_at(&self, offset: usize) -> u64 {
-        u64::from_le_bytes(self.0[offset..offset + 8].try_into().unwrap())
+        crate::le::idx::u64(&self.0, offset)
     }
     fn put32(&mut self, offset: usize, value: u32) {
-        self.0[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        crate::le::idx::put_u32(&mut self.0, offset, value);
     }
     fn put64(&mut self, offset: usize, value: u64) {
-        self.0[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+        crate::le::idx::put_u64(&mut self.0, offset, value);
     }
     /// SystemMemory-relevant stdmemValidateParams paths and failure mutations.
     /// The closed VIDMEM-subheap path has extra CC/HAL queries: reject that

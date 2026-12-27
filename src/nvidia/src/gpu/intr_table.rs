@@ -39,10 +39,10 @@ pub struct Row {
 impl Row {
     pub fn to_bytes(&self) -> [u8; 16] {
         let mut bytes = [0; 16];
-        bytes[..2].copy_from_slice(&self.engine.to_le_bytes());
-        bytes[4..8].copy_from_slice(&self.pmc.to_le_bytes());
-        bytes[8..12].copy_from_slice(&self.nonstall.to_le_bytes());
-        bytes[12..].copy_from_slice(&self.stall.to_le_bytes());
+        crate::le::idx::put_u16(&mut bytes, 0, self.engine);
+        crate::le::idx::put_u32(&mut bytes, 4, self.pmc);
+        crate::le::idx::put_u32(&mut bytes, 8, self.nonstall);
+        crate::le::idx::put_u32(&mut bytes, 12, self.stall);
         bytes
     }
 }
@@ -320,7 +320,9 @@ fn append_engine_rows<S: Services>(
         services.assert_failed(0x3a7);
         return Ok(NO_MEMORY);
     }
-    slots.fill(None);
+    for slot in slots.iter_mut() {
+        *slot = None;
+    }
     match engine_rows_body(services, state, slots, first, flags)? {
         Ended::Freed(status) => {
             services.scratch_free()?;

@@ -7,7 +7,15 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tempfile
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests/offline"))
+from _process_group import run_process_group  # noqa: E402
+
+CARGO_TIMEOUT = 300
+COMPILE_TIMEOUT = 120
+FIXTURE_TIMEOUT = 60
 
 
 def main():
@@ -24,12 +32,20 @@ def main():
     uses_heap = method is not None and 'ZERO_FB_GSP_HEAP_BYTES' in method[0]
     if method is None or logs is None or (uses_heap and zfb_heap is None):
         raise RuntimeError('Actual native LibOS method/log table/heap constant missing')
-    extra = re.search(r'^    fn append_oom_report\([^{}]*\{.*?^    \}', text, re.M | re.S)
-    # Absence is allowed only to execute the original missing-buffer regression.
+    # the OOM report region and its setup helper; absence is allowed only to execute the original
+    # missing-buffer regression
+    extra = [re.search(rf'^    fn {name}\([^{{}}]*\{{.*?^    \}}', text, re.M | re.S)
+             for name in ('append_oom_report', 'setup_oom_report')]
     code = ((zfb_heap[0] if uses_heap else '') + '\n' + logs[0] + '\nimpl Ga10xGsp {\n'
-            + method[0] + '\n' + (extra[0] if extra else '') + '\n}\n')
-    build = subprocess.run(['cargo', 'build', '--offline', '-p', 'nv-rs-core', '--message-format=json'],
-                           cwd=root, text=True, capture_output=True)
+            + method[0] + '\n' + '\n'.join(m[0] for m in extra if m) + '\n}\n')
+    build = run_process_group(
+        ['cargo', 'build', '--offline', '-p', 'nv-rs-core', '--message-format=json'],
+        cwd=root,
+        text=True,
+        capture_output=True,
+        check=False,
+        timeout=CARGO_TIMEOUT,
+    )
     print(build.stderr, end='')
     build.check_returncode()
     rows = [json.loads(line) for line in build.stdout.splitlines() if line.startswith('{')]
@@ -45,12 +61,22 @@ def main():
         tmp = Path(tmp)
         (tmp / 'libos_oom_production.inc').write_text(code)
         (tmp / fixture.name).write_bytes(fixture.read_bytes())
-        subprocess.run([os.environ.get('RUSTC', 'rustc'), '--edition=2024', '-Dwarnings',
-                        *(['--cfg', 'zero_fb_heap'] if uses_heap else []),
-                        str(tmp / fixture.name), '--extern', 'nv_rs_core=' + str(rlib),
-                        *[x for directory in search for x in ('-L', 'dependency=' + directory)],
-                        '-o', str(tmp / 'fixture')], check=True)
-        run = subprocess.run([str(tmp / 'fixture')], text=True, capture_output=True)
+        run_process_group(
+            [os.environ.get('RUSTC', 'rustc'), '--edition=2024', '-Dwarnings',
+             *(['--cfg', 'zero_fb_heap'] if uses_heap else []),
+             str(tmp / fixture.name), '--extern', 'nv_rs_core=' + str(rlib),
+             *[x for directory in search for x in ('-L', 'dependency=' + directory)],
+             '-o', str(tmp / 'fixture')],
+            check=True,
+            timeout=COMPILE_TIMEOUT,
+        )
+        run = subprocess.run(
+            [str(tmp / 'fixture')],
+            text=True,
+            capture_output=True,
+            check=False,
+            timeout=FIXTURE_TIMEOUT,
+        )
     inputs = [source, fixture, Path(__file__).resolve(), rlib]
     result = {'passed': run.returncode == 0, 'exit_code': run.returncode,
               'stdout': run.stdout, 'stderr': run.stderr,

@@ -309,8 +309,8 @@ impl PfSoftware {
             (
                 image[0x921] != 0,
                 image[0xc98] != 0,
-                u64::from_le_bytes(image[0x1d98..0x1da0].try_into().unwrap()),
-                u32::from_le_bytes(image[0xe40..0xe44].try_into().unwrap()),
+                nv_rs_core::le::idx::u64(image, 0x1d98),
+                nv_rs_core::le::idx::u32(image, 0xe40),
             )
         })?;
         if skip {
@@ -370,8 +370,8 @@ impl PfSoftware {
     /// of a timeout GPU identity. The enclosing GPU serializes live updates.
     pub fn timeout_fields(&self) -> Result<TimeoutFields, i32> {
         self.with_image(|image| {
-            let word = |offset| u32::from_le_bytes(image[offset..offset + 4].try_into().unwrap());
-            let link = u64::from_le_bytes(image[0x1e20..0x1e28].try_into().unwrap());
+            let word = |offset| nv_rs_core::le::idx::u32(image, offset);
+            let link = nv_rs_core::le::idx::u64(image, 0x1e20);
             TimeoutFields {
                 defaults: nv_rs_core::gpu::timeout::config::Defaults {
                     overridden: image[0x1e08] != 0,
@@ -406,10 +406,10 @@ impl PfSoftware {
         self.with_image(|image| nv_rs_core::gpu::timeout::GpuState {
             attached_915: image[0x915] != 0,
             reset_917: image[0x917] != 0,
-            reset_918: u16::from_le_bytes(image[0x918..0x91a].try_into().unwrap()),
+            reset_918: nv_rs_core::le::idx::u16(image, 0x918),
             reset_926: image[0x926] != 0,
             emulation_90e: image[0x90e] != 0,
-            timer_present: u64::from_le_bytes(image[0x1f60..0x1f68].try_into().unwrap()) != 0,
+            timer_present: nv_rs_core::le::idx::u64(image, 0x1f60) != 0,
         })
     }
     /// Publish only selected TIMEOUT_DATA fields, retaining exact partial state.
@@ -475,20 +475,13 @@ impl PfSoftware {
     /// Same GPU operation/parent ownership is held; logical identifies the real
     /// retained SystemOs owner, and the caller retains its typed OsReference.
     pub unsafe fn attach_system_os(&mut self, logical: NonZeroU64) -> Result<(), i32> {
-        unsafe {
-            if self.closed || self.constructed.is_none() {
-                return Err(-19);
-            }
-            let pointer = self.buffers[0].pointer.ok_or(-19)?;
-            let bytes = core::slice::from_raw_parts(pointer.as_ptr().add(0x1e60), 8);
-            let old = u64::from_le_bytes(bytes.try_into().map_err(|_| -22)?);
-            if old != 0 && old != logical.get() {
-                return Err(-16);
-            }
-            Backend(self)
-                .store_gpu(0x1e60, 64, logical.get())
-                .map_err(|_| -22)
+        let old = self.with_image(|image| nv_rs_core::le::idx::u64(image, 0x1e60))?;
+        if old != 0 && old != logical.get() {
+            return Err(-16);
         }
+        Backend(self)
+            .store_gpu(0x1e60, 64, logical.get())
+            .map_err(|_| -22)
     }
     /// Link this exact GPU's retained, typed Linux device context. This is
     /// GPU9d8, not the separate global OBJOS child at1e60.
@@ -496,8 +489,7 @@ impl PfSoftware {
     /// The actual same-GPU operation guard is held. The private per-device
     /// owner retains the corresponding DeviceContext through all users/close.
     pub(crate) unsafe fn attach_device_context(&mut self, logical: NonZeroU64) -> Result<(), i32> {
-        let old =
-            self.with_image(|image| u64::from_le_bytes(image[0x9d8..0x9e0].try_into().unwrap()))?;
+        let old = self.with_image(|image| nv_rs_core::le::idx::u64(image, 0x9d8))?;
         if old != 0 && old != logical.get() {
             return Err(-16);
         }

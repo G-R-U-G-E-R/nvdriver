@@ -28,6 +28,7 @@ import os
 from pathlib import Path
 import stat
 import struct
+import sys
 import tempfile
 import zlib
 
@@ -36,12 +37,14 @@ DEFAULT_OBJECT_CANDIDATES = (
     Path("/usr/src/nvidia-srv-580.178.04/nvidia/nv-kernel.o_binary"),
     Path("/usr/src/nvidia-580.178.04/nvidia/nv-kernel.o_binary"),
 )
-DEFAULT_OBJECT = next(
-    (p for p in DEFAULT_OBJECT_CANDIDATES if p.exists()),
-    DEFAULT_OBJECT_CANDIDATES[0],
-)
 DIGEST = "5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b"
+FETCH_HINT = ("If another driver version is installed, or none: "
+              f"`sh {ROOT}/tools/fetch_580_kernel_object.sh` gets the\n"
+              "580.178.04 object from NVIDIA's installer. Then pass "
+              f"--rm-object {ROOT}/target/stock-580.178.04/nv-kernel.o_binary")
 MAGIC = b"NVRSFW01"
+# Upper bound enforced by src/nvidia/src/gpu/firmware_pack.rs (Pack::parse).
+MAX_RECORDS = 4096
 # Tagged bundles selected for GV100 by the recovered ACR and SEC2 getters.
 BUNDLES = (0x11430c8, 0x1141ea0, 0x1141350, 0x1141058, 0x1140830, 0x11407a0, 0x11401d8)
 # Descriptors selected directly: netlist, LSF signatures and metadata for FECS
@@ -61,7 +64,8 @@ DIRECT = (0x1148528, 0x1148cd8, 0x1148e10, 0x1149410, 0x1149e90, 0x114a568, 0x11
 #              _nv018167rm); the traced V100 reads 7 and uses 0x1146eb0
 #   0x1143718  PMU LS image (0x23) and its descriptor (0x12)
 #   0x1140490  SEC2 LS image (0x23), descriptor (0x12) and signature (0x27)
-LATER_BUNDLES = (0x1146eb0, 0x1143718, 0x1140490, 0x1146be8)
+NVDEC_HS_BUNDLES = (0x1146eb0, 0x1146be8)
+LATER_BUNDLES = (NVDEC_HS_BUNDLES[0], 0x1143718, 0x1140490, NVDEC_HS_BUNDLES[1])
 #   0x1147220  OBJBSP+0x288: NVDEC LS image
 # The three records the WPR image builder reads besides the images
 # (tools/check_gpu_wpr_blob_binary.py): the Falcon fields +0x490 and +0x4b0 the
@@ -100,6 +104,9 @@ LEGACY_FAMILY_BUNDLES = {
     "gp104-runtime": (0x1143150, 0x11401d8, 0x11413c0, 0x11410e8, 0x11432e0),
 }
 
+# GM107 GR netlist: FECS/GPCCS non-secure images and init lists (`_nv032796rm`, HAL 0x18).
+GM107_GR_DESCRIPTORS = (0x1147e08,)
+
 # Direct descriptors used by the GP104 protected-region image writer.
 GP104_WPR_DESCRIPTORS = (
     0x11484f8,  # Graphics netlist
@@ -123,8 +130,41 @@ GP100_WPR_DESCRIPTORS = (
     0x1153898, 0x11538b0, 0x11538f8,  # SEC2
 )
 FAMILY_DESCRIPTORS = {
+    "gm20x": GM107_GR_DESCRIPTORS,
     "gp100": GP100_WPR_DESCRIPTORS,
     "gp104-runtime": GP104_WPR_DESCRIPTORS,
+}
+# Bundle-carried descriptors looked up directly by Pack::descriptor() on GV100
+# (wpr_blob.rs / pmu_level.rs for PMU+SEC2 LS, pmu_bringup.rs for MINION).
+GV100_BUNDLE_DIRECT = (
+    0x114f6e0, 0x114f6f8,  # PMU LS (bundle 0x1143718)
+    0x1153b38, 0x1153b50, 0x1153b68,  # SEC2 LS (bundle 0x1140490)
+    0x114f3e0, 0x114f3f8,  # MINION (bundle 0x1143968)
+)
+# Required (bundle, tag) pairs checked by runtime bring-up
+# (run_legacy_acr_hs_falcon, gp106_acr::records_present / prepare_loader, acr_load,
+# acr_unload::records_present, gp104_pmu_i2c, wpr_blob, nvlink_gv100, and nvdec_hs_run::prepare_tagged).
+FAMILY_REQUIRED_TAGS = {
+    "gv100": (
+        (0x11430c8, 0x26), (0x11430c8, 0x1a), (0x11430c8, 0x24), (0x11430c8, 0x19),
+        (0x11430c8, 0x3b), (0x11430c8, 0x3a), (0x11430c8, 0x39), (0x11430c8, 0x3d),
+        (0x1141350, 0x26), (0x1141350, 0x1a), (0x1141350, 0x24), (0x1141350, 0x19),
+        (0x1141058, 0x3b), (0x1141058, 0x3a), (0x1141058, 0x39), (0x1141058, 0x3d),
+        (0x11401d8, 0x12), (0x11401d8, 0x23),
+        (0x1143718, 0x12), (0x1143718, 0x23),
+        (0x1140490, 0x23), (0x1140490, 0x12), (0x1140490, 0x27),
+        (0x1143968, 0x23), (0x1143968, 0x18),
+        *((bundle, tag) for bundle in NVDEC_HS_BUNDLES for tag in (0x31, 0x32, 0x0d, 0x0e)),
+    ),
+    "gm20x": ((0x11432b8, 0x23), (0x11432b8, 0x18)),
+    "gp100": ((0x1143290, 0x23), (0x1143290, 0x18)),
+    "gp10x": ((0x1143150, 0x23), (0x1143150, 0x18)),
+    "gp104-runtime": (
+        (0x1143150, 0x23), (0x1143150, 0x18), (0x1143150, 0x3d), (0x1143150, 0x39),
+        (0x1143150, 0x3b), (0x1143150, 0x3a), (0x11401d8, 0x12), (0x11401d8, 0x23),
+        (0x11413c0, 0x23), (0x11413c0, 0x18),
+        (0x11410e8, 0x3d), (0x11410e8, 0x39), (0x11410e8, 0x3b), (0x11410e8, 0x3a),
+    ),
 }
 
 def _atomic_write_bytes(path: Path, data: bytes) -> None:
@@ -214,7 +254,7 @@ def pack_container(recs):
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawTextHelpFormatter)
-    parser.add_argument("--rm-object", type=Path, default=DEFAULT_OBJECT)
+    parser.add_argument("--rm-object", type=Path)
     parser.add_argument("--family", choices=("gv100", *LEGACY_FAMILY_BUNDLES, "all"),
                         default="gv100",
                         help="target firmware family to extract (default: gv100; 'all' extracts all firmware packs)")
@@ -222,13 +262,167 @@ def parse_args(argv=None):
                         default=ROOT / "target/firmware/nvidia-rs/580.178.04/gv100.fw")
     parser.add_argument("--manifest", type=Path,
                         default=ROOT / "reports/gv100-firmware-pack.json")
-    parser.add_argument("--check", action="store_true",
-                        help="fail if the existing container or manifest would change")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--check", action="store_true",
+                      help="fail if the existing container or manifest would change")
+    mode.add_argument(
+        "--verify-pack",
+        type=Path,
+        default=None,
+        help="check a container against --family without --rm-object; does not authenticate its contents",
+    )
     return parser.parse_args(argv)
+
+
+def _expected_family_spec(family: str):
+    if family == "gv100":
+        return (
+            set(BUNDLES) | set(LATER_BUNDLES) | set(MINION_BUNDLES),
+            set(DIRECT) | set(LATER_DIRECT) | set(UNLOAD_DIRECT) | set(MSENC_DIRECT)
+            | set(GV100_BUNDLE_DIRECT),
+            set(FAMILY_REQUIRED_TAGS["gv100"]),
+        )
+    if family in LEGACY_FAMILY_BUNDLES:
+        bundles = set(LEGACY_FAMILY_BUNDLES[family])
+        direct = set(FAMILY_DESCRIPTORS.get(family, ()))
+        if 0x11432e0 in bundles:
+            # acr_unload::loader_scratch_bytes / prepare_loader look up the PMU HS
+            # boot loader header (0x114fb00) and code (0x114fb18) by descriptor ID.
+            direct.update((0x114fb00, 0x114fb18))
+        return (bundles, direct, set(FAMILY_REQUIRED_TAGS.get(family, ())))
+    raise SystemExit(f"--verify-pack requires a single family, got {family!r}")
+
+
+def verify_pack(pack_path: Path, family: str) -> None:
+    """Check internal consistency and required records, not authenticity or provenance."""
+    expected_bundles, expected_direct, expected_tagged = _expected_family_spec(family)
+    if not pack_path.is_file():
+        raise SystemExit(f"firmware pack not found: {pack_path}")
+    blob = pack_path.read_bytes()
+    if len(blob) < 48:
+        raise SystemExit(f"firmware pack truncated header: {pack_path}")
+    if blob[:8] != MAGIC:
+        raise SystemExit(f"firmware pack bad magic: {pack_path}")
+    version, count = struct.unpack_from("<II", blob, 8)
+    if version != 1 or blob[16:48] != bytes.fromhex(DIGEST):
+        raise SystemExit(f"firmware pack version or source digest mismatch: {pack_path}")
+    if count == 0 or count > MAX_RECORDS:
+        raise SystemExit(
+            f"firmware pack invalid record count {count} (expected 1..={MAX_RECORDS}): {pack_path}"
+        )
+    table_end = 48 + 64 * count
+    if table_end > len(blob):
+        raise SystemExit(f"firmware pack truncated record table: {pack_path}")
+    seen_bundles = set()
+    seen_tagged = set()
+    seen_descriptors = set()
+    payload_ranges = []
+    for index in range(count):
+        off = 48 + 64 * index
+        descriptor_id, bundle, tag, decoded_size, stored_bytes, flags, pay_off, reserved = (
+            struct.unpack_from("<8I", blob, off)
+        )
+        stored_sha256 = blob[off + 32 : off + 64]
+        if reserved != 0 or pay_off < table_end or (pay_off % 8) != 0:
+            raise SystemExit(f"firmware pack invalid record header at {index}: {pack_path}")
+        if pay_off + stored_bytes > len(blob):
+            raise SystemExit(f"firmware pack payload overflow at {index}: {pack_path}")
+        if decoded_size == 0 or stored_bytes == 0:
+            raise SystemExit(f"firmware pack empty record at {index}: {pack_path}")
+        if (flags & 1) == 0 and decoded_size != stored_bytes:
+            raise SystemExit(
+                f"firmware pack stored-only size mismatch at {index} "
+                f"(decoded={decoded_size}, stored={stored_bytes}): {pack_path}"
+            )
+        if descriptor_id in seen_descriptors:
+            raise SystemExit(
+                f"firmware pack duplicate descriptor {descriptor_id:#x} at {index}: {pack_path}"
+            )
+        payload_ranges.append(
+            (pay_off, pay_off + stored_bytes, index, stored_sha256, flags, decoded_size)
+        )
+        if bundle != 0:
+            seen_bundles.add(bundle)
+            seen_tagged.add((bundle, tag))
+        seen_descriptors.add(descriptor_id)
+    # Reject overlapping or repeated payload ranges before hashing so malformed
+    # packs cannot amplify SHA-256 work by up to MAX_RECORDS times the file size.
+    payload_ranges.sort()
+    prev_end = 0
+    prev_index = -1
+    for start, end, index, _, _, _ in payload_ranges:
+        if start < prev_end:
+            raise SystemExit(
+                f"firmware pack overlapping payload ranges at {prev_index} and {index}: {pack_path}"
+            )
+        prev_end = end
+        prev_index = index
+    view = memoryview(blob)
+    for start, end, index, stored_sha256, flags, decoded_size in payload_ranges:
+        payload = view[start:end]
+        if hashlib.sha256(payload).digest() != stored_sha256:
+            raise SystemExit(f"firmware pack payload digest mismatch at {index}: {pack_path}")
+        if flags & 1:
+            # Real 580.178.04 descriptors carry metadata in higher flag bits (e.g. 0x2, 0xa, 0xb);
+            # matching firmware_unpack::unpack, bit 0 selects raw DEFLATE and trailing bytes are ignored.
+            inflater = zlib.decompressobj(-15)
+            decoded_len = 0
+            pos = 0
+            try:
+                while not inflater.eof and decoded_len <= decoded_size:
+                    pending = payload[pos : pos + 65536]
+                    if not pending:
+                        break
+                    pos += len(pending)
+                    while not inflater.eof and decoded_len <= decoded_size:
+                        chunk_limit = min(65536, decoded_size - decoded_len + 1)
+                        chunk = inflater.decompress(pending, chunk_limit)
+                        decoded_len += len(chunk)
+                        pending = inflater.unconsumed_tail
+                        if not pending and not chunk:
+                            break
+            except zlib.error as exc:
+                raise SystemExit(
+                    f"firmware pack invalid compressed payload at {index}: {pack_path}: {exc}"
+                ) from exc
+            if not inflater.eof or decoded_len != decoded_size:
+                raise SystemExit(
+                    f"firmware pack compressed size mismatch at {index} "
+                    f"(decoded={decoded_len}, expected={decoded_size}, eof={inflater.eof}): {pack_path}"
+                )
+    missing_bundles = sorted(expected_bundles - seen_bundles)
+    # Match Pack::descriptor(), which looks up by descriptor ID regardless of
+    # whether the extractor emitted it via a bundle (e.g. gp100 0x114f6b0/0x114f6c8).
+    missing_direct = sorted(expected_direct - seen_descriptors)
+    if family == "gv100":
+        # nvdec_hs_run::image_tags selects by image alone for each REG_21644 state.
+        # A missing layout for a selected image never triggers fallback.
+        for bundle in NVDEC_HS_BUNDLES:
+            for image, layout in ((0x24, 0x19), (0x26, 0x1a)):
+                if (bundle, image) not in seen_tagged:
+                    image, layout = 0x23, 0x18
+                expected_tagged.add((bundle, image))
+                expected_tagged.add((bundle, layout))
+    missing_tagged = sorted(expected_tagged - seen_tagged)
+    if missing_bundles or missing_direct or missing_tagged:
+        raise SystemExit(
+            f"firmware pack {pack_path} missing required {family} records "
+            f"(bundles={[hex(x) for x in missing_bundles]}, "
+            f"direct={[hex(x) for x in missing_direct]}, "
+            f"tagged={[(hex(b), hex(t)) for b, t in missing_tagged]})"
+        )
 
 
 def main(argv=None) -> int:
     arguments = parse_args(argv)
+    if arguments.verify_pack is not None:
+        verify_pack(arguments.verify_pack, arguments.family)
+        print("warning: embedded hashes check consistency; this does not authenticate the firmware", file=sys.stderr)
+        return 0
+    if arguments.rm_object is None:
+        arguments.rm_object = next(
+            (p for p in DEFAULT_OBJECT_CANDIDATES if p.exists()), DEFAULT_OBJECT_CANDIDATES[0]
+        )
     legacy_outputs = {
         family: arguments.out.parent / f"{family}.fw"
         for family in LEGACY_FAMILY_BUNDLES
@@ -253,7 +447,7 @@ def main(argv=None) -> int:
     if not arguments.rm_object.is_file():
         raise SystemExit(
             f"kernel object not found: {arguments.rm_object}\n"
-            "Pass --rm-object /path/to/580.178.04/nvidia/nv-kernel.o_binary"
+            f"Pass --rm-object /path/to/580.178.04/nvidia/nv-kernel.o_binary\n{FETCH_HINT}"
         )
     if not arguments.check:
         source_path = arguments.rm_object.resolve()
@@ -263,7 +457,10 @@ def main(argv=None) -> int:
                 raise SystemExit(f"output path conflict: {name} ({destination}) and RM source ({source_path})")
     source = arguments.rm_object.read_bytes()
     if hashlib.sha256(source).hexdigest() != DIGEST:
-        raise SystemExit("the kernel object is not the 580.178.04 build this list was recovered from")
+        raise SystemExit(
+            "the kernel object is not the 580.178.04 build this list was recovered from: "
+            f"{arguments.rm_object}\n{FETCH_HINT}"
+        )
     regions, pointers = _parse_elf_regions(source)
 
     def read(address, length):

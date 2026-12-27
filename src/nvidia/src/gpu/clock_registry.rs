@@ -877,8 +877,8 @@ fn arena_fingerprint(storage: &Storage<'_>, objects: usize, nodes: usize) -> Res
             }
             .ok_or(INVALID)?;
             for value in [entry.pointer, entry.header.unwrap_or(0)] {
-                for byte in value.to_le_bytes() {
-                    hash = (hash ^ u64::from(byte)).wrapping_mul(1099511628211);
+                for shift in (0..64).step_by(8) {
+                    hash = (hash ^ ((value >> shift) & 0xff)).wrapping_mul(1099511628211);
                 }
             }
         }

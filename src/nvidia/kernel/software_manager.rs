@@ -119,6 +119,8 @@ static GLOBAL: Global = Global(UnsafeCell::new(None));
 pub(crate) struct Lock;
 impl Lock {
     pub(crate) fn acquire() -> Result<Self, i32> {
+        // SAFETY: `nv_rs_software_manager_lock` acquires the global sleepable C mutex and
+        // rejects atomic/IRQ contexts with a non-zero error code.
         let status = unsafe { nv_rs_software_manager_lock() };
         if status != 0 {
             Err(status)
@@ -129,6 +131,8 @@ impl Lock {
 }
 impl Drop for Lock {
     fn drop(&mut self) {
+        // SAFETY: `Lock` is constructed only after `nv_rs_software_manager_lock` succeeds and
+        // is dropped once on the acquiring task to release the matching mutex.
         unsafe { nv_rs_software_manager_unlock() };
     }
 }
@@ -144,6 +148,11 @@ pub fn initialize(hypervisor_type: HypervisorType) -> Result<(), i32> {
 /// Before PCI registration, recording both detected hypervisor type and passthrough capability.
 pub fn initialize_detected(detection: HypervisorDetection) -> Result<(), i32> {
     let _lock = Lock::acquire()?;
+    // SAFETY: `_lock` holds the exclusive C module-lifetime mutex protecting `GLOBAL`;
+    // `nv_rs_clock_store_alloc` returns aligned storage for `Stored` or null (checked via
+    // `NonNull::new`), each `Manager` field is initialized via raw writes tracked by
+    // `(*raw).fields` before `Phase::Ready` is published, and `Instances::prepare` writes
+    // only valid offsets within `(*manager).instances`.
     unsafe {
         let slot = &mut *GLOBAL.0.get();
         let pointer = if let Some(pointer) = *slot {
@@ -207,6 +216,8 @@ pub fn initialize_detected(detection: HypervisorDetection) -> Result<(), i32> {
 /// teardown before entering that closing phase, preserving cleanup access.
 pub fn with<R>(callback: impl FnOnce(&mut Manager) -> Result<R, i32>) -> Result<R, i32> {
     let _lock = Lock::acquire()?;
+    // SAFETY: `_lock` holds the exclusive C module-lifetime mutex; `Phase::Ready` ensures all
+    // fields of `Manager` are initialized and no concurrent borrow or teardown can race `callback`.
     unsafe {
         let pointer = (*GLOBAL.0.get()).ok_or(-19)?;
         if pointer.as_ref().phase != Phase::Ready {
@@ -219,6 +230,10 @@ pub fn with<R>(callback: impl FnOnce(&mut Manager) -> Result<R, i32>) -> Result<
 /// child on failure. Parent must not unload module code until this succeeds.
 pub fn shutdown() -> Result<(), i32> {
     let _lock = Lock::acquire()?;
+    // SAFETY: `_lock` holds the exclusive C module-lifetime mutex; live/pending instances and
+    // external architecture references are rejected before transitioning to `Phase::Closing`,
+    // each field bit in `(*raw).fields` is closed and dropped in place at most once, and
+    // `nv_rs_clock_store_free` frees the `Stored` allocation before clearing `*slot`.
     unsafe {
         let slot = &mut *GLOBAL.0.get();
         let Some(pointer) = *slot else {

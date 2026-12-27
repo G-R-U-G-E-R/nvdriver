@@ -36,7 +36,17 @@ ERROR_LINE = re.compile(
     r"(?i)(\berror\b|\bfailed\b|\bfailure\b|\bfatal\b|panicked|assertionerror|traceback|^FAIL:)")
 NOT_ERROR = re.compile(
     r"(?i)(\b0 failed\b|\.\.\. ok$|extraheader|includeIf|orphan process|(?<![\w,.])0+ errors?\b"
-    r"|^##\[error\]Process completed with exit code \d+\.?$)")  # runner status, says nothing about the cause
+    r"|^##\[error\]Process completed with exit code \d+\.?$"  # runner status, says nothing about the cause
+    r"|^make(\[\d+\])?: \*\*\* (Waiting for unfinished jobs|Deleting file))")  # follows another make error
+# Lines that name what failed: a unittest heading, a cargo test, a rustc error code.
+# A passing test may print the error text it expects, so these decide when the log has any.
+NAMED_TEST = re.compile(
+    r"^(?:FAIL|ERROR): (?P<method>\w+) \((?:\w+\.)+\w+\)(?= |$)"
+    r"|^test (?P<cargo>[\w:]+) \.\.\. FAILED$")
+NAMED_FAILURE = re.compile(NAMED_TEST.pattern
+                           + r"|^ERROR: (?:setUpClass|tearDownClass|setUpModule|tearDownModule) \(\w+(?:\.\w+)*\)(?= |$)"
+                           + r"|^error\[E\d+\]")
+MAKE_ERROR = re.compile(r"^make(\[\d+\])?: \*\*\* ")
 
 SECRETS = [
     re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*", re.S),
@@ -46,12 +56,14 @@ SECRETS = [
     re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{8,}"),
     # key = value, key: value and JSON "key": "value" (a quoted value may hold spaces)
     re.compile(r"""(?i)(\w*(?:token|secret|passw(?:or)?d|api[_-]?key|authorization))(["']?\s*[=:]\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\S+)"""),
-    re.compile(r"[A-Za-z0-9+/_=-]{40,}"),  # any long opaque blob, hashes included
 ]
+BLOB = re.compile(r"[A-Za-z0-9+/_=-]{40,}")  # any long opaque blob, hashes included
+SNAKE_CASE = re.compile(r"[a-z][a-z0-9]{0,15}(_[a-z0-9]{1,16}){3,}")  # kept in a line that names a failed test
 
 SHA = re.compile(r"\b[0-9a-f]{7,64}\b")  # also digit-free ones such as deadbee
 HEX = re.compile(r"\b0x[0-9a-fA-F]+\b")
-PATH = re.compile(r"(?:[A-Za-z]:)?(?:\.{0,2}/)?[\w.@+~-]+(?:/[\w.@+~-]+)+(?::\d+)*")
+# A match starts where a run of name characters starts, so a long run without a slash is scanned once, not per character
+PATH = re.compile(r"(?<![\w.@+~-])(?:[A-Za-z]:)?(?:\.{0,2}/)?[\w.@+~-]+(?:/[\w.@+~-]+)+(?::\d+)*")
 NUMBER = re.compile(r"\d+")
 
 
@@ -62,15 +74,26 @@ def clean_line(line: str) -> str:
     return re.sub(r"^\.{2,}", "", line)  # unittest progress dots in front of a message
 
 
-def sanitize(line: str) -> str:
-    """Make one log line safe to paste into an issue."""
+def redact_secrets(line: str) -> str:
     for rx in SECRETS:
         if rx.groups >= 2:
             line = rx.sub(lambda m: f"{m.group(1)}{m.group(2)}[redacted]", line)
         else:
             line = rx.sub("[redacted]", line)
-    line = line.replace("```", "'''").replace("@", "@​")
-    return line[:MAX_LINE]
+    return line
+
+
+def sanitize(line: str, limit: int | None = MAX_LINE) -> str:
+    """Make one log line safe to paste into an issue."""
+    line = redact_secrets(line)
+    test = NAMED_TEST.match(line)
+    name = (test["method"] or test["cargo"].split("::")[-1]) if test else None
+    # An abbreviated Python 3.9 heading does not independently confirm a long arbitrary method name.
+    trusted_name = test and (test["cargo"] or test[0].endswith(f".{name})"))
+    line = BLOB.sub(lambda m: m[0] if trusted_name and m.end() <= test.end() and m[0] == name and SNAKE_CASE.fullmatch(m[0])
+                    else "[redacted]", line)
+    line = line.replace("```", "'''").replace("@", "@\u200b")
+    return line[:limit]
 
 
 def normalize(line: str) -> str:
@@ -82,18 +105,51 @@ def normalize(line: str) -> str:
     return re.sub(r"\s+", " ", line)
 
 
-def error_lines(log: str) -> list[str]:
-    out = []
+def error_lines(log: str, *, for_fingerprint: bool = False) -> list[str]:
+    """The error lines of a log, those that name the failure first."""
+    # Keep the job/step while filtering: make must not suppress a different step's errors.
+    candidates = []
+    make_steps = set()
+    named_steps = set()
     for raw in log.splitlines():
         line = clean_line(raw)
-        if line and ERROR_LINE.search(line) and not NOT_ERROR.search(line):
+        make = MAKE_ERROR.match(line)
+        if not (make or ERROR_LINE.search(line)) or NOT_ERROR.search(line):
+            continue
+        prefix = GH_PREFIX.match(raw)
+        step = prefix[0] if prefix else ""
+        if make:
+            make_steps.add(step)
+        if for_fingerprint and NAMED_FAILURE.match(line):
+            named_steps.add(step)
+        candidates.append((step, line))
+    out = []
+    for step, line in candidates:
+        if step in named_steps and not (NAMED_FAILURE.match(line) or MAKE_ERROR.match(line)):
+            continue
+        if step not in make_steps or MAKE_ERROR.match(line):
             out.append(line)
-    return out
+        elif heading := NAMED_FAILURE.match(line):
+            # Keep only identifiers, never the recipe's paths, arguments or message.
+            out.append(line if for_fingerprint and heading[0].startswith("error[") else heading[0])
+    return sorted(out, key=lambda x: not NAMED_FAILURE.search(x))  # stable: log order within each group
 
 
 def fingerprint(log: str, jobs: list[str] | None = None) -> str:
-    lines = error_lines(log) or [clean_line(x) for x in log.splitlines() if x.strip()][-10:]
-    norm = sorted({normalize(x) for x in lines})[:20]
+    lines = error_lines(log, for_fingerprint=True) or [clean_line(x) for x in log.splitlines() if x.strip()][-10:]
+    def key(text: str) -> str:
+        # Redact secrets first; paths still precede blob redaction so they are not split.
+        return normalize(sanitize(PATH.sub("<path>", redact_secrets(text)), limit=None))
+
+    def heading(match: re.Match[str]) -> str:
+        text = match[0]
+        test = NAMED_TEST.match(text)
+        if test and test["method"] and not text.endswith(f".{test['method']})"):
+            # shortcut: ambiguous long Python 3.9 names can coalesce; use trusted test metadata to distinguish them.
+            return sanitize(text, limit=None)
+        return text
+
+    norm = sorted({heading(m) + key(x[m.end():]) if (m := NAMED_FAILURE.match(x)) else key(x) for x in lines})[:20]
     text = "\n".join(norm) + "|" + "|".join(sorted(jobs or []))
     return hashlib.sha256(text.encode()).hexdigest()[:16]
 

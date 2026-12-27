@@ -213,7 +213,7 @@ pub fn escape_forwards_flat(abi: GspAbiVersion, escape: u32, top: &[u8]) -> bool
     if escape != escape::RM_CONTROL || top.len() < 0x20 {
         return true;
     }
-    let cmd = u32::from_le_bytes([top[8], top[9], top[10], top[11]]);
+    let cmd = crate::le::idx::u32(top, 8);
     !crate::rmapi::server::gsp_forwarder_keeps_host_side(cmd) && forwards_flat(abi, cmd)
 }
 

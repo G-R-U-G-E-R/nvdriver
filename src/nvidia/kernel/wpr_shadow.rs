@@ -72,6 +72,8 @@ impl NativeCpuPolicy {
     fn initialize(&mut self) -> Result<(), Error> {
         self.gpu()?.identity().map_err(Error::Kernel)?;
         let mut context = core::ptr::null_mut();
+        // SAFETY: `&mut context` is a valid aligned out-pointer; `nv_rs_registry_open`
+        // initializes it with an owned registry snapshot handle on returning 0.
         let code = unsafe { nv_rs_registry_open(&mut context) };
         if code != 0 {
             return Err(Error::Kernel(code));
@@ -79,6 +81,8 @@ impl NativeCpuPolicy {
         self.context = Some(NonNull::new(context).ok_or(Error::Kernel(-14))?);
         let mut status = 0x40;
         let mut value = 0;
+        // SAFETY: `context` is the live handle just opened above, the key is a static
+        // NUL-terminated C string literal, and `&mut status`/`&mut value` are valid out-pointers.
         let code = unsafe {
             nv_rs_registry_read(
                 context,
@@ -116,6 +120,8 @@ impl NativeCpuPolicy {
     }
     pub fn close(&mut self) -> Result<(), Error> {
         if let Some(context) = self.context {
+            // SAFETY: `context` is the live registry handle owned by `self.context`;
+            // it is cleared immediately on `code == 0` so it is closed at most once.
             let code = unsafe { nv_rs_registry_close(context.as_ptr()) };
             if code != 0 {
                 return Err(Error::Kernel(code));
@@ -124,6 +130,8 @@ impl NativeCpuPolicy {
         }
         self.configured = None;
         if let Some(mut gpu) = self.gpu.take() {
+            // SAFETY: `gpu` was moved out via `take()` after closing the registry handle
+            // and is dropped at most once.
             unsafe { ManuallyDrop::drop(&mut gpu) }
         }
         Ok(())
@@ -224,6 +232,8 @@ impl CpuCopyIo for SingleDeviceIo<'_, '_, '_, '_> {
         if bytes == 0 {
             return Err(Error::Bounds);
         }
+        // SAFETY: `bytes` is non-zero; `nv_rs_clock_store_alloc` returns either null or a
+        // freshly allocated zeroed `bytes`-byte kernel buffer owned by the returned `Buffer`.
         let pointer = NonNull::new(unsafe { nv_rs_clock_store_alloc(bytes as usize) }.cast());
         Ok(pointer.map(|p| Buffer {
             pointer: Some(p),
@@ -232,6 +242,9 @@ impl CpuCopyIo for SingleDeviceIo<'_, '_, '_, '_> {
     }
     fn release_buffer(&mut self, buffer: &mut Buffer) -> Result<(), Error> {
         if let Some(pointer) = buffer.pointer {
+            // SAFETY: `pointer` was allocated by `nv_rs_clock_store_alloc` in `allocate_buffer`,
+            // `&mut Buffer` guarantees no active slice borrows exist, and `buffer.pointer` is
+            // cleared on `code == 0` so it is freed at most once.
             let code = unsafe { nv_rs_clock_store_free(pointer.as_ptr().cast()) };
             if code != 0 {
                 return Err(Error::Kernel(code));
@@ -299,6 +312,9 @@ impl CpuCopyIo for SingleDeviceIo<'_, '_, '_, '_> {
         }
         let pointer = buffer.pointer.ok_or(Error::State)?;
         let destination =
+            // SAFETY: `pointer` is a live zeroed `buffer.bytes`-byte allocation from
+            // `nv_rs_clock_store_alloc`, `bytes as usize <= buffer.bytes` was checked above,
+            // and `&mut Buffer` guarantees exclusive access.
             unsafe { core::slice::from_raw_parts_mut(pointer.as_ptr(), bytes as usize) };
         self.vram
             .read_with_operation(mapping, destination, self.guard)
@@ -315,6 +331,9 @@ impl CpuCopyIo for SingleDeviceIo<'_, '_, '_, '_> {
             return Err(Error::Bounds);
         }
         let pointer = buffer.pointer.ok_or(Error::State)?;
+        // SAFETY: `pointer` is a live zeroed `buffer.bytes`-byte allocation from
+        // `nv_rs_clock_store_alloc`, `bytes as usize <= buffer.bytes` was checked above,
+        // and `&Buffer` prevents concurrent mutation while the slice is borrowed.
         let source = unsafe { core::slice::from_raw_parts(pointer.as_ptr(), bytes as usize) };
         self.vram
             .copy_with_operation(mapping, source, self.guard)

@@ -38,7 +38,7 @@ fn commit_image(vm: &mut SmallVm, image: &[u8]) -> Result<(), small_vm::Error> {
     for offset in (0..0x200).step_by(4).chain([0x218, 0x220, 0x224]) {
         batch[count] = Word {
             offset: offset as u32,
-            value: u32::from_le_bytes(image[offset..offset + 4].try_into().unwrap()),
+            value: nv_rs_core::le::idx::u32(image, offset),
         };
         count += 1;
         if count == 5 {

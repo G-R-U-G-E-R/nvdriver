@@ -124,17 +124,63 @@ impl Default for Statistics {
 impl Statistics {
     /// `now` is the timer value read for this event (_nv059599rm).
     pub fn record(&mut self, now: u32, message: &[u8]) {
-        let stamp = u32::from_le_bytes([
-            message[STAMP_OFFSET],
-            message[STAMP_OFFSET + 1],
-            message[STAMP_OFFSET + 2],
-            message[STAMP_OFFSET + 3],
-        ]);
+        let stamp = crate::le::idx::u32(message, STAMP_OFFSET);
         let delay = now.wrapping_sub(stamp);
         self.count = self.count.wrapping_add(1);
         self.total = self.total.wrapping_add(u64::from(delay));
         self.shortest = self.shortest.min(delay);
         self.longest = self.longest.max(delay);
+    }
+}
+
+/// How many events of each unit and type came, for the log. The PMU can send dozens a second.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Tally {
+    total: u32,
+    pairs: [(u8, u8, u32); Self::PAIRS],
+}
+
+impl Tally {
+    /// More than one session has shown. Events of further pairs count in the total only.
+    const PAIRS: usize = 16;
+
+    pub const fn new() -> Self {
+        Self {
+            total: 0,
+            pairs: [(0, 0, 0); Self::PAIRS],
+        }
+    }
+
+    /// Counts one event message. True for the first one of its pair.
+    pub fn count(&mut self, message: &[u8]) -> bool {
+        self.total = self.total.saturating_add(1);
+        let (unit, kind) = (message[5], message[6]);
+        for pair in &mut self.pairs {
+            if pair.2 == 0 {
+                *pair = (unit, kind, 1);
+                return true;
+            }
+            if (pair.0, pair.1) == (unit, kind) {
+                pair.2 = pair.2.saturating_add(1);
+                return false;
+            }
+        }
+        false
+    }
+
+    pub const fn total(&self) -> u32 {
+        self.total
+    }
+
+    /// Unit, type and number of events, in the order of the first event.
+    pub fn pairs(&self) -> impl Iterator<Item = (u8, u8, u32)> + '_ {
+        self.pairs.iter().copied().take_while(|pair| pair.2 != 0)
+    }
+}
+
+impl Default for Tally {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

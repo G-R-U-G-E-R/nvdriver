@@ -1,7 +1,7 @@
 extern crate std;
 use super::*;
 use crate::gpu::{
-    acr_load::tests::{firmware, model, numbers, status_of, Model},
+    acr_load::tests::{firmware, model, numbers, status_of, Model, CUT},
     vbios_devinit,
     wpr_blob::tests::sha256,
 };
@@ -212,14 +212,24 @@ fn gp104_cold_pmu() -> Model {
     )
 }
 
-fn empty_firmware_pack() -> Vec<u8> {
-    let mut firmware = vec![0; 112];
+fn firmware_pack(records: &[(u32, &[u8])]) -> Vec<u8> {
+    let mut firmware = vec![0; 48 + 64 * records.len()];
     firmware[..8].copy_from_slice(&crate::gpu::firmware_pack::MAGIC);
     firmware[8..12].copy_from_slice(&1u32.to_le_bytes());
-    firmware[12..16].copy_from_slice(&1u32.to_le_bytes());
-    firmware[48..52].copy_from_slice(&1u32.to_le_bytes());
-    firmware[72..76].copy_from_slice(&112u32.to_le_bytes());
+    firmware[12..16].copy_from_slice(&(records.len() as u32).to_le_bytes());
+    for (index, (descriptor, payload)) in records.iter().enumerate() {
+        let (bytes, offset) = (payload.len() as u32, firmware.len() as u32);
+        for (at, word) in [(0, *descriptor), (12, bytes), (16, bytes), (24, offset)] {
+            let at = 48 + 64 * index + at;
+            firmware[at..at + 4].copy_from_slice(&word.to_le_bytes());
+        }
+        firmware.extend_from_slice(payload);
+    }
     firmware
+}
+
+fn empty_firmware_pack() -> Vec<u8> {
+    firmware_pack(&[(1, &[])])
 }
 
 fn gv100_preos_model() -> Model {
@@ -258,7 +268,8 @@ fn gv100_devinit_launch_status_uses_post_and_keeps_timeout() {
             &inputs,
             &[0; 0x54],
             vbios_devinit::gv100_preos,
-            |_, _, _, _, _, pmu, _, _, image| {
+            |_, _, _, _, _, pmu, _, _, image, wait_for_halt| {
+                assert!(wait_for_halt);
                 image_type.set(image);
                 pmu.word_f60 = image;
                 Ok(launch_status)
@@ -271,6 +282,96 @@ fn gv100_devinit_launch_status_uses_post_and_keeps_timeout() {
         assert_eq!(pmu.word_f60, NO_IMAGE);
         assert_eq!(io.trace.last(), Some(&format!("r:2240c:{posted:x}")));
     }
+}
+
+#[test]
+fn gv100_preos_image_starts_like_devinit_but_is_left_running() {
+    // The loader's header record: entry, two unused words, 0x100 bytes of code.
+    let header = [3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0];
+    let firmware = firmware_pack(&[(LOADER_HEADER, &header), (LOADER_CODE, &[0x5a; 0x100])]);
+    let pack = Pack::parse(&firmware).unwrap();
+    let mut workspace = Box::new(Workspace::new());
+    let mut scratch = vec![0; loader_scratch_bytes(&pack).unwrap()];
+    let mut run = |io: &mut Model, pmu: &mut PmuState, preos: bool| {
+        let (w, s, inputs, desc) = (&mut workspace, &mut scratch, inputs_of(io), [0x11; 0x54]);
+        let mut falcon = PmuFalcon {
+            byte_3a7: true,
+            byte_3aa: !preos,
+            byte_3b6: true,
+            ..PmuFalcon::default()
+        };
+        let before = falcon;
+        let status = if preos {
+            gv100_start_preos(io, &pack, w, s, &mut falcon, pmu, &inputs, &desc)
+        } else {
+            launch(io, &pack, w, s, &mut falcon, pmu, &inputs, &desc, 0xb, true).map(Some)
+        };
+        assert_eq!(falcon, before);
+        status
+    };
+    let mut io = gp104_cold_pmu();
+    io.reads.insert(0x13_7650, vec![0x8000_0001]);
+    let mut pmu = PmuState {
+        saved_mailbox: Some(0x55),
+        stop_confirmed: true,
+        ..PmuState::default()
+    };
+    assert_eq!(run(&mut io, &mut pmu, true), Ok(Some(NvStatus::OK)));
+    assert_eq!(
+        io.trace[..5].join(" "),
+        "r:10a040:300 w:10a040:0 r:137650:80000001 w:137650:81000001 t:a"
+    );
+    // The CPU start is the last access: no halt wait and no IRQSCLR write.
+    assert_eq!(io.trace.last().unwrap(), "w:10a100:22");
+    assert_eq!((pmu.saved_mailbox, pmu.word_f60), (Some(0x300), 0xc));
+    assert!(pmu.byte_42f && pmu.dma_addresses_published && !pmu.stop_confirmed);
+    // A waiting launch does the same up to the start, then waits and clears.
+    let mut waiting = gp104_cold_pmu();
+    run(&mut waiting, &mut PmuState::default(), false).unwrap();
+    let (start, end) = waiting.trace.split_at(io.trace.len() - 5);
+    assert_eq!(start, &io.trace[5..]);
+    assert_eq!(end.join(" "), "ts:0:0 r:10a100:32 w:10a004:10");
+    for (key, value) in [("g69e4", "1"), ("g4de4", "1"), ("g915", "0"), ("g918", "1")] {
+        let mut io = gp104_cold_pmu();
+        io.inputs.insert(key.into(), value.into());
+        assert_eq!(run(&mut io, &mut PmuState::default(), true), Ok(None));
+        assert!(io.trace.is_empty(), "{key}: {:?}", io.trace);
+    }
+    // Whatever call fails, `run` finds the caller's flags unchanged and the launch ends there. Only the
+    // section of the halt request is still closed; the one of the scrub wait (it reads 0x10a040 first) is not.
+    let slow = |cut_at| {
+        let mut io = gp104_cold_pmu();
+        io.reads.insert(0x80, vec![0x70]);
+        io.reads.insert(0x10a100, vec![0x20, 0, 0x32]);
+        io.cut_at = cut_at;
+        io
+    };
+    let mut whole = slow(None);
+    run(&mut whole, &mut PmuState::default(), false).unwrap();
+    // The reset is asserted although the caller's flag says light-secure.
+    assert!(whole.trace.contains(&"w:10a3c0:1".to_string()));
+    let (mut kinds, mut closed) = (std::collections::BTreeSet::new(), 0);
+    for (at, entry) in whole.trace.iter().enumerate() {
+        kinds.insert(entry.split(':').next().unwrap());
+        let mut io = slow(Some(at));
+        let failed = run(&mut io, &mut PmuState::default(), false);
+        assert_eq!(failed, Err(Error::Provider(CUT)), "{at} {entry}");
+        let mut want = whole.trace[..at].to_vec();
+        let section = want.iter().rposition(|done| done.starts_with("gs:"));
+        let halt = |begin: usize| {
+            want[begin] == "gs:1" && !whole.trace[begin + 1].starts_with("r:10a040:")
+        };
+        if section.is_some_and(halt) && entry != "gs:0" {
+            closed += 1;
+            want.push("gs:0".to_string());
+        }
+        assert_eq!(io.trace, want, "{at} {entry}");
+    }
+    assert_ne!(closed, 0);
+    assert_eq!(
+        Vec::from_iter(kinds),
+        ["fs", "gs", "r", "rf", "t", "tc", "ts", "w"]
+    );
 }
 
 #[test]
@@ -487,6 +588,33 @@ fn acr_stop_requires_usable_halt_after_confirmed_reset() {
 }
 
 #[test]
+fn gp104_scrub_rechecks_only_timeout_after_an_all_ones_read() {
+    // Words returned by the MMIO layer, after _nv031155rm. _nv059506rm
+    // calls _nv055400rm once more on 0x65, never on another error.
+    for (check, last, expected, polls) in [
+        (0, 0, ResetStep::Confirmed, "tc:56:0 r:10a10c:0"),
+        (0x65, 0, ResetStep::Confirmed, "tc:56:65 r:10a10c:0"),
+        (
+            0x65,
+            u32::MAX,
+            ResetStep::Failed(flcn::TIMEOUT),
+            "tc:56:65 r:10a10c:ffffffff",
+        ),
+        (0x40, 0, ResetStep::Failed(NvStatus(0x40)), "tc:56:40"),
+    ] {
+        let mut io = gp104_cold_pmu();
+        let gpu = inputs_of(&io).gpu;
+        io.reads.insert(0x10a10c, vec![u32::MAX, last]);
+        io.checks.push(check);
+        assert_eq!(scrub_wait(&mut io, &pmu(), gpu), Ok(expected));
+        assert_eq!(
+            io.trace.join(" "),
+            format!("gs:1 r:10a040:300 w:10a040:300 ts:0:0 r:10a10c:ffffffff {polls} gs:0")
+        );
+    }
+}
+
+#[test]
 fn gv100_reset_fallback_requires_hardware_evidence_to_release_dma() {
     use crate::gpu::level_guard::{dma_release, Reach, Release};
 
@@ -501,6 +629,7 @@ fn gv100_reset_fallback_requires_hardware_evidence_to_release_dma() {
         ("false stall ack", NvStatus::OK, false),
         ("false already held", NvStatus::OK, false),
         ("false scrub done", NvStatus::OK, false),
+        ("invalid final scrub read", NvStatus::OK, false),
         ("scrub done at timeout", NvStatus::OK, true),
         ("scrub timeout", flcn::TIMEOUT, false),
         ("false idle", NvStatus::OK, false),
@@ -532,6 +661,11 @@ fn gv100_reset_fallback_requires_hardware_evidence_to_release_dma() {
             }
             "false scrub done" => {
                 io.reads.insert(0x10a10c, vec![0xbad0_0000]);
+            }
+            "invalid final scrub read" => {
+                // The mask passes, but a PRI fault cannot confirm DMA is safe.
+                io.reads.insert(0x10a10c, vec![u32::MAX, 0xbad0_0000]);
+                io.checks.push(flcn::TIMEOUT.0);
             }
             "scrub done at timeout" | "scrub timeout" => {
                 let final_word = if case == "scrub timeout" { 6 } else { 0 };
@@ -607,6 +741,7 @@ fn gp104_devinit_launch_matches_original() {
         &inputs,
         &descriptor,
         vbios_devinit::PMU_IMAGE_TYPE_DEVINIT,
+        true,
     );
     assert_eq!(status, Ok(NvStatus::OK));
     assert_eq!(pmu.word_f60, 0xb);

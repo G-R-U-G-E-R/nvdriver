@@ -26,6 +26,10 @@ const MUX_INPUT_XTAL4X: usize = 11;
 const MUX_INPUT_SPPLL0: usize = 12;
 const MUX_INPUT_SPPLL1: usize = 13;
 
+/// `NV_PTRIM_SYS_SYS2CLK_OUT_SWITCH` (`0x13717c`) bit 30 selects `SYSPLL` (`0x1370e0`)
+/// instead of `SPPLL1` (`0xe820`) on OneSrc mux input 13 (580.178.04 `_nv020150rm`,
+/// `.rodata+0x4c47c70`).
+const SYS2CLK_ALT_SRC_PLL_BIT: u32 = 1 << 30;
 const PLL_CFG_ENABLE: u32 = 1 << 0;
 const PLL_CFG_BYPASS: u32 = 1 << 1;
 const PLL_CFG_LOCKED: u32 = 1 << 17;
@@ -48,6 +52,7 @@ enum PllSdmRegs {
 #[derive(Clone, Copy)]
 struct TwoXDomainRegs {
     sel_vco_bit: u32,
+    has_alt_pll_submux: bool,
     alt_src: u32,
     alt_ldiv: u32,
     ref_src: u32,
@@ -59,6 +64,7 @@ struct TwoXDomainRegs {
 
 const GPC2CLK: TwoXDomainRegs = TwoXDomainRegs {
     sel_vco_bit: 1 << 0,
+    has_alt_pll_submux: false,
     alt_src: 0x13_7160,
     alt_ldiv: 0x13_71d0,
     ref_src: 0x13_7120,
@@ -73,6 +79,7 @@ const GPC2CLK: TwoXDomainRegs = TwoXDomainRegs {
 
 const XBAR2CLK: TwoXDomainRegs = TwoXDomainRegs {
     sel_vco_bit: 1 << 2,
+    has_alt_pll_submux: false,
     alt_src: 0x13_7168,
     alt_ldiv: 0x13_71d8,
     ref_src: 0x13_7128,
@@ -87,6 +94,7 @@ const XBAR2CLK: TwoXDomainRegs = TwoXDomainRegs {
 
 const SYS2CLK: TwoXDomainRegs = TwoXDomainRegs {
     sel_vco_bit: 1 << 7,
+    has_alt_pll_submux: true,
     alt_src: 0x13_717c,
     alt_ldiv: 0x13_726c,
     ref_src: 0x13_713c,
@@ -101,6 +109,16 @@ const SYS2CLK: TwoXDomainRegs = TwoXDomainRegs {
 
 const NVDCLK_SRC: u32 = 0x13_7180;
 const NVDCLK_LDIV: u32 = 0x13_7270;
+const VIDEO_CLOCK_SOURCE: u64 = 0x13_7198;
+
+/// Whether this is a GM107 whose public video clock is SYS2CLK: bit 27 of `0x137198`. Stock
+/// reads it once, when its ClockManager loads (`_nv020572rm`, `_nv021154rm`), and then names
+/// SYS2CLK at 50 % in `0x20809064` (`_nv020516rm`). nvdriver keeps the video domain of its
+/// clock tables (stock divergence SD-140). `false` when the word cannot be read.
+pub fn gm107_video_is_sys2clk(arch: [u32; 3], read: impl FnOnce(u64) -> Option<u32>) -> bool {
+    matches!(arch, [0x110, 7, _])
+        && read(VIDEO_CLOCK_SOURCE).is_some_and(|v| !is_bus_error(v) && v & (1 << 27) != 0)
+}
 
 /// Live 1x core clock frequencies in kHz sampled from Maxwell PTRIM registers.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -170,6 +188,12 @@ fn read_sppll_khz(
         .filter(|&khz| khz != 0)
 }
 
+fn decode_clock_mux_input(word: u32) -> Option<usize> {
+    CLOCK_MUX_TABLE
+        .iter()
+        .position(|&(mask, value)| word & mask == value)
+}
+
 /// Evaluates a OneSrc mux + LDIV pair matching `_nv021062rm` (`CLOCK_MUX_TABLE`)
 /// and `_nv021061rm` (`out = input * 2 / ((field & 0x3f) + 2)`).
 fn read_onesrc_khz(
@@ -181,9 +205,30 @@ fn read_onesrc_khz(
     ldiv_reg: u32,
 ) -> Option<u32> {
     let word = rd(src_reg)?;
-    let input = CLOCK_MUX_TABLE
-        .iter()
-        .position(|&(mask, value)| word & mask == value)?;
+    let input = decode_clock_mux_input(word)?;
+    read_onesrc_from_word_khz(
+        rd,
+        crystal_khz,
+        sppll0_khz,
+        sppll1_khz,
+        src_reg,
+        ldiv_reg,
+        word,
+        input,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn read_onesrc_from_word_khz(
+    rd: &mut impl FnMut(u32) -> Option<u32>,
+    crystal_khz: u32,
+    sppll0_khz: Option<u32>,
+    sppll1_khz: Option<u32>,
+    src_reg: u32,
+    ldiv_reg: u32,
+    word: u32,
+    input: usize,
+) -> Option<u32> {
     let (input_khz, byte_shift) = match input {
         MUX_INPUT_XTAL => return Some(crystal_khz),
         MUX_INPUT_XTAL4X => return crystal_khz.checked_mul(4),
@@ -191,6 +236,17 @@ fn read_onesrc_khz(
         MUX_INPUT_SPPLL1 => (sppll1_khz?, 8u32),
         _ => return None,
     };
+    read_ldiv_khz(rd, src_reg, ldiv_reg, word, input_khz, byte_shift)
+}
+
+fn read_ldiv_khz(
+    rd: &mut impl FnMut(u32) -> Option<u32>,
+    src_reg: u32,
+    ldiv_reg: u32,
+    word: u32,
+    input_khz: u32,
+    byte_shift: u32,
+) -> Option<u32> {
     let ldiv = rd(ldiv_reg)?;
     let steps = u64::from(((ldiv >> byte_shift) & 0x3f) + 2);
     let khz = u32::try_from(u64::from(input_khz).checked_mul(2)? / steps)
@@ -198,6 +254,67 @@ fn read_onesrc_khz(
         .filter(|&khz| khz != 0)?;
     // Discard the sample if the mux changed between reads.
     (rd(src_reg)? == word).then_some(khz)
+}
+
+/// Reads the dedicated 2x PLL (`GPCPLL`, `XBARPLL`, `SYSPLL`) output in kHz.
+fn read_2x_pll_khz(
+    rd: &mut impl FnMut(u32) -> Option<u32>,
+    crystal_khz: u32,
+    sppll0_khz: Option<u32>,
+    sppll1_khz: Option<u32>,
+    dom: TwoXDomainRegs,
+) -> Option<u32> {
+    let ref_khz = read_onesrc_khz(
+        rd,
+        crystal_khz,
+        sppll0_khz,
+        sppll1_khz,
+        dom.ref_src,
+        dom.ref_ldiv,
+    )?;
+    let cfg = rd(dom.pll_cfg)?;
+    if cfg & (PLL_CFG_ENABLE | PLL_CFG_LOCKED) != (PLL_CFG_ENABLE | PLL_CFG_LOCKED)
+        || cfg & PLL_CFG_BYPASS != 0
+    {
+        return None;
+    }
+    let coeff = rd(dom.pll_coeff)?;
+    let m = u64::from(coeff & 0xff);
+    let n = i32::from(((coeff >> 8) & 0xff) as u8);
+    let pl = u64::from((coeff >> 16) & 0x3f);
+    if m == 0 || n == 0 || pl == 0 {
+        return None;
+    }
+    let sdm_din = match dom.sdm {
+        PllSdmRegs::GpcNaPll { cfg2, dvfs1 } => {
+            if (rd(dvfs1)? & GPCPLL_DVFS1_EN_SDM) != 0 {
+                // `_nv021016rm` `0x23bd1f`: committed signed 8-bit SDM in `0x13700c[7:0] << 8`.
+                Some(i32::from((rd(cfg2)? & 0xff) as i8) << 8)
+            } else {
+                None
+            }
+        }
+        PllSdmRegs::SdmVco { cfg2, ssd0 } => {
+            if (rd(cfg2)? & PLL_CFG2_EN_SDM) != 0 {
+                Some(i32::from((rd(ssd0)? >> 16) as i16))
+            } else {
+                None
+            }
+        }
+    };
+    let vco_khz = if let Some(sdm_din) = sdm_din {
+        if !(-4096..=4096).contains(&sdm_din) {
+            return None;
+        }
+        let num = n * FRACTION_SCALE + sdm_din + FRACTION_SCALE / 2;
+        if num <= 0 {
+            return None;
+        }
+        u64::from(ref_khz).checked_mul(num as u64)? / (m * FRACTION_SCALE as u64)
+    } else {
+        u64::from(ref_khz).checked_mul(n as u64)? / m
+    };
+    u32::try_from(vco_khz / pl).ok().filter(|&khz| khz != 0)
 }
 
 /// Reads a 2x domain (`GPC2CLK`, `XBAR2CLK`, `SYS2CLK`) and returns the 1x clock in kHz.
@@ -211,66 +328,28 @@ fn read_2x_domain_khz(
     let sel_vco = rd(SEL_VCO)?;
     let use_vco = (sel_vco & dom.sel_vco_bit) != 0;
     let out_2x_khz = if !use_vco {
-        read_onesrc_khz(
-            rd,
-            crystal_khz,
-            sppll0_khz,
-            sppll1_khz,
-            dom.alt_src,
-            dom.alt_ldiv,
-        )?
-    } else {
-        let ref_khz = read_onesrc_khz(
-            rd,
-            crystal_khz,
-            sppll0_khz,
-            sppll1_khz,
-            dom.ref_src,
-            dom.ref_ldiv,
-        )?;
-        let cfg = rd(dom.pll_cfg)?;
-        if cfg & (PLL_CFG_ENABLE | PLL_CFG_LOCKED) != (PLL_CFG_ENABLE | PLL_CFG_LOCKED)
-            || cfg & PLL_CFG_BYPASS != 0
+        let word = rd(dom.alt_src)?;
+        let input = decode_clock_mux_input(word)?;
+        if dom.has_alt_pll_submux
+            && input == MUX_INPUT_SPPLL1
+            && (word & SYS2CLK_ALT_SRC_PLL_BIT) != 0
         {
-            return None;
-        }
-        let coeff = rd(dom.pll_coeff)?;
-        let m = u64::from(coeff & 0xff);
-        let n = i32::from(((coeff >> 8) & 0xff) as u8);
-        let pl = u64::from((coeff >> 16) & 0x3f);
-        if m == 0 || n == 0 || pl == 0 {
-            return None;
-        }
-        let sdm_din = match dom.sdm {
-            PllSdmRegs::GpcNaPll { cfg2, dvfs1 } => {
-                if (rd(dvfs1)? & GPCPLL_DVFS1_EN_SDM) != 0 {
-                    // `_nv021016rm` `0x23bd1f`: committed signed 8-bit SDM in `0x13700c[7:0] << 8`.
-                    Some(i32::from((rd(cfg2)? & 0xff) as i8) << 8)
-                } else {
-                    None
-                }
-            }
-            PllSdmRegs::SdmVco { cfg2, ssd0 } => {
-                if (rd(cfg2)? & PLL_CFG2_EN_SDM) != 0 {
-                    Some(i32::from((rd(ssd0)? >> 16) as i16))
-                } else {
-                    None
-                }
-            }
-        };
-        let vco_khz = if let Some(sdm_din) = sdm_din {
-            if !(-4096..=4096).contains(&sdm_din) {
-                return None;
-            }
-            let num = n * FRACTION_SCALE + sdm_din + FRACTION_SCALE / 2;
-            if num <= 0 {
-                return None;
-            }
-            u64::from(ref_khz).checked_mul(num as u64)? / (m * FRACTION_SCALE as u64)
+            let pll_khz = read_2x_pll_khz(rd, crystal_khz, sppll0_khz, sppll1_khz, dom)?;
+            read_ldiv_khz(rd, dom.alt_src, dom.alt_ldiv, word, pll_khz, 8)?
         } else {
-            u64::from(ref_khz).checked_mul(n as u64)? / m
-        };
-        u32::try_from(vco_khz / pl).ok().filter(|&khz| khz != 0)?
+            read_onesrc_from_word_khz(
+                rd,
+                crystal_khz,
+                sppll0_khz,
+                sppll1_khz,
+                dom.alt_src,
+                dom.alt_ldiv,
+                word,
+                input,
+            )?
+        }
+    } else {
+        read_2x_pll_khz(rd, crystal_khz, sppll0_khz, sppll1_khz, dom)?
     };
     let khz = out_2x_khz / 2;
     if khz == 0 {
@@ -405,6 +484,91 @@ mod tests {
     }
 
     #[test]
+    fn reads_gm107_sys2clk_alt_submux_syspll() {
+        // Quadro K2200 (GM107, 10de:13ba / 10de:1097) P0: SEL_VCO bit 7 clear,
+        // 0x13717c = 0x6000_0103 (input 13 + bit 30 selects SYSPLL, not SPPLL1).
+        let base = |alt_src: u32, alt_ldiv: u32, pll_coeff: u32| {
+            [
+                (CRYSTAL_STRAP, 0x8040_008a),
+                (SEL_VCO, 0x0000_0005),
+                (SPPLL0_CFG, 0x0103_0005),
+                (SPPLL0_COEFF, 0x0506_3c01),
+                (SPPLL1_CFG, 0x0103_0005),
+                (SPPLL1_COEFF, 0x0506_3c01),
+                (SYS2CLK.alt_src, alt_src),
+                (SYS2CLK.alt_ldiv, alt_ldiv),
+                (SYS2CLK.ref_src, 0x0000_0003),
+                (SYS2CLK.ref_ldiv, 0x8120_0202),
+                (SYS2CLK.pll_cfg, 0x0003_0005),
+                (SYS2CLK.pll_coeff, pll_coeff),
+                (0x13_70ec, 0x0000_0000),
+            ]
+        };
+        let k2200_p0 = base(0x6000_0103, 0x8120_0002, 0x0001_481f);
+        assert_eq!(
+            live_core_clocks_khz(|reg| lookup(&k2200_p0, reg)).sys_khz,
+            Some(940_645)
+        );
+        let gtx750ti_p0 = base(0x6000_0103, 0x8120_0002, 0x0001_220f);
+        assert_eq!(
+            live_core_clocks_khz(|reg| lookup(&gtx750ti_p0, reg)).sys_khz,
+            Some(918_000)
+        );
+        let boot_sppll0 = base(0x6000_0003, 0x8120_0002, 0x0001_481f);
+        assert_eq!(
+            live_core_clocks_khz(|reg| lookup(&boot_sppll0, reg)).sys_khz,
+            Some(405_000)
+        );
+        let div2_syspll = base(0x6000_0103, 0x8120_0202, 0x0001_220f);
+        assert_eq!(
+            live_core_clocks_khz(|reg| lookup(&div2_syspll, reg)).sys_khz,
+            Some(459_000)
+        );
+        // Unlocked SYSPLL (bit 17 clear) must yield None.
+        assert_eq!(
+            live_core_clocks_khz(|reg| {
+                if reg == SYS2CLK.pll_cfg {
+                    Some(0x0001_0005)
+                } else {
+                    lookup(&k2200_p0, reg)
+                }
+            })
+            .sys_khz,
+            None
+        );
+        // Bypassed SYSPLL (bit 1 set) must yield None.
+        assert_eq!(
+            live_core_clocks_khz(|reg| {
+                if reg == SYS2CLK.pll_cfg {
+                    Some(0x0003_0007)
+                } else {
+                    lookup(&k2200_p0, reg)
+                }
+            })
+            .sys_khz,
+            None
+        );
+        // Mid-read switch on SYS2CLK alt_src must yield None.
+        let mut alt_reads = 0usize;
+        assert_eq!(
+            live_core_clocks_khz(|reg| {
+                if reg == SYS2CLK.alt_src {
+                    alt_reads += 1;
+                    Some(if alt_reads >= 2 {
+                        0x6000_0003
+                    } else {
+                        0x6000_0103
+                    })
+                } else {
+                    lookup(&k2200_p0, reg)
+                }
+            })
+            .sys_khz,
+            None
+        );
+    }
+
+    #[test]
     fn rejects_pri_errors_unlocked_pll_and_mid_read_switch() {
         let mut sel_reads = 0usize;
         let clocks = live_core_clocks_khz(|reg| {
@@ -422,5 +586,62 @@ mod tests {
         assert_eq!(clocks.xbar_khz, None);
         assert_eq!(clocks.sys_khz, Some(405_000));
         assert_eq!(clocks.nvd_khz, Some(648_000));
+    }
+
+    #[test]
+    fn sys2clk_input13_bit30_clear_stays_on_sppll1() {
+        let state = [
+            (CRYSTAL_STRAP, 0x8040_008a),
+            (SEL_VCO, 0x0000_0000),
+            (SPPLL0_CFG, 0x0103_0005),
+            (SPPLL0_COEFF, 0x0506_3c01),
+            (SPPLL1_CFG, 0x0103_0005),
+            (SPPLL1_COEFF, 0x0506_3c01),
+            // Input 13 (0x103) with bit 30 CLEAR (0x2000_0103) must stay on SPPLL1 (810 MHz),
+            // NOT SYSPLL (940.645 MHz).
+            (SYS2CLK.alt_src, 0x2000_0103),
+            (SYS2CLK.alt_ldiv, 0x8120_0002),
+            (SYS2CLK.ref_src, 0x0000_0003),
+            (SYS2CLK.ref_ldiv, 0x8120_0202),
+            (SYS2CLK.pll_cfg, 0x0003_0005),
+            (SYS2CLK.pll_coeff, 0x0001_481f),
+            (0x13_70ec, 0x0000_0000),
+        ];
+        assert_eq!(
+            live_core_clocks_khz(|reg| lookup(&state, reg)).sys_khz,
+            Some(810_000)
+        );
+    }
+
+    #[test]
+    fn gpc2clk_and_xbar2clk_input13_bit30_set_stay_on_sppll1() {
+        let state = [
+            (CRYSTAL_STRAP, 0x8040_008a),
+            (SEL_VCO, 0x0000_0000),
+            (SPPLL0_CFG, 0x0103_0005),
+            (SPPLL0_COEFF, 0x0506_3c01),
+            (SPPLL1_CFG, 0x0103_0005),
+            (SPPLL1_COEFF, 0x0506_3c01),
+            // Input 13 (0x103) with bit 30 SET (0x6000_0103) must stay on SPPLL1 (810 MHz)
+            // for GPC2CLK and XBAR2CLK because only SYS2CLK has the bit-30 SYSPLL sub-mux.
+            (GPC2CLK.alt_src, 0x6000_0103),
+            (GPC2CLK.alt_ldiv, 0x8710_0002),
+            (GPC2CLK.ref_src, 0x0000_0003),
+            (GPC2CLK.ref_ldiv, 0x8710_0606),
+            (GPC2CLK.pll_cfg, 0x0003_0025),
+            (GPC2CLK.pll_coeff, 0x0001_2908),
+            (0x13_700c, 0x0200_f4f4),
+            (0x13_7014, 0xe600_1e00),
+            (XBAR2CLK.alt_src, 0x6000_0103),
+            (XBAR2CLK.alt_ldiv, 0x8120_0002),
+            (XBAR2CLK.ref_src, 0x0000_0003),
+            (XBAR2CLK.ref_ldiv, 0x8120_0202),
+            (XBAR2CLK.pll_cfg, 0x0003_0005),
+            (XBAR2CLK.pll_coeff, 0x0001_4a1d),
+            (0x13_704c, 0x0000_0000),
+        ];
+        let clocks = live_core_clocks_khz(|reg| lookup(&state, reg));
+        assert_eq!(clocks.gpc_khz, Some(810_000));
+        assert_eq!(clocks.xbar_khz, Some(810_000));
     }
 }

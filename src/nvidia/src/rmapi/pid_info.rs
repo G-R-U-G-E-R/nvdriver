@@ -33,21 +33,11 @@ const INDEX_VIDEO_MEMORY_USAGE: u32 = 0;
 const PARTITION_INVALID: u32 = u32::MAX;
 
 fn get(buf: &[u8], offset: usize) -> u32 {
-    u32::from_le_bytes([
-        buf[offset],
-        buf[offset + 1],
-        buf[offset + 2],
-        buf[offset + 3],
-    ])
+    crate::le::idx::u32(buf, offset)
 }
 
 fn put(buf: &mut [u8], offset: usize, value: u32) {
-    let bytes = value.to_le_bytes();
-    let mut i = 0;
-    while i < 4 {
-        buf[offset + i] = bytes[i];
-        i += 1;
-    }
+    crate::le::idx::put_u32(buf, offset, value);
 }
 
 fn get64(buf: &[u8], offset: usize) -> u64 {
@@ -127,9 +117,7 @@ pub fn pid_info_begin(params: &mut [u8]) -> Result<usize, NvStatus> {
         put(params, entry + PID_INFO_SMC + 4, PARTITION_INVALID);
         let mut result = status::INVALID_ARGUMENT;
         if get(params, entry + 4) == INDEX_VIDEO_MEMORY_USAGE {
-            for b in params[entry + PID_INFO_DATA..entry + PID_INFO_SMC].iter_mut() {
-                *b = core::hint::black_box(0);
-            }
+            crate::le::idx::zero(&mut params[entry + PID_INFO_DATA..entry + PID_INFO_SMC]);
             if get(params, entry) != 0 {
                 result = status::OK;
             }
@@ -142,20 +130,27 @@ pub fn pid_info_begin(params: &mut [u8]) -> Result<usize, NvStatus> {
 
 /// Adds one video memory object of a client of process `pid` to every entry of a begun `GET_PID_INFO` answer that
 /// asks for that process: `memPrivate`, `memSharedOwned` or `memSharedDuped`. The protected counters stay 0
-/// (no confidential computing here).
-pub fn pid_info_add(params: &mut [u8], count: usize, pid: u32, bytes: u64, share: VideoShare) {
+/// (no confidential computing here). `share` is called once, and only when an entry asks for the process.
+pub fn pid_info_add(
+    params: &mut [u8],
+    count: usize,
+    pid: u32,
+    bytes: u64,
+    share: impl Fn() -> VideoShare,
+) {
     if pid == 0 {
         return;
     }
-    let field = match share {
-        VideoShare::Private => 0,
-        VideoShare::Owned => 8,
-        VideoShare::Duped => 16,
-    };
+    let mut field = None;
     let mut i = 0;
     while i < count {
         let entry = 8 + PID_INFO * i;
         if get(params, entry) == pid && get(params, entry + 4) == INDEX_VIDEO_MEMORY_USAGE {
+            let field = *field.get_or_insert_with(|| match share() {
+                VideoShare::Private => 0,
+                VideoShare::Owned => 8,
+                VideoShare::Duped => 16,
+            });
             let at = entry + PID_INFO_DATA + field;
             put64(params, at, get64(params, at).saturating_add(bytes));
         }
@@ -258,13 +253,13 @@ mod tests {
         let mut p = info_request(&[(4100, 0), (4100, 0), (0, 0), (4200, 1), (4300, 0)]);
         let n = pid_info_begin(&mut p).unwrap();
         assert_eq!(n, 5);
-        pid_info_add(&mut p, n, 4100, 256 << 20, VideoShare::Private);
-        pid_info_add(&mut p, n, 4100, 4 << 20, VideoShare::Private);
-        pid_info_add(&mut p, n, 4100, 2 << 20, VideoShare::Owned);
-        pid_info_add(&mut p, n, 4100, 1 << 20, VideoShare::Duped);
-        pid_info_add(&mut p, n, 4200, 8 << 20, VideoShare::Private); // its entry asks another index
-        pid_info_add(&mut p, n, 0, 8 << 20, VideoShare::Private); // a kernel client
-        pid_info_add(&mut p, n, 9999, 8 << 20, VideoShare::Private); // not asked for
+        pid_info_add(&mut p, n, 4100, 256 << 20, || VideoShare::Private);
+        pid_info_add(&mut p, n, 4100, 4 << 20, || VideoShare::Private);
+        pid_info_add(&mut p, n, 4100, 2 << 20, || VideoShare::Owned);
+        pid_info_add(&mut p, n, 4100, 1 << 20, || VideoShare::Duped);
+        pid_info_add(&mut p, n, 4200, 8 << 20, || unreachable!()); // its entry asks another index
+        pid_info_add(&mut p, n, 0, 8 << 20, || unreachable!()); // a kernel client
+        pid_info_add(&mut p, n, 9999, 8 << 20, || unreachable!()); // not asked for
 
         for i in [0, 1] {
             let e = 8 + PID_INFO * i;

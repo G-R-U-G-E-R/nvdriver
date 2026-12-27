@@ -82,10 +82,7 @@ pub struct Loader {
     pub data_size: u32,
 }
 fn field(bytes: &[u8], offset: usize) -> Result<u32, Error> {
-    bytes
-        .get(offset..offset + 4)
-        .map(|word| u32::from_le_bytes([word[0], word[1], word[2], word[3]]))
-        .ok_or(Error::Descriptor)
+    crate::le::get::u32(bytes, offset).ok_or(Error::Descriptor)
 }
 impl Loader {
     /// A descriptor record as the driver object stores it. A record whose
@@ -395,7 +392,7 @@ impl<'a> Entry<'a> {
     }
 }
 fn word(bytes: &mut [u8], offset: usize, value: u32) {
-    bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    crate::le::idx::put_u32(bytes, offset, value);
 }
 
 /// Original043236 request1 plus016949 registration arithmetic. These are
@@ -474,11 +471,11 @@ fn loader_boot_descriptor(
         *b = core::hint::black_box(0);
     }
     word(output, 0x20, dma_context);
-    output[0x24..0x2c].copy_from_slice(&code.to_le_bytes());
+    crate::le::idx::put_u64(output, 0x24, code);
     word(output, 0x2c, loader.code_offset);
     word(output, 0x30, loader.code_size);
     word(output, 0x3c, loader.app_entry);
-    output[0x40..0x48].copy_from_slice(&data.to_le_bytes());
+    crate::le::idx::put_u64(output, 0x40, data);
     word(output, 0x48, loader.data_size);
     if let Some(offset) = arguments {
         word(output, 0x4c, 1);

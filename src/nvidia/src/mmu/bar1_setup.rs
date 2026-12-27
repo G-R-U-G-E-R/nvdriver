@@ -492,6 +492,13 @@ fn bar2_mapping_entry(plan: &Plan, offset: u32, address: u64) -> Result<(u32, u6
     Ok((at, entry))
 }
 
+#[inline]
+fn word64(value: u64) -> [u8; 8] {
+    let mut buf = [0u8; 8];
+    crate::le::idx::put_u64(&mut buf, 0, value);
+    buf
+}
+
 fn publish_bar2_entry<I: Io>(
     io: &mut I,
     plan: &Plan,
@@ -499,7 +506,7 @@ fn publish_bar2_entry<I: Io>(
     entry: u64,
     policy: Invalidate,
 ) -> Result<(), NvStatus> {
-    io.bar2_copy_to(at, &entry.to_le_bytes())?;
+    io.bar2_copy_to(at, &word64(entry))?;
     unmap_kept(io, plan)?;
     policy.complete(bar2_setup::invalidate_bar(io, plan))
 }
@@ -533,7 +540,7 @@ fn words(low: u64, high: u64) -> [u8; 16] {
     let mut entry = [0u8; 16];
     for (destination, source) in entry
         .iter_mut()
-        .zip(low.to_le_bytes().into_iter().chain(high.to_le_bytes()))
+        .zip(word64(low).into_iter().chain(word64(high)))
     {
         *destination = core::hint::black_box(source);
     }
@@ -878,7 +885,7 @@ impl Space {
     fn unwind_create<I: Io>(&mut self, io: &mut I, plan: &Plan) -> Result<(), NvStatus> {
         let made = usize::from(self.upper_count);
         let parent = self.upper_level(made - 1)?;
-        Self::copy_run(io, plan, parent.bar2, &SPARSE.to_le_bytes(), 1)?;
+        Self::copy_run(io, plan, parent.bar2, &word64(SPARSE), 1)?;
         if let Ok(address) = io.allocate_level(LevelRequest::Page)? {
             // Not executed by the oracle: the second request succeeding. The
             // page is returned and the failure stands.
@@ -952,7 +959,7 @@ impl Space {
                 io,
                 plan,
                 parent.bar2,
-                &bar2_setup::directory_pointer(level.address).to_le_bytes(),
+                &word64(bar2_setup::directory_pointer(level.address)),
                 1,
             )?;
         }
@@ -960,7 +967,7 @@ impl Space {
         let full = (self.inputs.aperture / DIRECTORY) as usize;
         let partial_slots = ((self.inputs.aperture % DIRECTORY) / SLOT) as usize;
         if full != 0 {
-            Self::copy_run(io, plan, lowest.bar2, &SPARSE.to_le_bytes(), full)?;
+            Self::copy_run(io, plan, lowest.bar2, &word64(SPARSE), full)?;
         }
         if partial_slots != 0 {
             // An aperture ending inside a 512 MiB PDE1 entry (e.g. 256 MiB BAR1 on
@@ -995,7 +1002,7 @@ impl Space {
                 io,
                 plan,
                 lowest.bar2 + (full * 8) as u32,
-                &bar2_setup::directory_pointer(level.address).to_le_bytes(),
+                &word64(bar2_setup::directory_pointer(level.address)),
                 1,
             )?;
             Self::copy_run(io, plan, level.bar2, &wide(SPARSE), partial_slots)?;
@@ -1404,7 +1411,7 @@ impl Space {
                             io,
                             plan,
                             big.bar2 + (first * 8) as u32,
-                            &SPARSE.to_le_bytes(),
+                            &word64(SPARSE),
                             count,
                         )?;
                         tables.small_sparse &= !set;
@@ -1417,7 +1424,7 @@ impl Space {
                             io,
                             plan,
                             small.bar2 + (first * 0x80) as u32,
-                            &SPARSE.to_le_bytes(),
+                            &word64(SPARSE),
                             count * 16,
                         )?;
                         tables.small_mapped &= !set;
@@ -1477,12 +1484,12 @@ impl Space {
         )?;
         let mut big_sparse = 0;
         if sparse {
-            Self::copy_run(io, plan, big.bar2, &SPARSE.to_le_bytes(), first)?;
+            Self::copy_run(io, plan, big.bar2, &word64(SPARSE), first)?;
             Self::copy_run(
                 io,
                 plan,
                 big.bar2 + ((first + count) * 8) as u32,
-                &SPARSE.to_le_bytes(),
+                &word64(SPARSE),
                 GROUPS - first - count,
             )?;
             big_sparse = !groups(first, count);
@@ -1581,7 +1588,7 @@ impl Space {
             io,
             plan,
             lowest.bar2 + u32::from(span.directory) * 8,
-            &bar2_setup::directory_pointer(level.address).to_le_bytes(),
+            &word64(bar2_setup::directory_pointer(level.address)),
             1,
         )?;
         Self::copy_run(io, plan, level.bar2, &wide(SPARSE), span.first_slot)?;
@@ -1711,10 +1718,7 @@ impl Space {
                 }
                 for index in 0..count {
                     let entry = page_entry(physical + index as u64 * GROUP, mapping.read_only)?;
-                    io.bar2_copy_to(
-                        big.bar2 + ((first + index) * 8) as u32,
-                        &entry.to_le_bytes(),
-                    )?;
+                    io.bar2_copy_to(big.bar2 + ((first + index) * 8) as u32, &word64(entry))?;
                 }
                 unmap_kept(io, plan)?;
                 tables.big_sparse &= !set;
@@ -1747,12 +1751,12 @@ impl Space {
                         1,
                     )?;
                     if big.is_none() && before == Slot::Sparse {
-                        Self::copy_run(io, plan, small.bar2, &SPARSE.to_le_bytes(), first * 16)?;
+                        Self::copy_run(io, plan, small.bar2, &word64(SPARSE), first * 16)?;
                         Self::copy_run(
                             io,
                             plan,
                             small.bar2 + ((first + count) * 0x80) as u32,
-                            &SPARSE.to_le_bytes(),
+                            &word64(SPARSE),
                             (GROUPS - first - count) * 16,
                         )?;
                         tables.small_sparse = !set;
@@ -1777,7 +1781,7 @@ impl Space {
                 let entry = page_entry(mapping.address + page * PAGE, mapping.read_only)?;
                 io.bar2_copy_to(
                     small.bar2 + ((first * 16 + index) * 8) as u32,
-                    &entry.to_le_bytes(),
+                    &word64(entry),
                 )?;
             }
             unmap_kept(io, plan)?;
@@ -1976,7 +1980,7 @@ impl Space {
                             io,
                             plan,
                             big.bar2 + (first * 8) as u32,
-                            &SPARSE.to_le_bytes(),
+                            &word64(SPARSE),
                             count,
                         )?;
                         tables.big_mapped &= !set;
@@ -2003,7 +2007,7 @@ impl Space {
                             io,
                             plan,
                             small.bar2 + (first * 0x80) as u32,
-                            &SPARSE.to_le_bytes(),
+                            &word64(SPARSE),
                             count * 16,
                         )?;
                         tables.small_mapped &= !set;
