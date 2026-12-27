@@ -2517,22 +2517,24 @@ fn probe_domain_ladder<B: TuneBackend>(
                     }
                     ProbeOutcome::Passed { .. } | ProbeOutcome::Failed { .. } => unreachable!(),
                 };
-                restore_after_interrupt(
-                    backend,
-                    store,
-                    state_path,
-                    gpu,
-                    domain,
-                    param,
-                    safe_prior,
-                    prev_status,
-                )?;
-                if mode.is_rail(gpu.family)
+                let standalone_rail = mode.is_rail(gpu.family)
+                    && domain == ClockDomain::Gpc
                     && matches!(result, LadderResult::AbortedNonFault)
-                    && !backend.watch_owns_faults()
-                {
-                    // Attribute preserved late faults through the normal live
-                    // policy after the pre-trial profile has been restored.
+                    && !backend.watch_owns_faults();
+                // A durable SM demotion supersedes the pre-trial target.
+                if !standalone_rail || !recover_unconfirmed_sm(backend, store, state_path, gpu)? {
+                    restore_after_interrupt(
+                        backend,
+                        store,
+                        state_path,
+                        gpu,
+                        domain,
+                        param,
+                        safe_prior,
+                        prev_status,
+                    )?;
+                }
+                if standalone_rail {
                     flush_kmsg_before_probe(backend, store, state_path, filter_gpu)?;
                 }
                 return Ok(result);
@@ -3237,6 +3239,50 @@ fn demote_sm(p: &mut GpuProfile, mode: ClockMode, volt: bool, fault: &FaultKind)
         return Some(0);
     }
     p.demote_with_gpc_ladder(mode.gpc_ladder(p.family, volt), rail)
+}
+
+/// A standalone probe has no watcher to retain an Xid after a failed
+/// restore. Persist the decision against the hardware identity pinned at
+/// trial start before the first fallible map operation. The unobserved
+/// request is not a crash, nor a new certified ceiling.
+fn recover_unconfirmed_sm<B: TuneBackend>(
+    backend: &mut B,
+    store: &mut ProfileStore,
+    path: Option<&Path>,
+    gpu: &DiscoveredGpu,
+) -> io::Result<bool> {
+    let mut events = backend.drain_kmsg_events();
+    let boot = backend.current_boot_id();
+    let ours = |ev: &FaultEvent| {
+        ev.kind.is_sm()
+            && resolve_fault_gpu(std::slice::from_ref(gpu), ev).is_some()
+            && !is_fault_before_reset(store, &gpu.id, ev, boot.as_deref())
+    };
+    let fault = events
+        .iter()
+        .find(|ev| matches!(ev.kind, FaultKind::UnconfirmedSm { .. }) && ours(ev))
+        .cloned();
+    let Some(fault) = fault else {
+        backend.requeue_kmsg_events(events);
+        return Ok(false);
+    };
+    // All of these SM records predate the first recovery delivery. Apply
+    // one decision per ceiling and leave unrelated records in order.
+    events.retain(|ev| !ours(ev));
+    backend.requeue_kmsg_events(events);
+    let p = store
+        .profiles
+        .get_mut(&gpu.id)
+        .ok_or_else(|| io::Error::other("missing Rail trial profile"))?;
+    p.testing_domain = ClockDomain::None;
+    p.testing_ndiv = 0;
+    demote_sm(p, ClockMode::Sxm2Rail, false, &fault.kind)
+        .ok_or_else(|| io::Error::other("no Rail SM recovery target"))?;
+    p.pending_sync_gpc = true;
+    save_if_enabled(store, path)?;
+    check_owner(backend.clock_mode()?, ClockMode::Sxm2Rail)?;
+    reconcile_and_apply_filtered(backend, store, path, Some(&gpu.id))?;
+    Ok(true)
 }
 
 fn stored_gpc(store: &ProfileStore, id: &str) -> u16 {
@@ -4000,6 +4046,7 @@ mod tests {
         deferred: bool,
         watching: bool,
         late_sm: bool,
+        reject_sm_recovery: bool,
         boot_id: Option<String>,
         kmsg_clock_us: Option<u64>,
     }
@@ -4042,6 +4089,7 @@ mod tests {
                 deferred: false,
                 watching: false,
                 late_sm: false,
+                reject_sm_recovery: false,
                 boot_id: Some("mock-boot-1".into()),
                 kmsg_clock_us: Some(1_000_000),
             }
@@ -4167,6 +4215,9 @@ mod tests {
         ) -> ProbeOutcome {
             self.probes.push((ClockDomain::Gpc, ndiv));
             if self.late_sm {
+                if self.reject_sm_recovery {
+                    self.fail_next_write = Some(("v100_p0_gpc_ndiv_map".into(), true));
+                }
                 self.kmsg
                     .push(rail_event(&gpu.bdf, FaultKind::UnconfirmedSm { xid: 13 }));
                 return ProbeOutcome::SetupError {
@@ -4980,6 +5031,46 @@ mod tests {
             gpu_id: None,
             kmsg_ts_us: None,
             kind,
+        }
+    }
+
+    #[test]
+    fn standalone_unconfirmed_sm_survives_rejected_recovery_and_restart() {
+        let bdf = "0000:03:00.0";
+        let param = "v100_p0_gpc_ndiv_map";
+        for (prior, next) in [(160, 152), (0, 0)] {
+            let path =
+                std::env::temp_dir().join(format!("sm-restart-{}-{prior}", sys::current_pid()));
+            let mut b = MockBackend::with_v100(bdf, 33, 74, 172);
+            b.mode = ClockMode::Sxm2Rail;
+            let gpu = b.gpus[0].clone();
+            let mut store = ProfileStore::new();
+            if prior != 0 {
+                let mut p = GpuProfile::new_for_gpu(&gpu);
+                p.gpc_ndiv = prior;
+                p.status = ProfileStatus::Calibrated;
+                store.profiles.insert(gpu.id.clone(), p);
+            }
+            b.late_sm = true;
+            b.reject_sm_recovery = true;
+            assert!(calibrate_gpus(&mut b, &mut store, Some(&path), None, true).is_err());
+            assert_eq!(b.probes, [(ClockDomain::Gpc, 172)]);
+            assert_eq!(b.maps[param].exact_value(bdf), Some(172));
+            let mut saved = ProfileStore::load(&path).unwrap();
+            let p = &saved.profiles[&gpu.id];
+            assert_eq!((p.gpc_ndiv, p.gpc_min_bad_ndiv), (next, prior));
+            assert_eq!((p.testing_domain, p.testing_ndiv), (ClockDomain::None, 0));
+            assert!(p.pending_sync_gpc);
+            let mut fresh = MockBackend::with_v100(bdf, 33, 74, 172);
+            fresh.mode = ClockMode::Sxm2Rail;
+            fresh.maps = b.maps;
+            reconcile_and_apply(&mut fresh, &mut saved, Some(&path)).unwrap();
+            assert_eq!(fresh.maps[param].exact_value(bdf), Some(next));
+            let disk = ProfileStore::load(&path).unwrap();
+            let p = &disk.profiles[&gpu.id];
+            assert!(!p.pending_sync_gpc);
+            assert_eq!((p.gpc_ndiv, p.gpc_min_bad_ndiv), (next, prior));
+            std::fs::remove_file(path).unwrap();
         }
     }
 
