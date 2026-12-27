@@ -129,18 +129,18 @@ class CudaMatrixTests(unittest.TestCase):
                     matrix = load_matrix(optimization)
                     lib = PitchedRuntime("strided")
 
-                    def copy(dst, src, size, kind, *stream):
+                    def copy(dst, src, size, kind, *stream, _corrupt=corrupt):
                         ctypes.memmove(dst, src, size)
-                        if corrupt and kind == 2 and dst._type_ is not ctypes.c_char:
+                        if _corrupt and kind == 2 and dst._type_ is not ctypes.c_char:
                             dst[len(dst) // 2] ^= 1
                         return 0
 
                     lib.cudaMemcpy = lib.cudaMemcpyAsync = copy
                     lib.cudaMallocHost = lib.cudaMalloc
                     lib.cudaFreeHost = lib.cudaFree
-                    lib.cudaMallocAsync = lambda out, size, s: lib.cudaMalloc(out, size)
-                    lib.cudaFreeAsync = lambda ptr, s: lib.cudaFree(ptr)
-                    lib.cudaMemsetAsync = lambda ptr, val, size, s: lib.cudaMemset(ptr, val, size)
+                    lib.cudaMallocAsync = lambda out, size, s, _lib=lib: _lib.cudaMalloc(out, size)
+                    lib.cudaFreeAsync = lambda ptr, s, _lib=lib: _lib.cudaFree(ptr)
+                    lib.cudaMemsetAsync = lambda ptr, val, size, s, _lib=lib: _lib.cudaMemset(ptr, val, size)
                     for name in ("cudaStreamCreate", "cudaStreamWaitEvent", "cudaStreamSynchronize",
                                  "cudaEventCreate", "cudaEventRecord", "cudaEventSynchronize",
                                  "cudaEventElapsedTime"):
@@ -174,11 +174,11 @@ class CudaMatrixTests(unittest.TestCase):
                         out._obj.value = 65536
                         return 0
 
-                    def download(dst, ptr, size):
+                    def download(dst, ptr, size, *, _replies=replies, _corrupt=corrupt):
                         self.assertEqual(size, ctypes.sizeof(dst))
-                        base = next(replies)
+                        base = next(_replies)
                         dst[:] = [base + i for i in range(len(dst))]
-                        if corrupt:
+                        if _corrupt:
                             dst[513] ^= 1
                         return 0
 
@@ -190,8 +190,8 @@ class CudaMatrixTests(unittest.TestCase):
                     processes.Queue.return_value.get.return_value = ("OK", "mem_and_event_ipc_ok")
                     output = io.StringIO()
 
-                    def find_lib(names):
-                        return cu if "libcuda.so.1" in names else rt
+                    def find_lib(names, *, _cu=cu, _rt=rt):
+                        return _cu if "libcuda.so.1" in names else _rt
 
                     with (
                         patch.object(matrix, "_find_lib", side_effect=find_lib),
@@ -210,27 +210,27 @@ class CudaMatrixTests(unittest.TestCase):
         for optimization in (0, 1):
             matrix = load_matrix(optimization)
 
-            def run(rt, cu=None):
+            def run(rt, cu=None, *, _matrix=matrix):
                 report = io.StringIO()
 
                 def find_lib(names):
                     return cu if cu and "libcuda.so.1" in names else rt
 
                 with (
-                    patch.object(matrix, "_find_lib", side_effect=find_lib),
-                    patch.object(matrix.multiprocessing, "get_context"),
+                    patch.object(_matrix, "_find_lib", side_effect=find_lib),
+                    patch.object(_matrix.multiprocessing, "get_context"),
                     contextlib.redirect_stdout(report),
                 ):
-                    matrix.main()
+                    _matrix.main()
                 return report.getvalue()
 
             for phase in ("stream", "async", "lookup", "registered_copy"):
                 with self.subTest(optimization=optimization, phase=phase):
                     rt = PitchedRuntime("strided")
                     rt.cudaMallocHost = rt.cudaMalloc
-                    rt.cudaMallocAsync = lambda out, size, stream: rt.cudaMalloc(out, size)
+                    rt.cudaMallocAsync = lambda out, size, stream, _rt=rt: _rt.cudaMalloc(out, size)
                     rt.cudaFreeHost = rt.cudaFree
-                    rt.cudaFreeAsync = Mock(side_effect=lambda ptr, stream: rt.cudaFree(ptr))
+                    rt.cudaFreeAsync = Mock(side_effect=lambda ptr, stream, _rt=rt: _rt.cudaFree(ptr))
                     rt.cudaStreamCreate = Mock(return_value=0)
                     rt.cudaEventCreate = Mock(return_value=0)
                     rt.cudaStreamSynchronize = Mock(return_value=0)
@@ -241,7 +241,9 @@ class CudaMatrixTests(unittest.TestCase):
                         rt.cudaHostGetDevicePointer = Mock(return_value=37)
                     elif phase == "registered_copy":
                         copy = rt.cudaMemcpy
-                        rt.cudaMemcpy = lambda dst, src, size, kind: 37 if kind == 3 else copy(dst, src, size, kind)
+                        rt.cudaMemcpy = (
+                            lambda dst, src, size, kind, _copy=copy: 37 if kind == 3 else _copy(dst, src, size, kind)
+                        )
 
                     output = run(rt)
                     self.assertIn("WORKLOAD_FAIL streams_events_pinned", output)
@@ -270,8 +272,8 @@ class CudaMatrixTests(unittest.TestCase):
                         out._obj.value = 65536
                         return 0
 
-                    def fail(*args):
-                        cu.calls.append(failed)
+                    def fail(*args, _cu=cu, _failed=failed):
+                        _cu.calls.append(_failed)
                         return 37
 
                     fail.__name__ = failed
@@ -315,10 +317,10 @@ class CudaMatrixTests(unittest.TestCase):
                 lib.cudaSetDevice = lambda device: 0
                 matrix = load_matrix(optimization)
 
-                def find_lib(name):
+                def find_lib(name, *, _lib=lib):
                     if Path(name).name.startswith("libggml"):
                         raise OSError("optional GGML library unavailable")
-                    return lib
+                    return _lib
 
                 self.load_library.side_effect = find_lib
                 processes = Mock()

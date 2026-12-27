@@ -1196,16 +1196,20 @@ pub fn boost_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
     target_gpc_ndiv: u16,
     delay_us: D,
 ) -> P0BoostStatus {
-    boost_gv100_p0_capped(regs, target_gpc_ndiv, u16::MAX, delay_us)
+    boost_gv100_p0_capped(regs, target_gpc_ndiv, u16::MAX, false, delay_us)
 }
 
 /// [`boost_gv100_p0`] with XBAR, NVD, and SYS held at or below `fabric_cap`
 /// ([`fallback_fabric_cap`]), on top of the limit the live `VID0_PWM` reading gives.
+///
+/// `lower_without_pwm` permits a clock-only reduction after a PWM read fault.
+/// The caller must have reserved recovery and retained the P0 baseline.
 #[inline(never)]
 pub fn boost_gv100_p0_capped<R: RegisterIo, D: FnMut(u32)>(
     regs: &mut R,
     target_gpc_ndiv: u16,
     fabric_cap: u16,
+    lower_without_pwm: bool,
     mut delay_us: D,
 ) -> P0BoostStatus {
     if target_gpc_ndiv == 0 {
@@ -1229,11 +1233,14 @@ pub fn boost_gv100_p0_capped<R: RegisterIo, D: FnMut(u32)>(
     let vid_pwm1 = rd(regs, VID0_PWM_1);
     let ldiv0 = rd(regs, LDIV_0);
     let ldiv1 = rd(regs, LDIV_1);
-    if is_bus_error(vid_pwm0) {
-        return P0BoostStatus::NafllNotReady(VID0_PWM_0);
-    }
-    if is_bus_error(vid_pwm1) {
-        return P0BoostStatus::NafllNotReady(VID0_PWM_1);
+    let pwm0_failed = is_bus_error(vid_pwm0);
+    if pwm0_failed || is_bus_error(vid_pwm1) {
+        // Permit only the bounded clock ramp after a PWM read fault (SD-200).
+        if lower_without_pwm && !is_bus_error(ldiv0) && !is_bus_error(ldiv1) {
+            let floor = orig_ndiv.map(|live| live.min(MIN_SAFE_GPC_NDIV));
+            let _ = ramp_naflls(regs, orig_ndiv, floor, &mut delay_us);
+        }
+        return P0BoostStatus::NafllNotReady(if pwm0_failed { VID0_PWM_0 } else { VID0_PWM_1 });
     }
     if is_bus_error(ldiv0) {
         return P0BoostStatus::NafllNotReady(LDIV_0);
@@ -1851,6 +1858,78 @@ mod tests {
         }
     }
 
+    #[test]
+    fn pwm_read_fault_allows_only_opted_in_clock_reductions() {
+        let start = [60, 140, 172, 172];
+        let capped = [60, 74, 74, 74];
+        let requests = NAFLLS.map(|base| base + NAFLL_OFF_SW_FREQ_REQ);
+        let mut mock = MockGv100::new(BOOT0_GV100);
+        for (requested, ndiv) in requests.into_iter().zip(start) {
+            mock.regs
+                .insert(requested, 0x3020_000c | (u32::from(ndiv) << 4));
+        }
+
+        for (enabled, pwm_fault, bad_register, rejected_write, expected) in [
+            (false, VID0_PWM_0, None, None, start),
+            (false, VID0_PWM_1, None, None, start),
+            (true, VID0_PWM_0, None, None, capped),
+            (true, VID0_PWM_1, None, None, capped),
+            (
+                true,
+                VID0_PWM_0,
+                Some((NAFLL_SYS + NAFLL_OFF_CTRL, 0)),
+                None,
+                start,
+            ),
+            (
+                true,
+                VID0_PWM_0,
+                Some((requests[3], 0xbad0_0ac0)),
+                None,
+                start,
+            ),
+            (true, VID0_PWM_0, Some((LDIV_0, 0xbad0_0001)), None, start),
+            (true, VID0_PWM_1, Some((LDIV_1, u32::MAX)), None, start),
+            (
+                true,
+                VID0_PWM_0,
+                None,
+                Some(requests[2]),
+                [60, 124, 172, 172],
+            ),
+        ] {
+            let mut device = MockGv100::new(BOOT0_GV100);
+            device.regs.clone_from(&mock.regs);
+            device.fail_read = Some(pwm_fault);
+            if let Some((offset, value)) = bad_register {
+                device.regs.insert(offset, value);
+            }
+
+            let mut device = Written(device, Vec::new(), rejected_write.unwrap_or(0));
+            let status = boost_gv100_p0_capped(&mut device, 172, u16::MAX, enabled, |_| {});
+            assert!(matches!(status, P0BoostStatus::NafllNotReady(_)));
+            if bad_register.is_none() {
+                assert_eq!(status, P0BoostStatus::NafllNotReady(pwm_fault));
+            }
+            let mut last = start;
+            for &(address, value) in &device.1 {
+                let domain = requests
+                    .iter()
+                    .position(|request| *request == address)
+                    .unwrap();
+                let requested = ((value >> 4) & 0x1ff) as u16;
+                assert!(requested < last[domain] && requested >= MIN_SAFE_GPC_NDIV);
+                if rejected_write != Some(address) {
+                    last[domain] = requested;
+                }
+            }
+            assert_eq!(last, expected);
+            if bad_register.is_none() {
+                assert_eq!(requested(&mut device.0), expected.map(u32::from));
+            }
+        }
+    }
+
     /// `VID0_PWM_0/1` for a rail voltage on the 6.25 mV grid.
     fn pwm_for(rail_uv: u32) -> (u32, u32) {
         let duty = (rail_uv - 300_000) / 6_250;
@@ -1947,7 +2026,7 @@ mod tests {
             gpu.0.regs.insert(base + NAFLL_OFF_SW_FREQ_REQ, req);
         }
         let fabric_cap = fallback_fabric_cap(gpc_cap);
-        let status = boost_gv100_p0_capped(&mut gpu, MIN_SAFE_GPC_NDIV, fabric_cap, |_| {});
+        let status = boost_gv100_p0_capped(&mut gpu, MIN_SAFE_GPC_NDIV, fabric_cap, false, |_| {});
         assert!(
             matches!(status, P0BoostStatus::Boosted { .. }),
             "{status:?}"
@@ -4007,13 +4086,13 @@ mod tests {
     }
 
     /// The writes so far, and a register that refuses them.
-    struct Written(MockGv100, Vec<u32>, u32);
+    struct Written(MockGv100, Vec<(u32, u32)>, u32);
     impl RegisterIo for Written {
         fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
             self.0.read32(offset)
         }
         fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
-            self.1.push(offset);
+            self.1.push((offset, value));
             if offset == self.2 {
                 return Err(NvStatus(0x40));
             }
@@ -4098,7 +4177,7 @@ mod tests {
             assert_eq!(requested(&mut gpu.0), ndivs, "{temp} C");
             // The clock requests in the order of their writes: true for XBAR, NVD and SYS, false for the GPC.
             let mut order: Vec<bool> = Vec::new();
-            for offset in &gpu.1 {
+            for (offset, _) in &gpu.1 {
                 let nafll = NAFLLS
                     .iter()
                     .position(|base| base + NAFLL_OFF_SW_FREQ_REQ == *offset);

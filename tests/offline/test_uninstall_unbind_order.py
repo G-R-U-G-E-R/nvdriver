@@ -120,7 +120,7 @@ def sandbox_works():
     probe = subprocess.run([bwrap, '--unshare-all', '--ro-bind', '/usr', '/usr',
                             '--symlink', 'usr/bin', '/bin', '--symlink', 'usr/lib', '/lib',
                             '--symlink', 'usr/lib64', '/lib64', '/usr/bin/true'],
-                           capture_output=True)
+                           check=False, capture_output=True)
     return probe.returncode == 0
 
 # An installed nvdriver lives under these paths; empty them so the script finds nothing to remove.
@@ -346,7 +346,7 @@ class UninstallUnbindOrder(unittest.TestCase):
             if fuser_same_rdev:
                 setup += '[ ! /dev/nvidia0-backup -ef /dev/nvidia-rs-rmapi-gpu0 ] || exit 90; '
             command += ['/bin/bash', '-c', setup + 'exec /bin/bash ' + entrypoint]
-            proc = subprocess.run(command, capture_output=True, text=True, timeout=15)
+            proc = subprocess.run(command, check=False, capture_output=True, text=True, timeout=15)
             events = (work / 'events').read_text().splitlines()
             self.assertEqual(proc.returncode, expected_rc, proc.stderr)
             self.assertFalse([e for e in events if e.startswith('unexpected:')], events)

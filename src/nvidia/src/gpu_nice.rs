@@ -2354,6 +2354,20 @@ impl GpuNiceTable {
         }
     }
 
+    /// The group `old` lives on under its handle `new`: so do its records.
+    pub fn rename_tsg(&mut self, client: u32, old: u32, new: u32) {
+        for tsg in self.tsgs.iter_mut() {
+            if tsg.active && (tsg.client, tsg.handle) == (client, old) {
+                tsg.handle = new;
+            }
+        }
+        for channel in self.channels.iter_mut() {
+            if channel.active && (channel.client, channel.tsg_handle) == (client, old) {
+                channel.tsg_handle = new;
+            }
+        }
+    }
+
     /// Removes a freed TSG, channel, or subdevice object from tracking.
     pub fn remove_object(&mut self, client: u32, object_handle: u32) {
         self.remove_tsg(client, object_handle);

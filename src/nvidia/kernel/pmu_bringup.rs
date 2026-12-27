@@ -1871,9 +1871,90 @@ impl Between for Level<'_> {
             .and_then(|fixed| fixed.software.skip_reset.ok())
             .map(|value| value.is_some_and(|value| value != 0));
     }
+
+    fn defer_fifo_unload(&self) -> bool {
+        self.runtime_retirement
+            .is_some_and(RuntimeRetirement::retains_hardware)
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    fn record_deferred_fifo_unload(&mut self, unload: crate::fifo_bringup::DeferredFifoUnload) {
+        if let Some(retirement) = self.runtime_retirement {
+            // SAFETY: `retirement.slot` owns the deferred `RuntimeHoldState` in `LIVE_ENGINES`.
+            unsafe {
+                crate::rmapi_node::set_runtime_deferred_fifo_unload(retirement.slot, unload);
+            }
+        }
+    }
+}
+
+/// Executes Graphics PostUnload `_nv033666rm` (`gr_fecs_start::post_unload`) over
+/// any `RegisterIo` implementation, shared by normal teardown (`Level::post_unload`)
+/// and deferred runtime recovery (`bar1_bringup::retire_engine_and_bar2`).
+pub(crate) fn run_post_unload_on_io<R: RegisterIo>(
+    io: &mut R,
+    pci: *mut core::ffi::c_void,
+    skip_reset: bool,
+) -> Result<(), i32> {
+    struct Post<'a, R>(&'a mut R);
+    impl<R: RegisterIo> RegisterIo for Post<'_, R> {
+        fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+            RegisterIo::read32(self.0, offset)
+        }
+        fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+            RegisterIo::write32(self.0, offset, value)
+        }
+    }
+    impl<R: RegisterIo> fecs::PostUnloadIo for Post<'_, R> {
+        fn delay_us(&mut self, microseconds: u32) -> Result<(), NvStatus> {
+            // SAFETY: scalar microsecond delay helper with no aliasing invariants.
+            unsafe { nv_rs_os_busy_us(microseconds) };
+            Ok(())
+        }
+    }
+    let notes = Notes(pci);
+    let status = fecs::post_unload(&mut Post(io), skip_reset);
+    notes.note(NOTE_POST_UNLOAD, status_code(status));
+    if status == Ok(NvStatus::OK) {
+        Ok(())
+    } else {
+        Err(-5)
+    }
+}
+
+/// Runs Graphics PostUnload `_nv033666rm` over a live `pci` handle during deferred
+/// runtime recovery once engine retirement (including IRQ quiescence) succeeds.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn run_post_unload_on_pci(
+    pci: *mut core::ffi::c_void,
+    skip_reset: bool,
+) -> Result<(), i32> {
+    if pci.is_null() {
+        return Err(-19);
+    }
+    if crate::rmapi_engine::pci_is_removed(pci) {
+        return Ok(());
+    }
+    let mut io = crate::rmapi_engine::PciCheckedIo(pci);
+    match run_post_unload_on_io(&mut io, pci, skip_reset) {
+        Ok(()) => Ok(()),
+        Err(_) if crate::rmapi_engine::pci_is_removed(pci) => Ok(()),
+        Err(err) => Err(err),
+    }
 }
 
 impl Level<'_> {
+    /// Returns `Some(skip_reset)` when Graphics PostUnload must run once deferred
+    /// engine retirement succeeds.
+    #[cfg(not(nv_rs_edu_guest))]
+    pub(crate) fn deferred_post_unload_skip_reset(&self) -> Option<bool> {
+        if self.falcons_started {
+            self.skip_reset
+        } else {
+            None
+        }
+    }
+
     /// Graphics PostUnload `_nv033666rm` (core `gr_fecs_start::post_unload`),
     /// after the host unload: Graphics is disabled in PMC, which stops FECS
     /// and GPCCS whatever the level's PMC restore finds to restore. Only
@@ -1882,24 +1963,8 @@ impl Level<'_> {
         let (true, Some(skip)) = (self.falcons_started, self.skip_reset) else {
             return;
         };
-        struct Post<'a>(&'a mut LockedGpuRegisters);
-        impl RegisterIo for Post<'_> {
-            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
-                RegisterIo::read32(self.0, offset)
-            }
-            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
-                RegisterIo::write32(self.0, offset, value)
-            }
-        }
-        impl fecs::PostUnloadIo for Post<'_> {
-            fn delay_us(&mut self, microseconds: u32) -> Result<(), NvStatus> {
-                unsafe { nv_rs_os_busy_us(microseconds) };
-                Ok(())
-            }
-        }
-        let notes = Notes(guard.pci_token());
-        let status = fecs::post_unload(&mut Post(guard), skip);
-        notes.note(NOTE_POST_UNLOAD, status_code(status));
+        let pci = guard.pci_token();
+        let _ = run_post_unload_on_io(guard, pci, skip);
     }
 }
 
@@ -2257,13 +2322,28 @@ mod retirement_tests {
         assert!(matches!(level_status(STEPS_ALL, Ok(())), (Ok(()), None)));
         let error = -16;
         for (startup, expected) in [(Ok(()), Err(-16)), (Err(-19), Err(-19))] {
-            let runtime_hold = Err(RuntimeHoldError::Retirement(RuntimeRetirement { startup, error, slot: 0 }));
+            let runtime_hold = Err(RuntimeHoldError::Retirement(RuntimeRetirement {
+                startup,
+                error,
+                slot: 0,
+                engine_retired: false,
+            }));
             let (result, runtime_retirement) = level_status(STEPS_ALL, runtime_hold);
 
             assert_eq!(result, expected);
-            assert_eq!(runtime_retirement.unwrap().error, error);
-            assert_eq!(bar1_diagnostic_status(Ok(()), Err(runtime_retirement.unwrap().error)), Err(error));
+            let retirement = runtime_retirement.unwrap();
+            assert_eq!(retirement.error, error);
+            assert!(retirement.retains_hardware());
+            assert_eq!(bar1_diagnostic_status(Ok(()), Err(retirement.error)), Err(error));
         }
+
+        let retired = RuntimeRetirement {
+            startup: Ok(()),
+            error,
+            slot: 0,
+            engine_retired: true,
+        };
+        assert!(!retired.retains_hardware());
     }
 
     #[cfg(not(nv_rs_edu_guest))]
@@ -3462,6 +3542,7 @@ fn run_runtime_engines(
                                                     nv_rs_core::gpu::gv100_p0_boost::fallback_fabric_cap(
                                                         tick_aux.wake_fallback_cap,
                                                     ),
+                                                    false,
                                                     |us| unsafe { nv_rs_os_busy_us(us) },
                                                 ) {
                                                     nv_rs_core::gpu::gv100_p0_boost::P0BoostStatus::Boosted {
@@ -4921,6 +5002,7 @@ fn run_runtime_engines(
                                                     nv_rs_core::gpu::gv100_p0_boost::fallback_fabric_cap(
                                                         tick_aux.wake_fallback_cap,
                                                     ),
+                                                    false,
                                                     |us| unsafe { nv_rs_os_busy_us(us) },
                                                 ) {
                                                     nv_rs_core::gpu::gv100_p0_boost::P0BoostStatus::Boosted {

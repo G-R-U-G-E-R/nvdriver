@@ -10888,21 +10888,62 @@ fn clock_event_counters_have_the_power_capping_time() {
     }
 }
 
-/// The reply of `0x2080a613` has the accumulated energy of a GV100 at `+0x1c` and `+0x30`.
+/// The reply of `0x2080a613` has the accumulated energy of a GV100 or physical Maxwell/Pascal GPU
+/// at `+0x1c` and `+0x30`, keeps the `0x3a65` template for virtual or non-Maxwell/Pascal GPUs, and
+/// refuses with `NOT_SUPPORTED` when `live_power_mw == 0`.
 #[test]
 fn power_monitor_status_has_the_gv100_energy() {
     let mj: u64 = 0x0000_0002_1234_5678;
-    for (boot0, device, want) in [(0x1400_00a1, 0x1db5, mj), (0x1320_00a1, 0x1b38, 0x3a65)] {
+    for (boot0, device, is_virtual, power_mw, want_st, want_mj) in [
+        (0x1400_00a1, 0x1db5, false, 61_500, 0, mj),
+        (0x1340_00a1, 0x1bb3, false, 24_600, 0, mj),
+        (0x1320_00a1, 0x1b38, false, 61_500, 0, mj),
+        (0x1170_00a1, 0x1380, false, 35_000, 0, mj),
+        (0x0e40_00a1, 0x1180, false, 45_000, 0, 0x3a65),
+        (0x1620_00a1, 0x1e04, false, 45_000, 0, 0x3a65),
+        (0x1340_00a1, 0x1bb3, true, 24_600, 0, 0x3a65),
+        (0x1340_00a1, 0x1bb3, false, 0, status::NOT_SUPPORTED.0, mj),
+    ] {
         let (st, reply) = subdevice_control_with(
             boot0,
             device,
-            |facts| (facts.live_power_mw, facts.live_energy_mj) = (61_500, mj),
+            |facts| {
+                facts.props.is_virtual = is_virtual;
+                facts.live_power_mw = power_mw;
+                facts.live_energy_mj = mj;
+            },
             CMD_PMGR_PWR_MONITOR_GET_STATUS,
             std::vec![0u8; 16916],
         );
         let energy = |at| crate::le::u64(&reply, at);
-        assert_eq!((st, energy(0x1c), energy(0x30)), (0, want, want));
+        assert_eq!(
+            (st, energy(0x1c), energy(0x30)),
+            (want_st, want_mj, want_mj)
+        );
     }
+
+    // Legacy worker accumulation lifecycle: startup interval -> parked tick -> retirement reset.
+    let mut acc = crate::gpu::thermal_power::EnergyAccumulator::new(1_000_000_000, Some(24_000));
+    let mut total = acc.record_startup_interval(1_250_000_000);
+    assert_eq!(total, 6_000);
+    total = total.saturating_add(acc.record(1_750_000_000, Some(26_000)));
+    assert_eq!(total, 18_500);
+    let (st, reply) = subdevice_control_with(
+        0x1340_00a1,
+        0x1bb3,
+        |facts| (facts.live_power_mw, facts.live_energy_mj) = (26_000, total),
+        CMD_PMGR_PWR_MONITOR_GET_STATUS,
+        std::vec![0u8; 16916],
+    );
+    assert_eq!((st, crate::le::u64(&reply, 0x1c)), (0, 18_500));
+    let (st_retired, _) = subdevice_control_with(
+        0x1340_00a1,
+        0x1bb3,
+        |facts| (facts.live_power_mw, facts.live_energy_mj) = (0, 0),
+        CMD_PMGR_PWR_MONITOR_GET_STATUS,
+        std::vec![0u8; 16916],
+    );
+    assert_eq!(st_retired, status::NOT_SUPPORTED.0);
 }
 
 /// `0x2080_1322` (`FB_GET_OFFLINED_PAGES`) answers with the PBL entries the activation
@@ -23787,6 +23828,7 @@ mod pr10_tests {
             let mut bound = Bound {
                 classes: &mut node.classes,
                 gpus: &mut node.gpus,
+                nice: &mut node.gpu_nice,
                 os: &mut os,
                 engine: &mut eng,
                 nested: &mut [],
@@ -24320,6 +24362,7 @@ mod pr10_tests {
             let mut bound = Bound {
                 classes: &mut node.classes,
                 gpus: &mut node.gpus,
+                nice: &mut node.gpu_nice,
                 os: &mut os,
                 engine: &mut no_eng,
                 nested: &mut [],
@@ -24334,6 +24377,7 @@ mod pr10_tests {
             let mut bound = Bound {
                 classes: &mut node.classes,
                 gpus: &mut node.gpus,
+                nice: &mut node.gpu_nice,
                 os: &mut os,
                 engine: &mut eng,
                 nested: &mut [],
@@ -25668,6 +25712,7 @@ mod pr10_tests {
             let mut bound = Bound {
                 classes: &mut node.classes,
                 gpus: &mut node.gpus,
+                nice: &mut node.gpu_nice,
                 os: &mut os,
                 engine: &mut no_eng,
                 nested: &mut [],
@@ -25683,6 +25728,7 @@ mod pr10_tests {
             let mut bound = Bound {
                 classes: &mut node.classes,
                 gpus: &mut node.gpus,
+                nice: &mut node.gpu_nice,
                 os: &mut os,
                 engine: &mut def_eng,
                 nested: &mut [],
@@ -25697,6 +25743,7 @@ mod pr10_tests {
             let mut bound = Bound {
                 classes: &mut node.classes,
                 gpus: &mut node.gpus,
+                nice: &mut node.gpu_nice,
                 os: &mut os,
                 engine: &mut eng,
                 nested: &mut [],
@@ -25895,6 +25942,7 @@ mod pr10_tests {
             let mut bound = Bound {
                 classes: &mut node.classes,
                 gpus: &mut node.gpus,
+                nice: &mut node.gpu_nice,
                 os: &mut os,
                 engine: &mut eng,
                 nested: &mut [],
@@ -27190,6 +27238,7 @@ mod pr10_tests {
             let mut bound = Bound {
                 classes: &mut node.classes,
                 gpus: &mut node.gpus,
+                nice: &mut node.gpu_nice,
                 os: &mut os,
                 engine: &mut eng,
                 nested: &mut [],
@@ -27217,6 +27266,7 @@ mod pr10_tests {
             let mut bound = Bound {
                 classes: &mut node.classes,
                 gpus: &mut node.gpus,
+                nice: &mut node.gpu_nice,
                 os: &mut os,
                 engine: &mut eng,
                 nested: &mut [],
@@ -28931,6 +28981,7 @@ mod pr10_tests {
             let mut bound = Bound {
                 classes: &mut node.classes,
                 gpus: &mut node.gpus,
+                nice: &mut node.gpu_nice,
                 os: &mut os,
                 engine: &mut eng,
                 nested: &mut [],
@@ -29758,6 +29809,7 @@ mod pr10_tests {
             let mut empty_nested = [];
             let mut bound = crate::rmapi::gpu::Bound {
                 gpus: &mut node.gpus,
+                nice: &mut node.gpu_nice,
                 classes: &mut node.classes,
                 os: &mut os,
                 engine: &mut eng,
@@ -29975,6 +30027,7 @@ mod pr10_tests {
             let mut bound = Bound {
                 classes: &mut node.classes,
                 gpus: &mut node.gpus,
+                nice: &mut node.gpu_nice,
                 os: &mut os,
                 engine: &mut eng,
                 nested: &mut [],
@@ -30250,6 +30303,7 @@ mod pr10_tests {
             let mut bound = Bound {
                 classes: &mut node.classes,
                 gpus: &mut node.gpus,
+                nice: &mut node.gpu_nice,
                 os: &mut os,
                 engine: &mut eng,
                 nested: &mut [],
@@ -30413,6 +30467,7 @@ mod pr10_tests {
             let mut bound = Bound {
                 classes: &mut node.classes,
                 gpus: &mut node.gpus,
+                nice: &mut node.gpu_nice,
                 os: &mut os,
                 engine: &mut eng,
                 nested: &mut [],
@@ -30475,6 +30530,7 @@ mod pr10_tests {
             let mut bound = Bound {
                 classes: &mut node.classes,
                 gpus: &mut node.gpus,
+                nice: &mut node.gpu_nice,
                 os: &mut os,
                 engine: &mut eng,
                 nested: &mut [],
@@ -30915,6 +30971,7 @@ mod pr10_tests {
             let mut bound = Bound {
                 classes: &mut node.classes,
                 gpus: &mut node.gpus,
+                nice: &mut node.gpu_nice,
                 os: &mut os,
                 engine: &mut eng,
                 nested: &mut [],
@@ -31072,6 +31129,7 @@ mod pr10_tests {
             let mut bound = Bound {
                 classes: &mut node.classes,
                 gpus: &mut node.gpus,
+                nice: &mut node.gpu_nice,
                 os: &mut os,
                 engine: &mut eng,
                 nested: &mut [],
@@ -31297,6 +31355,7 @@ mod pr10_tests {
             let mut bound = Bound {
                 classes: &mut node.classes,
                 gpus: &mut node.gpus,
+                nice: &mut node.gpu_nice,
                 os: &mut os,
                 engine: &mut eng,
                 nested: &mut [],
@@ -31526,6 +31585,7 @@ mod pr10_tests {
             let mut bound = Bound {
                 classes: &mut node.classes,
                 gpus: &mut node.gpus,
+                nice: &mut node.gpu_nice,
                 os: &mut os,
                 engine: &mut eng,
                 nested: &mut [],
@@ -39763,6 +39823,193 @@ fn tesla_clock_tables_need_every_read() {
     }
 }
 
+#[test]
+fn tesla_p4_clock_steps_match_stock() {
+    use crate::le::idx::{put_u16, put_u32, u16 as le_u16, u32 as le_u32};
+    use crate::rmapi::ctrl_ext7::CMD_SUBDEV_901A;
+    const PROG_OFF: usize = 0xc00;
+    let mut rom = P4_ROM.prom();
+    rom[0x10e] = 0x10; // Widen BIT 'C' v2 token from 12 to 16 bytes for +0x0c clk_prog ptr.
+    put_u32(&mut rom, 0x20c, PROG_OFF as u32);
+    // Clock Programming Table 1.0 header + 13 Tesla P4 entries (stride 5 for test fixture).
+    rom[PROG_OFF..PROG_OFF + 8].copy_from_slice(&[0x10, 8, 5, 13, 0, 0, 0, 0]);
+    let entries: [(u8, u16); 13] = [
+        (0x11, 405), // 0: HOSTCLK
+        (0x01, 405), // 1..=4: MCLK
+        (0x01, 810),
+        (0x81, 2505),
+        (0x81, 3003),
+        (0xa0, 3822), // 5: GPC2CLK (NAFLL)
+        (0x12, 810),  // 6: HUB2CLK
+        (0x02, 1),    // 7..=10: PCIEGENCLK (trailing duplicate 3 deduped)
+        (0x02, 2),
+        (0x02, 3),
+        (0x02, 3),
+        (0x22, 3695), // 11: XBAR2CLK (NAFLL)
+        (0x22, 3417), // 12: SYS2CLK (NAFLL)
+    ];
+    for (idx, (flags, max_mhz)) in entries.into_iter().enumerate() {
+        let at = PROG_OFF + 8 + idx * 5;
+        rom[at] = flags;
+        put_u16(&mut rom, at + 1, max_mhz);
+        rom[at + 3] = 0xff;
+    }
+
+    let mut p4 = tesla_subdevice(P4_IDS.0, P4_IDS.1, &rom);
+    assert!(p4
+        .facts()
+        .tesla_clocks()
+        .is_some_and(|c| c.clock_steps_read));
+
+    let mut ask = |idx: u8, len: usize| {
+        let mut buf = std::vec![0xa5u8; len];
+        if !buf.is_empty() {
+            buf[0] = idx;
+        }
+        let sent = buf.clone();
+        let st = p4.control(CMD_SUBDEV_901A, &mut buf);
+        if st != 0 {
+            assert_eq!(buf, sent, "idx {idx} mutated on error {st:#x}");
+        }
+        (st, buf)
+    };
+    for (idx, count, first, last) in [
+        (0u8, 150u16, 50u32, 3822u32),
+        (1, 145, 50, 3695),
+        (3, 134, 50, 3417),
+    ] {
+        let (st, buf) = ask(idx, 2052);
+        assert_eq!(st, 0, "idx {idx}");
+        assert_eq!(le_u16(&buf, 2), count, "idx {idx}");
+        assert_eq!(le_u32(&buf, 4), first, "idx {idx}");
+        assert_eq!(le_u32(&buf, 4 + usize::from(count - 1) * 4), last);
+    }
+    for (idx, want) in [
+        (2u8, &[405u32, 810, 2505, 3003][..]),
+        (4, &[810]),
+        (7, &[405]),
+        (8, &[1, 2, 3]),
+    ] {
+        let (st, buf) = ask(idx, 2052);
+        assert_eq!(st, 0, "idx {idx}");
+        assert_eq!(usize::from(le_u16(&buf, 2)), want.len(), "idx {idx}");
+        let got: Vec<u32> = (0..want.len()).map(|i| le_u32(&buf, 4 + i * 4)).collect();
+        assert_eq!(got, want, "idx {idx}");
+    }
+    for (idx, want) in [(5u8, 0x56u32), (6, 0x56), (9, 0x1f), (10, 0x1f)] {
+        assert_eq!(ask(idx, 2052).0, want, "idx {idx}");
+    }
+    assert_eq!(ask(0, 2051).0, status::INVALID_ARGUMENT.0);
+    // Missing or faulting Clock Programming Table pointer keeps `read` true and `clock_steps_read` false.
+    let no_prog = tesla_tables(&P4_ROM.prom());
+    assert!(no_prog.read && !no_prog.clock_steps_read);
+    let mut reader = tesla_try_reader(&rom);
+    let mut faulted = super::nvml_ctrl::VbiosTeslaClocks::EMPTY;
+    super::nvml_ctrl::read_prom_vbios_tesla_clocks(
+        |addr| (addr != 0x30_020c).then(|| reader(addr)).flatten(),
+        &mut faulted,
+    );
+    assert!(faulted.read && !faulted.clock_steps_read);
+}
+
+#[test]
+fn tesla_p4_nafll_devices_info_matches_stock_0x208090b0() {
+    use crate::le::idx::{put_u32, u32 as le_u32};
+    use crate::rmapi::ctrl_ext4::CMD_CLK_90B0;
+    const NAFLL_OFF: usize = 0xd00;
+    // Exact NAFLL Device Table 1.0 from physical Tesla P4 PROM (0x757a): 6 active + 3 disabled.
+    let mut rom = P4_ROM.prom();
+    rom[0x10e] = 0x14; // Widen BIT 'C' v2 token to 20 B for +0x10 NAFLL table ptr.
+    put_u32(&mut rom, 0x210, NAFLL_OFF as u32);
+    rom[NAFLL_OFF..NAFLL_OFF + 6].copy_from_slice(&[0x10, 6, 15, 9, 0x8f, 0x03]);
+    #[rustfmt::skip]
+    let rows = [(0u8, 3u8, 0u8, 0u8), (0, 4, 1, 1), (0, 5, 2, 2), (0, 6, 3, 3), (3, 0, 5, 4), (1, 2, 5, 5)];
+    for (i, (dom, id, adc_l, vfe)) in rows.into_iter().enumerate() {
+        let at = NAFLL_OFF + 6 + i * 15;
+        rom[at..at + 15].copy_from_slice(&[
+            1, dom, id, 0x29, 0, adc_l, 4, 0x10, 0, 0x0a, vfe, 0x95, 1, 0x2a, 3,
+        ]);
+    }
+    for i in 6..9 {
+        let at = NAFLL_OFF + 6 + i * 15;
+        rom[at..at + 15]
+            .copy_from_slice(&[0, 0, 0xff, 0, 0, 0xff, 0xff, 0, 0, 0xff, 0xff, 0, 0, 0, 0]);
+    }
+    let mut p4 = tesla_subdevice(P4_IDS.0, P4_IDS.1, &rom);
+    assert!(p4.facts().tesla_clocks().is_some_and(|c| c.nafll_read));
+
+    // Stock 580.178.04 physical Tesla P4 0x208090b0 capture (all 43 non-zero dwords in 928 B).
+    let mut want = std::vec![0u8; 928];
+    #[rustfmt::skip]
+    let hdr = [(0x00, 1u32), (0x04, 0x3f), (0x08, 0x5000_038f), (0x0c, 0x2710), (0x10, 0x6_ddd0), (0x14, 0x3f), (0x18, 0x30)];
+    for (off, val) in hdr {
+        put_u32(&mut want, off, val);
+    }
+    #[rustfmt::skip]
+    let devs: [[u32; 6]; 6] = [
+        [0x1003_0101, 0x1_0100, 0x1_0195, 0x1000, 0x000a_0400, 0x032a_000a],
+        [0x1004_0101, 0x1_0100, 0x1_0195, 0x1000, 0x010a_0401, 0x032a_000a],
+        [0x1005_0101, 0x1_0100, 0x1_0195, 0x1000, 0x020a_0402, 0x032a_000a],
+        [0x1006_0101, 0x1_0100, 0x1_0195, 0x1000, 0x030a_0403, 0x032a_000a],
+        [0x1000_0101, 0x1_0101, 0x1_0195, 0x8000, 0x040a_0405, 0x032a_000a],
+        [0x1002_0101, 0x1_0101, 0x1_0195, 0x4000, 0x050a_0405, 0x032a_000a],
+    ];
+    for (i, words) in devs.into_iter().enumerate() {
+        for (w, val) in words.into_iter().enumerate() {
+            put_u32(&mut want, 0x20 + i * 0x1c + w * 4, val);
+        }
+    }
+    let mut buf = std::vec![0xa5u8; 928];
+    assert_eq!(p4.control(CMD_CLK_90B0, &mut buf), 0);
+    assert_eq!(buf, want);
+
+    // GPC floorsweeping clears disabled GPC bits while preserving original VBIOS slot indices.
+    let clocks = *p4.facts().tesla_clocks().unwrap();
+    let mut swept = [0xa5u8; 928];
+    assert_eq!(
+        super::nvml_ctrl::clk_nafll_devices_info_tesla(&clocks, 0b1011, &mut swept),
+        status::OK
+    );
+    assert_eq!(
+        (
+            le_u32(&swept, 4),
+            le_u32(&swept, 0x14),
+            le_u32(&swept, 0x18)
+        ),
+        (0x3b, 0x3b, 0x30)
+    );
+    assert_eq!(
+        (&swept[0x58..0x74], &swept[0x90..0xc8]),
+        (&[0u8; 0x1c][..], &want[0x90..0xc8])
+    );
+
+    // Short buffer fails without mutating params (RM table: INVALID_ARGUMENT; helper: INVALID_PARAM_STRUCT).
+    let mut short = std::vec![0xa5u8; 927];
+    assert_eq!(
+        p4.control(CMD_CLK_90B0, &mut short),
+        status::INVALID_ARGUMENT.0
+    );
+    assert_eq!(
+        super::nvml_ctrl::clk_nafll_devices_info_tesla(&clocks, 0xf, &mut short),
+        status::INVALID_PARAM_STRUCT
+    );
+    assert!(short.iter().all(|&b| b == 0xa5));
+
+    // Missing/faulting/malformed NAFLL tables keep `read` true and fail closed on `nafll_read`.
+    assert!(tesla_tables(&P4_ROM.prom()).read && !tesla_tables(&P4_ROM.prom()).nafll_read);
+    let mut reader = tesla_try_reader(&rom);
+    let mut faulted = super::nvml_ctrl::VbiosTeslaClocks::EMPTY;
+    super::nvml_ctrl::read_prom_vbios_tesla_clocks(
+        |addr| (addr != 0x30_0210).then(|| reader(addr)).flatten(),
+        &mut faulted,
+    );
+    assert!(faulted.read && !faulted.nafll_read && faulted.nafll_count == 0);
+    let mut bad = rom.clone();
+    bad[NAFLL_OFF + 6 + 5] = 0xff; // adc_idx_logic == 0xff
+    let bad_tables = tesla_tables(&bad);
+    assert!(bad_tables.read && !bad_tables.nafll_read && bad_tables.nafll_count == 0);
+}
+
 fn tesla_tables_need_every_read_of(rom: &[u8]) {
     let mut reads = 0usize;
     let mut count = tesla_try_reader(rom);
@@ -41910,24 +42157,35 @@ fn inforom_checksum_validation_answers_only_what_the_read_decided() {
     }
 }
 
-#[test]
-fn gv100_reports_the_graphics_and_memory_clock_offset_domains() {
-    use crate::gpu::gsp_clk_offset::{parse_prog_domains, CONTROL_BYTES, GET_INFO_BYTES};
+fn assert_pre_gsp_clock_offset_domains(sub: &mut Gp100Subdevice, expected_gpc_domain: u32) {
+    use crate::gpu::gsp_clk_offset::{
+        parse_prog_domains, CLK_DOMAIN_GPCCLK, CLK_DOMAIN_MCLK, CONTROL_BYTES, GET_INFO_BYTES,
+    };
     use crate::rmapi::ctrl_ext4::{CMD_CLK_9029, CMD_CLK_9030};
 
-    let mut sub = Gp100Subdevice::with_chip(0x1400_00a1, 0x1dba_10de);
     let mut info = std::vec![0xa5; GET_INFO_BYTES];
     assert_eq!(sub.control(CMD_CLK_9029, &mut info), status::OK.0);
     assert_eq!(&info[..4], &[0xff, 0xa5, 0xa5, 0xa5]);
-    let domains = parse_prog_domains(&info).unwrap();
-    assert_eq!(domains.prog_mask, 3);
-    for (index, range) in [domains.gpc, domains.mclk].into_iter().enumerate() {
-        let range = range.unwrap();
-        assert_eq!(range.index as usize, index);
-        assert_eq!((range.min_khz, range.max_khz), (0, 0));
+    assert_eq!(word(&info, 4), 3);
+    if expected_gpc_domain == CLK_DOMAIN_GPCCLK {
+        let domains = parse_prog_domains(&info).unwrap();
+        assert_eq!(domains.prog_mask, 3);
+        for (index, range) in [domains.gpc, domains.mclk].into_iter().enumerate() {
+            let range = range.unwrap();
+            assert_eq!(range.index as usize, index);
+            assert_eq!((range.min_khz, range.max_khz), (0, 0));
+        }
+    }
+    for (index, (domain, clock)) in [(expected_gpc_domain, 1u32), (CLK_DOMAIN_MCLK, 4u32)]
+        .into_iter()
+        .enumerate()
+    {
         let base = 8 + index * 28;
         assert_eq!(&info[base..base + 2], &[1, 1]);
-        assert_eq!(word(&info, base + 8), [1, 4][index]);
+        assert_eq!(word(&info, base + 4), domain);
+        assert_eq!(word(&info, base + 8), clock);
+        assert_eq!(word(&info, base + 16), 0);
+        assert_eq!(word(&info, base + 20), 0);
         assert_eq!(&info[base + 2..base + 4], &[0xa5; 2]);
         assert_eq!(&info[base + 12..base + 16], &[0xa5; 4]);
         assert_eq!(&info[base + 24..base + 28], &[0xff, 0xff, 0xa5, 0xa5]);
@@ -41966,11 +42224,47 @@ fn gv100_reports_the_graphics_and_memory_clock_offset_domains() {
         sub.control(CMD_CLK_9030, &mut invalid),
         status::INVALID_DATA.0
     );
-    let mut other = Gp100Subdevice::new();
-    assert_eq!(
-        other.control(CMD_CLK_9029, &mut info),
-        status::INVALID_STATE.0
-    );
+}
+
+#[test]
+fn gv100_reports_the_graphics_and_memory_clock_offset_domains() {
+    use crate::gpu::gsp_clk_offset::{
+        CLK_DOMAIN_GPC2CLK, CLK_DOMAIN_GPCCLK, CONTROL_BYTES, GET_INFO_BYTES,
+    };
+    use crate::rmapi::ctrl_ext4::{CMD_CLK_9029, CMD_CLK_9030};
+
+    let mut gv100 = Gp100Subdevice::with_chip(0x1400_00a1, 0x1dba_10de);
+    assert_pre_gsp_clock_offset_domains(&mut gv100, CLK_DOMAIN_GPCCLK);
+
+    assert_eq!(CLK_DOMAIN_GPC2CLK, 0x1000);
+    let mut p4 = tesla_subdevice(P4_IDS.0, P4_IDS.1, &P4_ROM.prom());
+    assert_pre_gsp_clock_offset_domains(&mut p4, CLK_DOMAIN_GPC2CLK);
+
+    let mut p40 = tesla_subdevice(P40_IDS.0, P40_IDS.1, &P40_ROM.prom());
+    assert_pre_gsp_clock_offset_domains(&mut p40, CLK_DOMAIN_GPC2CLK);
+
+    // Boards without verified static-zero client clock domains keep returning INVALID_STATE:
+    // GP100, GeForce Pascal (which may carry non-zero VBIOS overclock ranges), and Tesla P4 with
+    // unread VBIOS or a virtual (non-physical) device.
+    let mut info = std::vec![0xa5; GET_INFO_BYTES];
+    let mut ctrl = std::vec![0; CONTROL_BYTES];
+    for mut refused in [
+        Gp100Subdevice::new(),
+        Gp100Subdevice::with_chip(0x1320_00a1, 0x1b06_10de),
+        Gp100Subdevice::with_chip(P4_IDS.0, P4_IDS.1),
+    ] {
+        assert_eq!(
+            refused.control(CMD_CLK_9029, &mut info),
+            status::INVALID_STATE.0
+        );
+        assert_eq!(
+            refused.control(CMD_CLK_9030, &mut ctrl),
+            status::INVALID_STATE.0
+        );
+    }
+    p4.facts().props.is_virtual = true;
+    assert_eq!(p4.control(CMD_CLK_9029, &mut info), status::INVALID_STATE.0);
+    assert_eq!(p4.control(CMD_CLK_9030, &mut ctrl), status::INVALID_STATE.0);
 }
 
 /// The settings of a Quadro GV100's cooler, in the layout of the stock 580.178.04 reply that

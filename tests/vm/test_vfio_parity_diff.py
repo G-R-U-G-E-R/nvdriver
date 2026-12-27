@@ -381,6 +381,26 @@ class VfioParityDiffTests(unittest.TestCase):
                 with self.assertRaises(SystemExit):  # a second run can never reuse or overwrite the first one's files
                     vdiff.main(["--bdf", "0000:fe:00.0", "--cmd", "true", "--out-dir", str(out)])
                 self.assertEqual(len(seen), 1)
+    def test_live_mode_stops_after_failed_stock_verdict(self) -> None:
+        rvg = vdiff._rvg()
+        with tempfile.TemporaryDirectory() as td:
+            repo = self._fake_repo_with_rust_ko(td)
+            out = Path(td) / "o"
+
+            def arm(driver, *args, phase, **kwargs):
+                self.assertEqual(driver, "stock")
+                phase["guest"] = True
+                return {"state": "failed", "passed": False}, ""
+
+            with mock.patch.object(vdiff, "ROOT", repo), mock.patch.object(rvg, "root_refusal", return_value=None), \
+                    mock.patch.object(vdiff, "run_vfio_arm", arm):
+                with self.assertRaisesRegex(RuntimeError, r"stock workload failed; see stock/report\.json"):
+                    vdiff.main(["--bdf", "0000:fe:00.0", "--cmd", "true", "--out-dir", str(out)])
+            report = json.loads((out / "parity.json").read_text())
+            self.assertEqual((report["state"], report["passed"]), ("errored", False))
+            self.assertIn("stock/report.json", report["error"])
+            self.assertFalse((out / "rust").exists())
+
     def test_parity_publishes_started_before_the_first_arm(self) -> None:
         rvg = vdiff._rvg()
         with tempfile.TemporaryDirectory() as td:

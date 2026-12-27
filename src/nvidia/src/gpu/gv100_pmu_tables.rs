@@ -251,15 +251,10 @@ impl<'a> Vbios<'a> {
         self.rom.get(at).copied()
     }
     fn u16(&self, at: usize) -> Option<u16> {
-        Some(u16::from_le_bytes([self.b(at)?, self.b(at + 1)?]))
+        crate::le::get::u16(self.rom, at)
     }
     fn u32(&self, at: usize) -> Option<u32> {
-        Some(u32::from_le_bytes([
-            self.b(at)?,
-            self.b(at + 1)?,
-            self.b(at + 2)?,
-            self.b(at + 3)?,
-        ]))
+        crate::le::get::u32(self.rom, at)
     }
     fn remap(&self, pointer: u32) -> Option<usize> {
         pmu_rom_offset(self.rom.len(), pointer, self.base, self.expansion)
@@ -1438,15 +1433,13 @@ impl<S: FnMut(u32, u8)> Out<'_, S> {
         Some(())
     }
     fn u16(&mut self, at: usize, v: u16) -> Option<()> {
-        let b = v.to_le_bytes();
-        self.u8(at, b[0])?;
-        self.u8(at + 1, b[1])
+        self.u8(at, v as u8)?;
+        self.u8(at + 1, (v >> 8) as u8)
     }
     fn u32(&mut self, at: usize, v: u32) -> Option<()> {
-        let b = v.to_le_bytes();
         let mut i = 0;
         while i < 4 {
-            self.u8(at + i, b[i])?;
+            self.u8(at + i, (v >> (i * 8)) as u8)?;
             i += 1;
         }
         Some(())
@@ -3511,16 +3504,14 @@ pub fn pwr_device_status_shape(vb: &Vbios<'_>) -> Option<(u32, u16)> {
 /// slots of 0x60) the sub-group header `01 ff ff 00`, count, mask 0; zero elsewhere.
 pub fn copy_out_byte(mask: u32, count: u16, i: usize) -> u8 {
     const SUB: usize = 0x10 + 32 * 0x60;
-    let m = mask.to_le_bytes();
-    let c = count.to_le_bytes();
     match i {
         0 | SUB => 0x01,
         1 => 0xff,
         2 => COPY_OUT.class,
         4 => pwr_device_slots(mask) as u8,
-        8..=11 => m[i - 8],
+        8..=11 => (mask >> ((i - 8) * 8)) as u8,
         _ if i == SUB + 1 || i == SUB + 2 => 0xff,
-        _ if i == SUB + 4 || i == SUB + 5 => c[i - SUB - 4],
+        _ if i == SUB + 4 || i == SUB + 5 => (count >> ((i - SUB - 4) * 8)) as u8,
         _ => 0,
     }
 }

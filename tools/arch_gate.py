@@ -116,7 +116,7 @@ def main():
         report = json.loads(arguments.report.read_text(encoding="utf-8"))
     except (OSError, UnicodeError, json.JSONDecodeError) as exc:
         print(json.dumps({"passed": False, "reason": f"failed to read report: {exc}"}, indent=2))
-        raise SystemExit(1)
+        raise SystemExit(1) from exc
     if not isinstance(report, dict):
         print(json.dumps({"passed": False, "reason": "report root is not a JSON object"}, indent=2))
         raise SystemExit(1)

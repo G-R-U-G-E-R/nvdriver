@@ -168,6 +168,7 @@ struct Reg {
     recovery_reserves: usize,
     /// The clock and temperature registers, for the tests that set clocks.
     clocks: BTreeMap<u32, u32>,
+    p0_register_writes: Vec<u32>,
     /// Each write to the GPC clock, and the rail at that time.
     gpc_writes: Vec<(u16, u32)>,
     hbm_celsius: Cell<Option<u8>>,
@@ -192,6 +193,12 @@ impl RegisterIo for Reg {
         })
     }
     fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+        let naflls = [NAFLL_XBAR, NAFLL_NVD, NAFLL_SYS, NAFLL_GPC];
+        if matches!(offset, VID0_PWM_0 | VID0_PWM_1 | gv100_p0_boost::LDIV_0 | gv100_p0_boost::LDIV_1)
+            || naflls.iter().any(|base| offset == base + NAFLL_OFF_SW_FREQ_REQ)
+        {
+            self.p0_register_writes.push(offset);
+        }
         if value == pmu_pmgr::PMU_IDLE_COUNT_RESET && (0x10_a508..=0x10_a578).contains(&offset) {
             if offset == GR_BUSY { self.clocks.insert(GR_BUSY, 0); }
             return Ok(());
@@ -225,6 +232,7 @@ impl Default for Reg {
             fan_reads: 0,
             recovery_reserves: 0,
             clocks: BTreeMap::new(),
+            p0_register_writes: Vec::new(),
             gpc_writes: Vec::new(),
             hbm_celsius: Cell::new(None),
         }
@@ -4884,6 +4892,32 @@ fn a_cpu_sensor_and_pmu_read_that_both_fail_keep_the_ceiling() {
             seconds(io, &mut run, 5);
             assert_eq!(io.registers.gpc_ndiv(), held, "{pmu_tables}");
             no_write_above(io, held);
+        });
+    }
+}
+
+#[test]
+fn active_retune_refuses_writes_after_pwm_fault_without_permission_or_clock_preflight() {
+    for pmu_failed in [false, true] {
+        runtime_case(718_750, |io| {
+            let mut run = started(io, 750_000);
+            ask(|asked| asked.power_limit_mw = 0);
+            assert_eq!((run.volt_raised, io.registers.gpc_ndiv()), (true, 172));
+            if pmu_failed {
+                io.state.transport.borrow_mut().mark_falcon_halted();
+                io.registers.clocks.insert(NAFLL_SYS + NAFLL_OFF_SW_FREQ_REQ, 0xbad0_0001);
+            }
+            io.registers.fail_read = Some(VID0_PWM_0);
+            io.registers.pwm_reads.clear();
+            io.registers.p0_register_writes.clear();
+            let posts = io.set_rpcs.len();
+            assert!(run.tick_aux.tick_pace.start());
+            ask(|asked| asked.lock = (GpcClockLock { min_ndiv: 0, max_ndiv: 124 }, 1));
+            tick_once(io, &mut run);
+            assert_eq!(run.tick_aux.idle_gov.mode(), pmu_pmgr::IdlePstateMode::Active);
+            assert!(io.registers.pwm_reads.contains(&VID0_PWM_0));
+            assert!(io.registers.p0_register_writes.is_empty());
+            assert_eq!((io.registers.gpc_ndiv(), io.set_rpcs.len()), (172, posts));
         });
     }
 }

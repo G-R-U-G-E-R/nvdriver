@@ -4110,6 +4110,21 @@ impl GpuFacts {
         .then_some(tables)
     }
 
+    /// Graphics clock domain ID for `0x20809029`/`0x20809030` on physical pre-GSP boards whose
+    /// static-zero client clock domains are verified against stock 580.178.04.
+    pub fn pre_gsp_clk_domains_gpc(&self) -> Option<u32> {
+        if !self.is_physical() {
+            return None;
+        }
+        if self.is_gv100() {
+            Some(crate::gpu::gsp_clk_offset::CLK_DOMAIN_GPCCLK)
+        } else if self.tesla_clocks().is_some() {
+            Some(crate::gpu::gsp_clk_offset::CLK_DOMAIN_GPC2CLK)
+        } else {
+            None
+        }
+    }
+
     /// The active GPCs, 0 when they are not known.
     fn tesla_gpc_mask(&self) -> u32 {
         self.gpc_mask.unwrap_or(0)
@@ -12454,6 +12469,8 @@ impl<A: RmAlloc> Resolver for View<'_, A> {
 pub struct Bound<'a, const N: usize, A: RmAlloc = DefaultAlloc> {
     pub classes: &'a mut GpuClasses<N, A>,
     pub gpus: &'a mut GpuTable,
+    /// The scheduling records of groups and channels. They end in [`Objects::destruct`], like the objects.
+    pub nice: &'a mut crate::gpu_nice::GpuNiceTable,
     /// The operating-system side of memory objects.
     pub os: &'a mut dyn OsMemory,
     /// The hardware side of the channel classes.
@@ -12571,6 +12588,18 @@ pub fn grant_client_video<A: RmAlloc>(
 }
 
 impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
+    /// The end of one handle of a channel group. The scheduling records go on under the handle that has the state of
+    /// the group now, or end with the group.
+    #[inline(never)]
+    fn end_group(&mut self, object: &ObjectRef) {
+        let (client, handle) = (object.client, object.handle);
+        let channels = &mut self.classes.channels;
+        match channels.group_free(&mut *self.engine, client, handle) {
+            Some(left) => self.nice.rename_tsg(client, handle, left),
+            None => self.nice.remove_tsg(client, handle),
+        }
+    }
+
     /// Whether the GPU of the group (client, handle) has the SM number `sm`. A debugger may name a channel
     /// on another GPU than that of its session: `_nv056696rm` and `_nv056661rm` check the SM table of the
     /// target too, after the check against the session's GPU.
@@ -15658,6 +15687,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     object.client,
                     object.handle,
                 );
+                self.nice.remove_channel(object.client, object.handle);
                 // The freed channel can be the last hardware reference to a deferred native
                 // space root.
                 self.classes
@@ -15683,11 +15713,8 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 .classes
                 .channels
                 .share_free(object.client, object.handle),
-            Some(Kind::ChannelGroup) => {
-                self.classes
-                    .channels
-                    .group_free(&mut *self.engine, object.client, object.handle)
-            }
+            Some(Kind::ChannelGroup) => self.end_group(object),
+            Some(Kind::Subdevice) => self.nice.clear_subdevice(object.client, object.handle),
             Some(Kind::SmcSession) => {
                 if let Some(token) = self
                     .classes
@@ -15712,15 +15739,17 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     }
                 }
             }
-            // An internal child of a channel-class constructor (no entry of its own).
+            // An internal child of a channel-class constructor (no entry of its own), or a client.
             None => {
                 if object.class == channel::CLASS_GROUP {
-                    self.classes.channels.group_free(
-                        &mut *self.engine,
-                        object.client,
-                        object.handle,
-                    );
+                    self.end_group(object);
                 } else {
+                    // The client itself, after all its objects.
+                    if object.internal_class == super::server::CLIENT_CLASS_ID {
+                        self.nice.remove_client(object.client);
+                        // `_nv054153rm`
+                        self.classes.events.purge_client(object.client);
+                    }
                     self.classes.channels.internal_free_with_memory(
                         &mut *self.engine,
                         &mut self.classes.memory,
@@ -16136,8 +16165,13 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 return true;
             }
             if let Some(ch) = channels.channel(client, candidate.handle) {
+                // The handle it was made under, which can be a copy of the group.
+                let parent = match ch.rm_group {
+                    0 => candidate.parent,
+                    rm_group => rm_group,
+                };
                 if channels
-                    .group(client, ch.group)
+                    .group(client, parent)
                     .is_some_and(|group| group.context == object.handle)
                 {
                     return true;
@@ -16793,11 +16827,11 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 }
             }
             CMD_PERF_GET_PSTATES20_BOOST => crate::rmapi::nvml_ctrl::perf_pstates20_boost(params),
-            ctrl_ext4::CMD_CLK_9029 if gpu.is_gv100() && gpu.is_physical() => {
-                crate::gpu::gsp_clk_offset::gv100_clk_domains_info(params)
+            ctrl_ext4::CMD_CLK_9029 if let Some(gpc) = gpu.pre_gsp_clk_domains_gpc() => {
+                crate::gpu::gsp_clk_offset::pre_gsp_clk_domains_info(gpc, params)
             }
-            ctrl_ext4::CMD_CLK_9030 if gpu.is_gv100() && gpu.is_physical() => {
-                crate::gpu::gsp_clk_offset::gv100_clk_domains_control(params)
+            ctrl_ext4::CMD_CLK_9030 if gpu.pre_gsp_clk_domains_gpc().is_some() => {
+                crate::gpu::gsp_clk_offset::pre_gsp_clk_domains_control(params)
             }
             // GP100 (recorded board): NVIDIA's clock units (`gp100_clock_domains::units_info`),
             // which NVML reads on the way to `-ac` and for the supported clocks; nothing is
@@ -16808,6 +16842,15 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 } else {
                     status::INVALID_PARAM_STRUCT
                 }
+            }
+            ctrl_ext4::CMD_CLK_90B0
+                if let Some(clocks) = gpu.tesla_clocks().filter(|c| c.nafll_read) =>
+            {
+                crate::rmapi::nvml_ctrl::clk_nafll_devices_info_tesla(
+                    clocks,
+                    gpu.tesla_gpc_mask(),
+                    params,
+                )
             }
             CMD_PERF_GET_CLOCKS_THROTTLE_REASONS_COUNTERS => {
                 crate::rmapi::nvml_ctrl::perf_clocks_throttle_reasons_counters(
@@ -16865,7 +16908,10 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 nvml::with_max_clocks(st, gpu.vbios_max_clocks, 0x750, params)
             }
             CMD_PMGR_PWR_MONITOR_GET_INFO => crate::rmapi::nvml_ctrl::pmgr_pwr_monitor_info(params),
-            CMD_PMGR_PWR_MONITOR_GET_STATUS if gpu.is_gv100() => {
+            // Integrated energy from runtime worker power readings (stock divergence SD-3278).
+            CMD_PMGR_PWR_MONITOR_GET_STATUS
+                if gpu.is_gv100() || (gpu.is_physical() && gpu.maxwell_pascal_chip().is_some()) =>
+            {
                 crate::rmapi::nvml_ctrl::pmgr_pwr_monitor_status_with_energy(
                     gpu.live_power_mw,
                     gpu.live_energy_mj,
@@ -18707,6 +18753,14 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             }
             ctrl_ext7::CMD_SUBDEV_901A if is_gp100_recorded_board(gpu) => {
                 super::gv100_clock_steps::reply_p100(params)
+            }
+            ctrl_ext7::CMD_SUBDEV_901A
+                if gpu.tesla_clocks().is_some_and(|c| c.clock_steps_read) =>
+            {
+                match gpu.tesla_clocks() {
+                    Some(clocks) => super::gv100_clock_steps::reply_tesla(clocks, params),
+                    None => status::NOT_SUPPORTED,
+                }
             }
             // `nvidia-smi -ac`: nothing here applies such a clock (stock divergence SD-158).
             ctrl_ext2::CMD_PERF_E0_E0A6 if gpu.is_gv100() || is_gp100_recorded_board(gpu) => {

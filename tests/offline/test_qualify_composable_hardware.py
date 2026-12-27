@@ -99,8 +99,8 @@ class MatrixTests(unittest.TestCase):
         path.write_text(json.dumps(matrix))
         script = Path(__file__).resolve().parents[2] / "tools/qualify_composable_hardware.py"
         command = [sys.executable, "-OB", str(script), str(path), "--artifact-dir", str(self.root)]
-        normal = subprocess.run(command, capture_output=True, text=True)
-        strict = subprocess.run(command + ["--require-content-checked"], capture_output=True, text=True)
+        normal = subprocess.run(command, check=False, capture_output=True, text=True)
+        strict = subprocess.run(command + ["--require-content-checked"], check=False, capture_output=True, text=True)
         self.assertEqual(normal.returncode, 0, normal.stderr)
         self.assertEqual(strict.returncode, 1, strict.stderr)
         self.assertEqual(json.loads(normal.stdout), json.loads(strict.stdout))
@@ -174,7 +174,11 @@ class MatrixTests(unittest.TestCase):
         for field, value in [("effective_runtime_engines", False), ("driver_final", "nvidia_rs"),
                              ("module_loaded_final", True), ("error", "cleanup failed")]:
             with self.subTest(field=field):
-                bad = self.modify_report(b, "first_open", lambda d: d.update({field: value}))
+                bad = self.modify_report(
+                    b,
+                    "first_open",
+                    lambda d, field=field, value=value: d.update({field: value}),
+                )
                 self.assertFalse(self.check([a, bad])["passes_declared_checks"])
 
     def test_host_firmware_and_revision_attestations_required(self):
