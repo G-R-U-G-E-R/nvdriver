@@ -102,6 +102,10 @@ stop tuning. Drivers without these switches retain the standard policy.
   A live SM fault on the lowest
   Rail rung revokes certification and explicitly requests boot P0 (NDIV
   parameter 0); this does not certify the boot clock as fault-free.
+  During standalone GPC calibration, an SM fault before clock confirmation
+  demotes the prior certified ceiling or requests boot P0 if there was none.
+  The tuner saves the recovery target before delivery so a failed sysfs
+  write can be retried by `apply` without blaming the unconfirmed request.
 
 For a manually configured GPU, `verify` tests the **current** HBM and GPC
 using the existing CUDA probes. It requires one idle GPU with a stable ID.
