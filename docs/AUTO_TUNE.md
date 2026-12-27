@@ -177,7 +177,8 @@ restore was requested. The card can remain at that divider even with an
 unfinished testing marker on disk. Check the live clock, ECC, kernel log and
 profile before reuse. Do not retry COMMIT or delete a recovery marker. A batch
 failure does not cancel earlier confirmed selections. If validation between
-cards fails, the error lists the earlier confirmations and their dividers.
+cards or a later card's calibration fails, the error lists each previously
+confirmed card and its divider along with the failure.
 
 The profile keeps the last passed NDIV and bandwidth and a durable marker for
 an interrupted candidate. `--force` never clears that marker or a blacklist.

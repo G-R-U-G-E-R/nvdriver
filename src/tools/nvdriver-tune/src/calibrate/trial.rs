@@ -400,6 +400,13 @@ fn confirmed_error(g: &DiscoveredGpu, ndiv: u16, error: io::Error) -> io::Error 
     )
 }
 
+fn with_confirmations(cards: &[(DiscoveredGpu, u64, u16)], error: io::Error) -> io::Error {
+    cards
+        .iter()
+        .rev()
+        .fold(error, |e, (g, _, n)| confirmed_error(g, *n, e))
+}
+
 fn check_boundary(
     b: &mut LinuxBackend,
     list: &[String],
@@ -429,13 +436,7 @@ fn check_boundary(
         }
         Ok(())
     };
-    validate().map_err(|error| {
-        cards
-            .iter()
-            .take(completed)
-            .rev()
-            .fold(error, |e, (g, _, n)| confirmed_error(g, *n, e))
-    })
+    validate().map_err(|error| with_confirmations(&cards[..completed], error))
 }
 
 // The CLI holds the session and profile locks over the whole batch. Pin
@@ -469,7 +470,8 @@ fn batch(
     }
     for i in 0..=cards.len() {
         let live = path.is_some();
-        check_boundary(b, &list, &cards, if live { i } else { 0 }, live)?;
+        let completed = if live { i } else { 0 };
+        check_boundary(b, &list, &cards, completed, live)?;
         if let Some((g, token, _)) = cards.get(i) {
             calibrate_with_probe(b, store, path, &g.id, force, |session, status| {
                 if session.gpu != g || status & !0xffff != *token {
@@ -477,7 +479,11 @@ fn batch(
                 }
                 probe(session, status)
             })
-            .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", g.bdf)))?;
+            .map_err(|e| {
+                // The current session reports its own DONE, if observed.
+                let error = io::Error::new(e.kind(), format!("{}: {e}", g.bdf));
+                with_confirmations(&cards[..completed], error)
+            })?;
         }
     }
     Ok(())
@@ -675,7 +681,17 @@ mod tests {
 
     #[test]
     fn sxm2_four_cards_preflight_and_stop_on_identity_change() {
-        let dir = std::env::temp_dir().join(format!("sxm2-four-{}", sys::current_pid()));
+        four_card_batch(None);
+    }
+
+    #[test]
+    fn sxm2_completed_cards_are_identified_on_a_later_probe_error() {
+        four_card_batch(Some(2));
+    }
+
+    fn four_card_batch(fail_at: Option<usize>) {
+        let dir =
+            std::env::temp_dir().join(format!("sxm2-four-{}-{fail_at:?}", sys::current_pid()));
         let (mut b, _tx) = backend(&dir);
         let list = [
             "0000:03:00.0",
@@ -703,14 +719,25 @@ mod tests {
         .is_err());
         assert!(!path.exists());
         fs::write(&endpoints[3], word(4 << 16, READY, 65).to_string()).unwrap();
+        let steps = [65, 70, 74, 78, 80, 82];
+        let mut plans = [steps.as_slice(); 4];
+        if fail_at.is_some() {
+            // Different per-card limits catch accidental reuse of the last divider.
+            let first = selected(&b, list[0]).unwrap();
+            let mut profile = GpuProfile::new_for_gpu(&first);
+            profile.record_bad_hbm(78);
+            store.profiles.insert(first.id, profile);
+            plans[0] = &steps[..3];
+        }
+        let completed = fail_at.unwrap_or(list.len());
         let mut seen = Vec::new();
         thread::scope(|s| {
             let owner = s.spawn(|| {
-                for (i, file) in endpoints.iter().enumerate() {
+                for (i, file) in endpoints.iter().take(completed).enumerate() {
                     let slot = driver::Mailbox::new();
                     let mut lease = driver::Lease::open(&slot, (i as u64 + 1) << 16).unwrap();
                     let mut current = 65u8;
-                    let points = card(if i < 2 { 0x1db1 } else { 0x1db5 }).sxm2_points();
+                    let points = plans[i];
                     for &target in points.iter().skip(1).chain(points.last()) {
                         let start = Instant::now();
                         let command = loop {
@@ -739,24 +766,49 @@ mod tests {
                     assert!(!slot.pending());
                 }
             });
-            batch(&mut b, &mut store, Some(&path), false, |session, status| {
+            let result = batch(&mut b, &mut store, Some(&path), false, |session, status| {
+                if fail_at.is_some_and(|i| session.gpu.bdf == list[i]) {
+                    assert_eq!(status as u8, 65);
+                    return Err(io::Error::new(io::ErrorKind::TimedOut, "probe failed"));
+                }
                 seen.push((session.gpu.bdf.clone(), status as u8));
                 Ok(800.0)
-            })
-            .unwrap();
+            });
             owner.join().unwrap();
+            if let Some(i) = fail_at {
+                let err = result.unwrap_err();
+                assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+                let text = err.to_string();
+                assert_eq!(text.matches("(DONE)").count(), i);
+                for (bdf, plan) in list[..i].iter().zip(plans) {
+                    let n = plan.last().unwrap();
+                    assert!(text.contains(&format!("{bdf}: driver confirmed HBM NDIV {n} (DONE)")));
+                }
+                assert!(text.ends_with(&format!("{}: probe failed", list[i])));
+                assert!(list[i + 1..].iter().all(|bdf| !text.contains(bdf)));
+                let saved = ProfileStore::load(&path).unwrap();
+                let failed = &saved.profiles[&selected(&b, list[i]).unwrap().id];
+                assert_eq!(
+                    (failed.testing_domain, failed.testing_ndiv),
+                    (ClockDomain::Hbm, 65)
+                );
+            } else {
+                result.unwrap();
+            }
         });
-        let expected = [65, 70, 74, 78, 80, 82];
-        assert_eq!(seen.len(), list.len() * expected.len());
-        assert_eq!(store.profiles.len(), 4);
-        for (&bdf, probes) in list.iter().zip(seen.chunks_exact(expected.len())) {
+        assert_eq!(
+            store.profiles.len(),
+            completed + usize::from(fail_at.is_some())
+        );
+        let mut probes = seen.into_iter();
+        for (&bdf, plan) in list.iter().zip(plans).take(completed) {
             let g = selected(&b, bdf).unwrap();
-            assert_eq!(store.profiles[&g.id].hbm_ndiv, 82);
-            for ((actual, n), step) in probes.iter().zip(expected) {
-                assert_eq!(actual, bdf);
-                assert_eq!(*n, step);
+            assert_eq!(store.profiles[&g.id].hbm_ndiv, *plan.last().unwrap());
+            for &step in plan {
+                assert_eq!(probes.next(), Some((bdf.to_owned(), step as u8)));
             }
         }
+        assert!(probes.next().is_none());
         fs::remove_dir_all(dir).unwrap();
     }
 
