@@ -78,7 +78,7 @@ class RtLogFilterTests(unittest.TestCase):
             unit, binary = Path(tmp) / "filter.c", Path(tmp) / "filter"
             unit.write_text(HARNESS % body)
             subprocess.run(["cc", "-o", str(binary), str(unit)], check=True, timeout=60)
-            result = subprocess.run([str(binary)], capture_output=True, text=True, timeout=10)
+            result = subprocess.run([str(binary)], check=False, capture_output=True, text=True, timeout=10)
         self.assertEqual(result.returncode, 0, result.stdout)
 
 

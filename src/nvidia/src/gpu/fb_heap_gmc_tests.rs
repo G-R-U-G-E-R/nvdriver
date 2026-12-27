@@ -485,6 +485,55 @@ fn the_default_area_withholds_what_the_stock_cpu_rm_reserves() {
     assert_eq!(new.int_top, old.int_top);
 }
 
+/// The same RTX 3090 with Resizable BAR (BAR1 covering the whole heap) and a display: without a model the area is
+/// sized for 128 context sets, the 256 MiB headroom cap: 268 MiB, as measured on two such GPUs, 162 MiB more than
+/// with the model, which gives the same 106 MiB as behind a 256 MiB BAR1; a desktop's contexts past it take lent
+/// client-heap chunks (SD-102, SD-177).
+#[test]
+fn a_rebar_desktop_area_withholds_what_the_stock_cpu_rm_reserves() {
+    use crate::gpu::ga10x_gsp::{
+        bar1_usable_and_pt_bytes, plan_internal_vram_split, InternalVramSpec,
+    };
+    let mib = 1u64 << 20;
+    let (heap_base, heap_limit) = (0x604_0000u64, 0x5_efad_ffffu64);
+    let usable = heap_limit + 1 - heap_base;
+    let stock = reserved_heap(usable, 0x8_0000, 0);
+    let (bar1_usable, bar1_pt_bytes) =
+        bar1_usable_and_pt_bytes(32 * 1024 * mib, 24 * 1024 * mib, true).unwrap();
+    assert!(bar1_usable > heap_limit);
+    let spec = InternalVramSpec {
+        heap_base,
+        heap_limit,
+        bar1_usable,
+        vram_limit_mb: 0,
+        gr_global_bytes: 0x9f_5000,
+        gr_global_max_align: 0x1000,
+        gr_ctx_bytes: 0x1a_d000,
+        bar1_pt_bytes,
+        has_display: true,
+        stock_reserved_heap: 0,
+    };
+    let desktop = plan_internal_vram_split(spec).unwrap();
+    // 128 context sets plus heap / 512 are past the cap: the headroom is 256 MiB
+    assert_eq!(desktop.internal_bytes, 268 * mib);
+    let new = plan_internal_vram_split(InternalVramSpec {
+        stock_reserved_heap: stock,
+        ..spec
+    })
+    .unwrap();
+    assert_eq!(new.internal_bytes, 106 * mib);
+    assert_eq!(new.int_top, desktop.int_top);
+    assert_eq!(new.client_last - desktop.client_last, 162 * mib);
+    // without a display (a compute GPU) the model applied before too
+    let headless = plan_internal_vram_split(InternalVramSpec {
+        has_display: false,
+        stock_reserved_heap: stock,
+        ..spec
+    })
+    .unwrap();
+    assert_eq!(headless.internal_bytes, 106 * mib);
+}
+
 /// Stock's context reserve beyond 32 + 7 MiB: none on Ampere and Ada, 10 MiB on an AD104 below 12 GiB; not modeled on
 /// other families.
 #[test]
