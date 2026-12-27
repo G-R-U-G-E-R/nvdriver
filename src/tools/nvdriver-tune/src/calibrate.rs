@@ -830,13 +830,15 @@ pub fn reconcile_and_apply_filtered<B: TuneBackend>(
     let gpus = backend.discover_gpus();
     let (mode, overrides, pmu_volt) = policy(backend)?;
 
-    let mut dirty = recover_stale_watch(backend, mode, store, &gpus, filter_gpu);
+    let (mut dirty, interrupted) = recover_rail_state(backend, mode, store, &gpus, filter_gpu);
+    report.reconciled_crashes = interrupted;
     for prof in store.profiles.values_mut() {
         if !matches_profile_filter(prof, &gpus, filter_gpu) {
             continue;
         }
-        // Leave an interrupted live-HBM calibration for its original owner.
-        if mode.is_rail(prof.family) && prof.testing_domain == ClockDomain::Hbm {
+        // Rail GPC recovery always requests boot P0. Only its original
+        // owner can reconcile an interrupted live-HBM calibration.
+        if mode.is_rail(prof.family) {
             continue;
         }
         if prof.reconcile_with_gpc_ladder(mode.gpc_ladder(prof.family, pmu_volt)) {
@@ -920,7 +922,7 @@ pub fn apply_profiles_to_sysfs<B: TuneBackend>(
     let mode = backend.clock_mode()?;
     let mut overrides = overrides.clone();
     mode.protect_hbm(&mut overrides);
-    recover_stale_watch(backend, mode, store, gpus, None);
+    recover_rail_state(backend, mode, store, gpus, None);
     let _ = apply_profiles_to_sysfs_inner(
         backend,
         store,
@@ -3479,26 +3481,33 @@ fn revoke_lost_coverage(
     dirty
 }
 
-/// The real standalone CLI owns the session lock, so no watcher can
-/// still be processing an item behind this marker.
-fn recover_stale_watch<B: TuneBackend>(
+/// A GPC breadcrumb may outlive a failed save of an SM recovery decision.
+/// Neither the old ceiling nor the next lower rung is evidence of a safe
+/// clock. Keep the crash record but replace its suggested target with P0.
+fn recover_rail_state<B: TuneBackend>(
     backend: &B,
     mode: ClockMode,
     store: &mut ProfileStore,
     gpus: &[DiscoveredGpu],
     filter: Option<&str>,
-) -> bool {
-    if backend.watch_owns_faults() || mode != ClockMode::Sxm2Rail {
-        return false;
+) -> (bool, usize) {
+    if mode != ClockMode::Sxm2Rail {
+        return (false, 0);
     }
     let mut dirty = false;
+    let mut interrupted = 0;
     for p in store.profiles.values_mut() {
-        if p.rail_watch_open && mode.is_rail(p.family) && matches_profile_filter(p, gpus, filter) {
+        if !mode.is_rail(p.family) || !matches_profile_filter(p, gpus, filter) {
+            continue;
+        }
+        let trial = p.testing_domain == ClockDomain::Gpc;
+        if trial || (p.rail_watch_open && !backend.watch_owns_faults()) {
+            interrupted += usize::from(trial);
             revoke_rail_gpc(p);
             dirty = true;
         }
     }
-    dirty
+    (dirty, interrupted)
 }
 
 /// A new watcher opens at the end of kmsg. It cannot prove the previous
@@ -3527,7 +3536,7 @@ fn arm_rail_watch(
         if p.family != GpuFamily::Gv100 || !matches_profile_filter(p, gpus, filter) {
             continue;
         }
-        if startup && p.rail_watch_open {
+        if startup && (p.rail_watch_open || p.testing_domain == ClockDomain::Gpc) {
             revoke_rail_gpc(p);
             dirty = true;
         }
@@ -3825,6 +3834,39 @@ fn check_watch_scope(
     Ok(())
 }
 
+/// Called with the profile lock held. A delivery fence can lose records
+/// after the initial drain. Do not start a new interval until every selected
+/// profile has a durable boot-P0 intent, including on the retry path.
+fn process_watch_retries<B: TuneBackend>(
+    backend: &mut B,
+    store: &mut ProfileStore,
+    path: &Path,
+    queue: &mut VecDeque<BoundFaultEvent>,
+    sync: &mut bool,
+    filter: Option<&str>,
+) -> io::Result<()> {
+    let persist_gap = |backend: &B, store: &mut ProfileStore, sync: &mut bool| -> io::Result<()> {
+        if revoke_lost_coverage(store, &backend.discover_gpus(), filter) {
+            store.save_atomic(path)?;
+            *sync = true;
+        }
+        Ok(())
+    };
+    let rail = backend.watch_owns_faults();
+    let gap_before = rail && backend.kmsg_gap();
+    if gap_before {
+        persist_gap(backend, store, sync)?;
+    }
+    if !queue.is_empty() || *sync {
+        process_retry_events(backend, store, Some(path), queue, sync, filter);
+    }
+    // The gap is sticky. Do not re-arm an already delivered P0 request.
+    if rail && !gap_before && backend.kmsg_gap() {
+        persist_gap(backend, store, sync)?;
+    }
+    Ok(())
+}
+
 pub fn run_watch_loop(
     state_path: &Path,
     dry_run: bool,
@@ -3957,29 +3999,18 @@ pub fn watch_in_mode(
                 filter_gpu,
                 initial_mode,
             );
-            if rail_watch
-                && backend.kmsg_gap()
-                && revoke_lost_coverage(&mut store, &backend.discover_gpus(), filter_gpu)
-            {
-                // Never clear a sticky gap or replay a certified ceiling until
-                // the boot-P0 intent is durable under the same profile lock.
-                if let Err(e) = store.save_atomic(state_path) {
-                    eprintln!("nvdriver-tune: failed to revoke Rail certification (retrying): {e}");
-                    drop(_lock);
-                    thread::sleep(Duration::from_secs(1));
-                    continue;
-                }
-                needs_sysfs_resync = true;
-            }
-            if !retry_events.is_empty() || needs_sysfs_resync {
-                process_retry_events(
-                    &mut backend,
-                    &mut store,
-                    Some(state_path),
-                    &mut retry_events,
-                    &mut needs_sysfs_resync,
-                    filter_gpu,
-                );
+            if let Err(e) = process_watch_retries(
+                &mut backend,
+                &mut store,
+                state_path,
+                &mut retry_events,
+                &mut needs_sysfs_resync,
+                filter_gpu,
+            ) {
+                eprintln!("nvdriver-tune: failed to revoke Rail certification (retrying): {e}");
+                drop(_lock);
+                thread::sleep(Duration::from_secs(1));
+                continue;
             }
         }
 
@@ -4047,6 +4078,9 @@ mod tests {
         watching: bool,
         late_sm: bool,
         reject_sm_recovery: bool,
+        block_save_on_fault: Option<PathBuf>,
+        gap_on_delivery: bool,
+        gap: bool,
         boot_id: Option<String>,
         kmsg_clock_us: Option<u64>,
     }
@@ -4090,8 +4124,17 @@ mod tests {
                 watching: false,
                 late_sm: false,
                 reject_sm_recovery: false,
+                block_save_on_fault: None,
+                gap_on_delivery: false,
+                gap: false,
                 boot_id: Some("mock-boot-1".into()),
                 kmsg_clock_us: Some(1_000_000),
+            }
+        }
+
+        fn block_fault_save(&mut self) {
+            if let Some(path) = self.block_save_on_fault.take() {
+                std::fs::create_dir(path).unwrap();
             }
         }
     }
@@ -4161,7 +4204,15 @@ mod tests {
             Ok(())
         }
         fn drain_kmsg_events(&mut self) -> Vec<FaultEvent> {
+            if self.gap_on_delivery && !self.deliveries.is_empty() {
+                self.block_fault_save();
+                self.gap = true;
+                self.gap_on_delivery = false;
+            }
             std::mem::take(&mut self.kmsg)
+        }
+        fn kmsg_gap(&self) -> bool {
+            self.gap
         }
         fn kmsg_deferred(&self) -> bool {
             self.deferred
@@ -4215,6 +4266,7 @@ mod tests {
         ) -> ProbeOutcome {
             self.probes.push((ClockDomain::Gpc, ndiv));
             if self.late_sm {
+                self.block_fault_save();
                 if self.reject_sm_recovery {
                     self.fail_next_write = Some(("v100_p0_gpc_ndiv_map".into(), true));
                 }
@@ -4435,7 +4487,13 @@ mod tests {
         assert!(b.probes.is_empty() && b.write_counts.is_empty());
         let r = reconcile_and_apply_filtered(&mut b, &mut store, None, Some("03:00.0")).unwrap();
         assert_eq!(r.reconciled_crashes, 1);
-        assert_eq!(store.profiles[&b.gpus[1].id].gpc_ndiv, 164);
+        let recovered = &store.profiles[&b.gpus[1].id];
+        assert_eq!(recovered.gpc_min_bad_ndiv, 168);
+        assert_eq!(recovered.gpc_ndiv, 0);
+        assert_eq!(
+            b.maps["v100_p0_gpc_ndiv_map"].exact_value(&b.gpus[1].bdf),
+            Some(0)
+        );
         assert_eq!(
             store.profiles[&b.gpus[0].id],
             before.profiles[&b.gpus[0].id]
@@ -5075,6 +5133,51 @@ mod tests {
     }
 
     #[test]
+    fn failed_sm_intent_save_leaves_only_boot_p0_eligible_on_restart() {
+        let bdf = "0000:03:00.0";
+        let param = "v100_p0_gpc_ndiv_map";
+        for prior in [0, 160] {
+            let dir = std::env::temp_dir().join(format!("sm-save-{}-{prior}", sys::current_pid()));
+            std::fs::create_dir(&dir).unwrap();
+            let path = dir.join("profile");
+            let blocked = dir.join(format!("profile.tmp.{}", sys::current_pid()));
+            let mut b = MockBackend::with_v100(bdf, 33, 74, 172);
+            b.mode = ClockMode::Sxm2Rail;
+            let gpu = b.gpus[0].clone();
+            let mut store = ProfileStore::new();
+            let mut p = GpuProfile::new_for_gpu(&gpu);
+            if prior != 0 {
+                p.gpc_ndiv = prior;
+                p.status = ProfileStatus::Calibrated;
+            }
+            store.profiles.insert(gpu.id.clone(), p);
+            b.late_sm = true;
+            b.block_save_on_fault = Some(blocked.clone());
+            assert!(calibrate_gpus(&mut b, &mut store, Some(&path), None, true).is_err());
+            assert_eq!(b.maps[param].exact_value(bdf), Some(172));
+            let mut saved = ProfileStore::load(&path).unwrap();
+            let p = &saved.profiles[&gpu.id];
+            assert_eq!(
+                (p.testing_domain, p.testing_ndiv, p.gpc_ndiv),
+                (ClockDomain::Gpc, 172, prior)
+            );
+            std::fs::remove_dir(blocked).unwrap();
+            let mut fresh = MockBackend::with_v100(bdf, 33, 74, 172);
+            fresh.mode = ClockMode::Sxm2Rail;
+            fresh.maps = b.maps;
+            reconcile_and_apply(&mut fresh, &mut saved, Some(&path)).unwrap();
+            assert_eq!(fresh.maps[param].exact_value(bdf), Some(0));
+            assert_eq!(fresh.write_counts[param], 1);
+            let disk = ProfileStore::load(&path).unwrap();
+            let p = &disk.profiles[&gpu.id];
+            assert_eq!((p.gpc_ndiv, p.status), (0, ProfileStatus::Failed));
+            assert_eq!(p.testing_domain, ClockDomain::None);
+            assert!(!p.pending_sync_gpc);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
     fn watch_retries_late_sm_against_the_certified_prior() {
         let bdf = "0000:03:00.0";
         let mut b = MockBackend::with_v100(bdf, 33, 74, 168);
@@ -5286,6 +5389,84 @@ mod tests {
             assert_eq!(b.maps["v100_p0_gpc_ndiv_map"].exact_value(bdf), Some(0));
             std::fs::remove_file(&path).unwrap();
         }
+    }
+
+    #[test]
+    fn delivery_fence_gap_revokes_selected_profiles_before_interval_reset() {
+        let bdf = "0000:03:00.0";
+        let path = std::env::temp_dir().join(format!("fence-gap-{}", sys::current_pid()));
+        let mut b = MockBackend::with_v100(bdf, 33, 74, 172);
+        b.mode = ClockMode::Sxm2Rail;
+        b.gpus
+            .extend(MockBackend::with_v100("0000:04:00.0", 44, 74, 172).gpus);
+        let mut store = ProfileStore::new();
+        calibrate_gpus(&mut b, &mut store, Some(&path), None, false).unwrap();
+        let sibling = store.profiles[&b.gpus[1].id].clone();
+        b.watching = true;
+        b.kmsg.push(rail_event(bdf, FaultKind::SmFault { xid: 13 }));
+        let mut queue = VecDeque::new();
+        let mut sync = false;
+        drain_and_stamp_faults(&mut b, &store, &mut queue, Some(bdf), ClockMode::Sxm2Rail);
+        assert!(!b.kmsg_gap());
+        b.gap_on_delivery = true;
+        process_watch_retries(&mut b, &mut store, &path, &mut queue, &mut sync, Some(bdf)).unwrap();
+        assert!(b.kmsg_gap() && sync && queue.is_empty());
+        let mut saved = ProfileStore::load(&path).unwrap();
+        let p = &saved.profiles[&b.gpus[0].id];
+        assert_eq!((p.status, p.gpc_ndiv), (ProfileStatus::Failed, 0));
+        assert_eq!(p.pending_restore_gpc, Some(RestoreTarget::Set(0)));
+        assert!(p.pending_sync_gpc);
+        assert_eq!(saved.profiles[&sibling.id], sibling);
+        b.gap = false;
+        process_watch_retries(&mut b, &mut saved, &path, &mut queue, &mut sync, Some(bdf)).unwrap();
+        assert!(!sync);
+        assert_eq!(b.maps["v100_p0_gpc_ndiv_map"].exact_value(bdf), Some(0));
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn delivery_fence_gap_survives_failed_saves_and_retries_only_p0() {
+        let bdf = "0000:03:00.0";
+        let param = "v100_p0_gpc_ndiv_map";
+        let dir = std::env::temp_dir().join(format!("gap-save-{}", sys::current_pid()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("profile");
+        let blocked = dir.join(format!("profile.tmp.{}", sys::current_pid()));
+        let mut b = MockBackend::with_v100(bdf, 33, 74, 172);
+        b.mode = ClockMode::Sxm2Rail;
+        b.watching = true;
+        let mut store = ProfileStore::new();
+        calibrate_gpus(&mut b, &mut store, Some(&path), None, false).unwrap();
+        let mut queue = VecDeque::new();
+        let mut sync = false;
+        b.kmsg.push(rail_event(bdf, FaultKind::SmFault { xid: 13 }));
+        drain_and_stamp_faults(&mut b, &store, &mut queue, None, ClockMode::Sxm2Rail);
+        b.gap_on_delivery = true;
+        b.block_save_on_fault = Some(blocked.clone());
+        let writes = b.write_counts[param];
+        for _ in 0..2 {
+            assert!(
+                process_watch_retries(&mut b, &mut store, &path, &mut queue, &mut sync, None)
+                    .is_err()
+            );
+            assert!(b.kmsg_gap() && queue.is_empty());
+            store = ProfileStore::load(&path).unwrap();
+            let p = &store.profiles[&b.gpus[0].id];
+            assert!(p.rail_watch_open && p.gpc_ndiv > 0);
+            assert_eq!(b.write_counts[param], writes + 1);
+        }
+        std::fs::remove_dir(blocked).unwrap();
+        process_watch_retries(&mut b, &mut store, &path, &mut queue, &mut sync, None).unwrap();
+        assert!(!sync);
+        assert_eq!(b.write_counts[param], writes + 2);
+        assert_eq!(b.maps[param].exact_value(bdf), Some(0));
+        let saved = ProfileStore::load(&path).unwrap();
+        let p = &saved.profiles[&b.gpus[0].id];
+        assert_eq!(
+            (p.status, p.gpc_ndiv, p.demotions),
+            (ProfileStatus::Failed, 0, 1)
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

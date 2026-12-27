@@ -106,6 +106,11 @@ stop tuning. Drivers without these switches retain the standard policy.
   demotes the prior certified ceiling or requests boot P0 if there was none.
   The tuner saves the recovery target before delivery so a failed sysfs
   write can be retried by `apply` without blaming the unconfirmed request.
+  If that save fails and only an interrupted GPC trial remains on disk,
+  the next Rail owner records the interruption and requests boot P0. It
+  does not infer a safe clock from the previous profile or the next rung.
+  A gap detected during a delivery retry also revokes the selected ceilings
+  before watch starts another log interval.
 
 For a manually configured GPU, `verify` tests the **current** HBM and GPC
 using the existing CUDA probes. It requires one idle GPU with a stable ID.
