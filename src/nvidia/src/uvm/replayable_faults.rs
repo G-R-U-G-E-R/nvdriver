@@ -765,6 +765,17 @@ impl ReplayableFaultRing {
         true
     }
 
+    /// Whether a cancelled fault of a channel that `is_member` accepts still waits for its recovery.
+    /// One whose cancel the GPU did not confirm does not count: its recovery may never come.
+    pub fn has_cancelled(&self, is_member: &dyn Fn(u64) -> bool) -> bool {
+        let head = usize::from(self.cancelled_head);
+        (0..usize::from(self.cancelled_ready_len))
+            .map(|offset| {
+                self.cancelled_queue[(head + offset) % MAX_QUEUED_CANCELLED_FAULTS].inst_ptr
+            })
+            .any(|inst| inst != 0 && is_member(inst))
+    }
+
     /// Scrubs any queued or pending cancelled fault referencing `inst_ptr` before that
     /// channel's instance block is returned to the free pool. Preserves `page_va` with
     /// `inst_ptr = 0` so the fault is still reported as unattributable instead of being
@@ -815,6 +826,45 @@ impl ReplayableFaultRing {
                 slot[7] = (slot[7] & !0x1f) | SCRUBBED_FAULT_TYPE as u32;
             }
         }
+    }
+
+    /// Before the channel of `inst_ptr` starts again after a confirmed stop. Its unread packets are from
+    /// before, and the GPU has no fault of it left to replay or cancel. Queues each fatal one without its
+    /// channel, so that it is reported as unattributable, then scrubs them all. `unqueued` gets a fatal packet
+    /// for which the queue has no room, once for packets of one page in a row. Returns how many of the others
+    /// there are: they ask for a page that the stopped run no longer needs.
+    pub fn end_unread_ring_inst(
+        &mut self,
+        ring: &mut [[u32; 8]],
+        inst_ptr: u64,
+        mut unqueued: impl FnMut(&[u32; 8]),
+    ) -> u32 {
+        if inst_ptr == 0 || !self.enabled {
+            return 0;
+        }
+        let mut dropped = 0;
+        let mut last = None;
+        let limit = (self.max_entries as usize).min(ring.len());
+        for slot in &ring[..limit] {
+            if !FaultPacket::is_valid_raw(slot) {
+                continue;
+            }
+            core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
+            let instance = (u64::from(slot[1]) << 32) | u64::from(slot[0] & !0xfff);
+            if instance == inst_ptr {
+                let mut fault = CoalescedFault::empty();
+                fault.page_va = (u64::from(slot[3]) << 32) | u64::from(slot[2] & !0xfff);
+                if !is_fatal_fault_type((slot[7] & 0x1f) as u8) {
+                    dropped += 1;
+                } else if !self.requeue_ready_cancelled(fault)
+                    && last.replace(fault.page_va) != Some(fault.page_va)
+                {
+                    unqueued(slot);
+                }
+            }
+        }
+        self.invalidate_unread_ring_inst(ring, inst_ptr);
+        dropped
     }
 
     fn pop_ready_cancelled(&mut self) -> Option<CoalescedFault> {
@@ -1612,30 +1662,10 @@ pub fn drain_non_replayable_fault_queue<R: RegisterIo>(
     while get != put && summary.drained < ring_entries {
         let idx = (get % ring_entries) as usize;
         let off = idx * 32;
-        let w0 = u32::from_le_bytes([
-            ring_bytes[off],
-            ring_bytes[off + 1],
-            ring_bytes[off + 2],
-            ring_bytes[off + 3],
-        ]);
-        let w2 = u32::from_le_bytes([
-            ring_bytes[off + 8],
-            ring_bytes[off + 9],
-            ring_bytes[off + 10],
-            ring_bytes[off + 11],
-        ]);
-        let w3 = u32::from_le_bytes([
-            ring_bytes[off + 12],
-            ring_bytes[off + 13],
-            ring_bytes[off + 14],
-            ring_bytes[off + 15],
-        ]);
-        let w7 = u32::from_le_bytes([
-            ring_bytes[off + 28],
-            ring_bytes[off + 29],
-            ring_bytes[off + 30],
-            ring_bytes[off + 31],
-        ]);
+        let w0 = crate::le::idx::u32(ring_bytes, off);
+        let w2 = crate::le::idx::u32(ring_bytes, off + 8);
+        let w3 = crate::le::idx::u32(ring_bytes, off + 12);
+        let w7 = crate::le::idx::u32(ring_bytes, off + 28);
         let fault_type = (w7 & 0x1f) as u8;
         if fault_type == FAULT_TYPE_POISONED {
             let addr = ((u64::from(w3) << 32) | u64::from(w2)) & !0xfff;

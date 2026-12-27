@@ -133,6 +133,26 @@ pub(crate) fn generation_for_pci(pci: *mut c_void) -> Option<u64> {
         .map(|slot| slot.generation)
 }
 
+/// Acquires a pinned [`GpuLease`] for the live GPU matching `generation`, if still registered.
+///
+/// # Safety
+/// Caller obeys [`acquire`]'s sleepable-context drop contract and holds no lock that
+/// `GpuLease::drop` can acquire.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn acquire_by_generation(generation: u64) -> Option<GpuLease> {
+    if generation == 0 {
+        return None;
+    }
+    let mut lock = Locked::acquire();
+    let slot = lock
+        .state()
+        .slots
+        .iter()
+        .find(|slot| !slot.gpu.is_null() && slot.generation == generation)?;
+    // SAFETY: `Locked` keeps `slot.gpu` valid while `acquire_pinned` increments its refcount.
+    unsafe { GpuLease::acquire_pinned(slot.gpu).ok() }
+}
+
 /// # Safety
 /// Caller executes in an active module context and obeys GpuLease's final-Drop
 /// context contract. In IRQ context a separately retained registration owner

@@ -1,11 +1,11 @@
-//! Clock steps of GV100 and of a Tesla P100 for control `0x2080901a` (580.178.04 `_nv057526rm`,
-//! 2052 bytes).
+//! Clock steps of GV100, Tesla P100, and Tesla P40/P4 for control `0x2080901a` (580.178.04
+//! `_nv057526rm`, 2052 bytes).
 //! `libnvidia-ml` makes the list of `nvidia-smi -q -d SUPPORTED_CLOCKS` from it and cuts it to
 //! the range of P0.
 //!
 //! Byte 0 is the position of the clock domain in `0x20809019`. The reply has the number of steps
 //! at 2 (u16) and the steps from 4 (u32, MHz, ascending).
-use super::nvml_ctrl::VbiosP0Clocks;
+use super::nvml_ctrl::{TeslaDomainSteps, VbiosP0Clocks, VbiosTeslaClocks};
 use super::status;
 use crate::gpu::gv100_p0_boost::ndiv_to_1x_mhz;
 use crate::le::idx::{put_u16, put_u32};
@@ -53,8 +53,37 @@ pub(super) fn reply_p100(params: &mut [u8]) -> NvStatus {
     if params[0] != 0 {
         return status::NOT_SUPPORTED;
     }
-    let steps = (u32::from(FIRST_NDIV)..).map(|ndiv| ndiv * 405 / 16);
-    put_steps(params, steps.take_while(|&mhz| mhz <= P100_GPC2_MAX_MHZ))
+    put_steps(params, nafll_2x_steps(P100_GPC2_MAX_MHZ))
+}
+
+/// Answers for Tesla P40/P4 from VBIOS Clock Programming Table 1.0 (`_nv057526rm` ->
+/// `_nv012515rm` -> `_nv020730rm`). Fixed domains return `NOT_SUPPORTED`; out-of-range
+/// indices return `INVALID_ARGUMENT`. An error leaves `params` as it is.
+#[inline(never)]
+pub(super) fn reply_tesla(clocks: &VbiosTeslaClocks, params: &mut [u8]) -> NvStatus {
+    if params.len() < BYTES {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    let Some(steps) = clocks.clock_steps.get(usize::from(params[0])) else {
+        return status::INVALID_ARGUMENT;
+    };
+    match steps.kind {
+        TeslaDomainSteps::KIND_NAFLL_2X => {
+            put_steps(params, nafll_2x_steps(u32::from(steps.value(0))))
+        }
+        TeslaDomainSteps::KIND_DISCRETE => put_steps(
+            params,
+            (0..usize::from(steps.len)).map(|i| u32::from(steps.value(i))),
+        ),
+        _ => status::NOT_SUPPORTED,
+    }
+}
+
+/// 2x NAFLL clock steps (`_nv014138rm`): `ndiv * 405 / 16` for `ndiv >= 2` up to `max_mhz`.
+fn nafll_2x_steps(max_mhz: u32) -> impl Iterator<Item = u32> {
+    (u32::from(FIRST_NDIV)..)
+        .map(|ndiv| ndiv * 405 / 16)
+        .take_while(move |&mhz| mhz <= max_mhz)
 }
 
 /// The steps of a domain that runs at up to `percent` of the GPC clock (`_nv012735rm`).

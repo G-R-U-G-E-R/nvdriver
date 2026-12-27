@@ -11,6 +11,7 @@ use nv_rs_abi::NvStatus;
 
 pub const PMC_INTR_0: u32 = 0x0000_0100;
 pub const PMC_INTR_EN_0: u32 = 0x0000_0140;
+pub const PMC_INTR_EN_1: u32 = 0x0000_0144;
 pub const PMC_INTR_EN_SET_0: u32 = 0x0000_0160;
 pub const PMC_INTR_EN_CLEAR_0: u32 = 0x0000_0180;
 pub const PMC_INTR_EN_CLEAR_1: u32 = 0x0000_0184;
@@ -103,6 +104,40 @@ const TPC_SM_ECC_UNCORRECTED_BIT: u32 = 1 << 5;
 /// bit 2 (`MULTIPLE_WARP_ERRORS`) | bit 8 (`ERROR_IN_TRAP`). Excludes debugger trap bits
 /// 4/5/6 (`BPT_INT`, `BPT_PAUSE`, `SINGLE_STEP_COMPLETE`).
 pub const SM_HWW_GLOBAL_ESR_FATAL_MASK: u32 = (1 << 2) | (1 << 8);
+/// Another warp of the SM had an error too. The warp ESR has only the first one.
+const SM_GLOBAL_ESR_MULTIPLE_WARP_ERRORS: u32 = 1 << 2;
+
+/// The warp error with which an SM of a GV100 answers the cancel of an MMU fault (580.178.04
+/// `_nv032533rm`: "MMU NACK Errors"). It is no error of its own. Stock's function for the chips
+/// before Volta (`_nv032531rm`) does not know this error.
+pub const MMU_NACK: u32 = 0x20;
+
+pub const fn is_mmu_nack(warp_esr: u32) -> bool {
+    warp_esr == MMU_NACK
+}
+
+/// The fatal bits in the global ESR of an SM with this warp ESR. All warps that wait for a page of
+/// the MMU fault get the MMU_NACK, so "multiple warp errors" next to it is no other error.
+/// `nack`: the chip has MMU_NACK. On another chip 0x20 is a warp error like each other one.
+const fn fatal_global_bits(nack: bool, warp_esr: u32, global_esr: u32) -> u32 {
+    let same = if nack && is_mmu_nack(warp_esr) {
+        SM_GLOBAL_ESR_MULTIPLE_WARP_ERRORS
+    } else {
+        0
+    };
+    global_esr & SM_HWW_GLOBAL_ESR_FATAL_MASK & !same
+}
+
+/// The warp ESR to keep of two SMs: the first one with an error, but not an MMU_NACK if the other one
+/// has another error. `nack` as in [`fatal_global_bits`].
+const fn first_warp_error(nack: bool, kept: u32, next: u32) -> u32 {
+    if kept == 0 || (nack && is_mmu_nack(kept) && next != 0) {
+        next
+    } else {
+        kept
+    }
+}
+
 /// Bit positions inside [`PgraphExceptionSummary::sm_ecc_uncorrected`].
 pub const SM_ECC_UNIT_LRF: u32 = 1 << 0;
 pub const SM_ECC_UNIT_L1_DATA: u32 = 1 << 1;
@@ -248,6 +283,9 @@ pub struct PgraphExceptionSummary {
     /// Non-zero fatal SM0/SM1 `HWW_GLOBAL_ESR` bits (`MULTIPLE_WARP_ERRORS | ERROR_IN_TRAP`)
     /// captured on a faulting TPC (strictly excludes TPC summary `+0x614` bits).
     pub sm_global_esr_fatal: u32,
+    /// The chip answers the cancel of an MMU fault with [`MMU_NACK`] (a GV100). On another chip 0x20
+    /// is a warp error of its own.
+    pub mmu_nack_chip: bool,
     /// Non-zero bitmask of SM SRAM units on a faulting TPC that reported uncorrectable ECC
     /// errors (`SM_ECC_UNIT_*`).
     pub sm_ecc_uncorrected: u32,
@@ -321,6 +359,20 @@ impl PgraphExceptionSummary {
             Some(crate::gpu::rc_recovery::xid::GR_EXCEPTION)
         } else {
             None
+        }
+    }
+
+    /// The warp ESR for a request to stop the channel: an MMU_NACK only if there is no other error,
+    /// because the recovery of the MMU fault answers such a request. 0 is an error without a warp
+    /// ESR, as after a shader `trap`.
+    pub const fn requested_warp_esr(&self) -> u32 {
+        let other = (self.exception & PGRAPH_EX_NON_GPC_HWW_MASK) != 0
+            || self.sm_global_esr_fatal != 0
+            || self.sm_ecc_uncorrected != 0;
+        if self.mmu_nack_chip && is_mmu_nack(self.warp_esr) && other {
+            0
+        } else {
+            self.warp_esr
         }
     }
 
@@ -415,6 +467,24 @@ fn read_required_snapshot_reg(
         return Err(PgraphClearPhaseError::CaptureFailed(NvStatus(0x0000_0065)));
     }
     Ok(v)
+}
+
+/// [`read_required_snapshot_reg`], which also notes in `unread` a tolerated failed read, all ones
+/// and a PRI fault word.
+fn read_noting_snapshot_reg(
+    io: &mut impl RegisterIo,
+    reg: u32,
+    strict_capture: bool,
+    unread: &mut bool,
+) -> Result<u32, PgraphClearPhaseError> {
+    let value = if strict_capture {
+        read_required_snapshot_reg(io, reg, true)?
+    } else {
+        io.read32(reg).unwrap_or(u32::MAX)
+    };
+    // All ones is one of these words.
+    *unread |= crate::gpu::bar0_poll::is_pri_fault_word(value);
+    Ok(if value == u32::MAX { 0 } else { value })
 }
 
 /// Reads an optional fault-classification/diagnostic register. I/O errors and bus-error
@@ -569,6 +639,11 @@ fn clear_pgraph_exceptions_impl(
     let gp10x = boot.boot0_arch == 0x130;
     let gp100 = gp10x && boot.boot0_impl == 0;
     let mut gp100_ecc = Gp100SmEcc::default();
+    out.mmu_nack_chip = boot.boot0_arch == 0x140;
+    let nack = out.mmu_nack_chip;
+    // For the ECC word that is left out next to an MMU_NACK: its place, and whether a read of the scan
+    // gave no value.
+    let (mut left_out, mut unread) = (None, false);
     // The context whose SM errors are kept for its debugger. On Maxwell the loop below reads the
     // offsets of a GV100, which are wrong there. On GP100 no control for a debugger reads them yet.
     let sm_owner = if boot.is_gp10x() || boot.boot0_arch == 0x140 {
@@ -586,14 +661,27 @@ fn clear_pgraph_exceptions_impl(
             while rem != 0 {
                 let gpc = rem.trailing_zeros();
                 rem &= !(1u32 << gpc);
-                for tpc in 0..7u32 {
+                // A GPC of a GV100 can have fewer than the seven TPCs of this loop, and each register of
+                // an absent one answers 0xbadf1300. Like stock (`_nv032471rm`), read only the TPCs that
+                // bits 16 and up of GPC+0x2c90 name. A word that is unread or names none leaves seven.
+                let word = if nack {
+                    read_optional_snapshot_reg(io, 0x0050_2c90 + gpc * 0x8000)
+                } else {
+                    0
+                };
+                let named = match (word >> 16) & 0x7f {
+                    tpcs if tpcs != 0 && !crate::gpu::bar0_poll::is_pri_fault_word(word) => tpcs,
+                    _ => 0x7f,
+                };
+                for tpc in (0..7u32).filter(|tpc| named & (1 << tpc) != 0) {
                     let base = 0x0050_4000 + gpc * 0x8000 + tpc * 0x800;
                     // Once any fatal fault (non-GPC HWW, SM ECC DBE, warp ESR, or fatal
                     // SM global ESR) has already been captured, scanning later TPCs is
                     // purely optional refinement and must never turn a usable fatal
                     // snapshot into CaptureFailed.
                     let strict_tpc = strict_capture && out.fatal_xid_code().is_none();
-                    let tpc_ex = read_required_snapshot_reg(io, base + 0x508, strict_tpc)?;
+                    let tpc_ex =
+                        read_noting_snapshot_reg(io, base + 0x508, strict_tpc, &mut unread)?;
                     if tpc_ex != 0 && gp10x {
                         let warp = read_required_snapshot_reg(
                             io,
@@ -633,11 +721,15 @@ fn clear_pgraph_exceptions_impl(
                         out.sm_global_esr |= global;
                         out.sm_global_esr_fatal |= global & GP10X_SM_HWW_GLOBAL_ESR_FATAL_MASK;
                     } else if tpc_ex != 0 {
-                        let lrf_st = read_optional_snapshot_reg(io, base + 0x358);
-                        let l1_data_st = read_optional_snapshot_reg(io, base + 0x36c);
-                        let g_esr = read_optional_snapshot_reg(io, base + 0x614);
-                        let l1_tag_st = read_optional_snapshot_reg(io, base + 0x624);
-                        let cbu_st = read_optional_snapshot_reg(io, base + 0x638);
+                        let lrf_st =
+                            read_noting_snapshot_reg(io, base + 0x358, false, &mut unread)?;
+                        let l1_data_st =
+                            read_noting_snapshot_reg(io, base + 0x36c, false, &mut unread)?;
+                        let g_esr = read_noting_snapshot_reg(io, base + 0x614, false, &mut unread)?;
+                        let l1_tag_st =
+                            read_noting_snapshot_reg(io, base + 0x624, false, &mut unread)?;
+                        let cbu_st =
+                            read_noting_snapshot_reg(io, base + 0x638, false, &mut unread)?;
                         let icache_st = read_optional_snapshot_reg(io, base + 0x64c);
                         let detail = ((gpc & 0xf) << 28)
                             | ((tpc & 0xf) << 24)
@@ -669,6 +761,48 @@ fn clear_pgraph_exceptions_impl(
                         if (g_esr & TPC_SM_ECC_UNCORRECTED_BIT) != 0 {
                             uncorr |= SM_ECC_UNIT_TPC_SUMMARY;
                         }
+                        // Re-evaluate after uncorrectable SM ECC capture so same-TPC warp
+                        // reads also stay tolerant once fatal Xid 48 evidence is present.
+                        let strict_warp =
+                            strict_capture && out.fatal_xid_code().is_none() && uncorr == 0;
+                        let sm0_warp =
+                            read_noting_snapshot_reg(io, base + 0x730, strict_warp, &mut unread)?;
+                        let sm1_warp =
+                            read_noting_snapshot_reg(io, base + 0x7b0, strict_warp, &mut unread)?;
+                        let w0 = sm0_warp & 0x0000_ffff;
+                        let w1 = sm1_warp & 0x0000_ffff;
+                        let w = first_warp_error(nack, w0, w1);
+                        if w != 0 {
+                            out.warp_esr = first_warp_error(nack, out.warp_esr, w);
+                            merge_gpc_detail_fields(
+                                &mut out.gpc_detail,
+                                &mut out.gpc_detail_valid,
+                                &mut out.gpc_detail_fatal,
+                                detail,
+                                true,
+                            );
+                        }
+                        let sm0_global =
+                            read_noting_snapshot_reg(io, base + 0x734, false, &mut unread)?;
+                        let sm1_global =
+                            read_noting_snapshot_reg(io, base + 0x7b4, false, &mut unread)?;
+                        out.sm_global_esr |= sm0_global | sm1_global | g_esr;
+                        let g_fatal = fatal_global_bits(nack, w0, sm0_global)
+                            | fatal_global_bits(nack, w1, sm1_global);
+                        // A V100 has no TPC+0x64c and answers with a PRI fault word. If the TPC shows
+                        // only the MMU_NACK of its SMs, that word is no ECC error: else the cancel of
+                        // an MMU fault gets an Xid 48 after its Xid 31.
+                        if nack
+                            && uncorr & SM_ECC_UNIT_ICACHE != 0
+                            && (w0 | w1) == MMU_NACK
+                            && (sm0_global | sm1_global) & !SM_GLOBAL_ESR_MULTIPLE_WARP_ERRORS == 0
+                            && g_fatal == 0
+                            && tpc_ex & !(1 << 1) == 0
+                            && crate::gpu::bar0_poll::is_pri_fault_word(icache_st)
+                        {
+                            uncorr &= !SM_ECC_UNIT_ICACHE;
+                            left_out.get_or_insert(detail);
+                        }
                         if uncorr != 0 {
                             merge_gpc_detail_fields(
                                 &mut out.gpc_detail,
@@ -679,30 +813,6 @@ fn clear_pgraph_exceptions_impl(
                             );
                             out.sm_ecc_uncorrected |= uncorr;
                         }
-                        // Re-evaluate after uncorrectable SM ECC capture so same-TPC warp
-                        // reads also stay tolerant once fatal Xid 48 evidence is present.
-                        let strict_warp = strict_capture && out.fatal_xid_code().is_none();
-                        let sm0_warp = read_required_snapshot_reg(io, base + 0x730, strict_warp)?;
-                        let sm1_warp = read_required_snapshot_reg(io, base + 0x7b0, strict_warp)?;
-                        let w0 = sm0_warp & 0x0000_ffff;
-                        let w1 = sm1_warp & 0x0000_ffff;
-                        let w = if w0 != 0 { w0 } else { w1 };
-                        if w != 0 {
-                            if out.warp_esr == 0 {
-                                out.warp_esr = w;
-                            }
-                            merge_gpc_detail_fields(
-                                &mut out.gpc_detail,
-                                &mut out.gpc_detail_valid,
-                                &mut out.gpc_detail_fatal,
-                                detail,
-                                true,
-                            );
-                        }
-                        let sm0_global = read_optional_snapshot_reg(io, base + 0x734);
-                        let sm1_global = read_optional_snapshot_reg(io, base + 0x7b4);
-                        out.sm_global_esr |= sm0_global | sm1_global | g_esr;
-                        let g_fatal = (sm0_global | sm1_global) & SM_HWW_GLOBAL_ESR_FATAL_MASK;
                         for (sm, warp, global) in [(0, w0, sm0_global), (1, w1, sm1_global)] {
                             if warp != 0 || global & SM_HWW_GLOBAL_ESR_FATAL_MASK != 0 {
                                 keep_sm_error(io, sm_owner, base, Some(sm));
@@ -722,6 +832,19 @@ fn clear_pgraph_exceptions_impl(
                 }
             }
         }
+    }
+
+    // A scan that could not read each word can't say that the TPC shows only the MMU_NACK: the word
+    // that was left out stays an ECC error.
+    if let Some(detail) = left_out.filter(|_| unread) {
+        merge_gpc_detail_fields(
+            &mut out.gpc_detail,
+            &mut out.gpc_detail_valid,
+            &mut out.gpc_detail_fatal,
+            detail,
+            true,
+        );
+        out.sm_ecc_uncorrected |= SM_ECC_UNIT_ICACHE;
     }
 
     // Non-GPC PGRAPH HWW ESRs (`_nv032271rm` + `_nv032267rm`, bit 30 = RESET).
@@ -1331,37 +1454,59 @@ impl StormGuardedServicer {
         Self { pfifo_left, ..self }
     }
 
-    /// Masks all PMC stall and non-stall interrupts and flushes the write.
+    /// Masks all PMC stall and non-stall interrupts, flushes the write, and verifies the
+    /// readback is zero: a remaining enable bit (or an unreadable `u32::MAX` word) fails
+    /// closed with `NV_ERR_INVALID_STATE` (0x40) so callers do not bind/publish a mask
+    /// that is not actually in effect.
     pub fn mask_all(io: &mut impl RegisterIo) -> Result<(), NvStatus> {
         io.write32(PMC_INTR_EN_CLEAR_0, u32::MAX)?;
         io.write32(PMC_INTR_EN_CLEAR_1, u32::MAX)?;
-        let _ = io.read32(PMC_INTR_EN_0)?;
+        if io.read32(PMC_INTR_EN_0)? != 0 || io.read32(PMC_INTR_EN_1)? != 0 {
+            return Err(NvStatus(0x40));
+        }
         Ok(())
     }
 
-    /// Clears only `mask` in the stall enable bank (`NV_PMC_INTR_EN_CLEAR_0 = 0x180`) and
-    /// flushes `NV_PMC_INTR_EN_0`, preserving the separate non-stall enable bank (`0x184`).
+    /// Clears only `mask` in the stall enable bank (`NV_PMC_INTR_EN_CLEAR_0 = 0x180`),
+    /// flushes `NV_PMC_INTR_EN_0`, and verifies all `mask` bits read back clear (and that
+    /// the readback is not a PRI fault word such as `u32::MAX` or `0xbad*`), preserving
+    /// unrelated stall bits and the non-stall enable bank (`0x184`).
     pub fn mask_stall(io: &mut impl RegisterIo, mask: u32) -> Result<(), NvStatus> {
         if mask != 0 {
             io.write32(PMC_INTR_EN_CLEAR_0, mask)?;
-            let _ = io.read32(PMC_INTR_EN_0)?;
+        }
+        let en = io.read32(PMC_INTR_EN_0)?;
+        if is_pri_fault_word(en) || (en & mask) != 0 {
+            return Err(NvStatus(0x40));
         }
         Ok(())
     }
 
     /// Hardirq top-half: checks `NV_PMC_INTR_0 & active_mask`; if non-zero, masks
     /// `active_mask` in `0x180`, flushes `0x140`, and returns `true` to wake thread.
+    /// If the clear write succeeds after confirming a pending managed interrupt, an
+    /// uncertain post-write `0x140` readback retries the clear once and wakes the IRQ
+    /// thread for bounded recovery rather than dropping the wake with sources masked.
     pub fn top_half(&self, io: &mut impl RegisterIo) -> Result<bool, NvStatus> {
         if self.active_mask == 0 {
             return Ok(false);
         }
         let intr = io.read32(PMC_INTR_0)?;
+        if is_pri_fault_word(intr) {
+            return Err(NvStatus(0x40));
+        }
         if (intr & self.active_mask) == 0 {
             return Ok(false);
         }
         io.write32(PMC_INTR_EN_CLEAR_0, self.active_mask)?;
-        let _ = io.read32(PMC_INTR_EN_0)?;
-        Ok(true)
+        match io.read32(PMC_INTR_EN_0) {
+            Ok(en) if !is_pri_fault_word(en) && (en & self.active_mask) == 0 => Ok(true),
+            _ => {
+                let _ = io.write32(PMC_INTR_EN_CLEAR_0, self.active_mask);
+                let _ = io.read32(PMC_INTR_EN_0);
+                Ok(true)
+            }
+        }
     }
 
     /// Bottom-half threaded service with mandatory post-service storm breaker:
@@ -1509,6 +1654,28 @@ impl StormGuardedServicer {
         io: &mut impl RegisterIo,
         outcome: &mut ServiceOutcome,
         sink: &mut impl FatalFaultSink,
+    ) -> Result<(), NvStatus> {
+        self.thread_service_inner(io, outcome, sink, true)
+    }
+
+    /// Drains and storm-quarantines managed sources like [`Self::thread_service_into_with_sink`],
+    /// but leaves `PMC_INTR_EN_0` masked (skipping `XVE_EOI` and `PMC_INTR_EN_SET_0`) so
+    /// callers can bind and arm the Linux IRQ owner before unmasking hardware sources.
+    pub fn thread_service_masked_into_with_sink(
+        &mut self,
+        io: &mut impl RegisterIo,
+        outcome: &mut ServiceOutcome,
+        sink: &mut impl FatalFaultSink,
+    ) -> Result<(), NvStatus> {
+        self.thread_service_inner(io, outcome, sink, false)
+    }
+
+    fn thread_service_inner(
+        &mut self,
+        io: &mut impl RegisterIo,
+        outcome: &mut ServiceOutcome,
+        sink: &mut impl FatalFaultSink,
+        reenable: bool,
     ) -> Result<(), NvStatus> {
         let mut pfifo_deferred_for_batch = false;
         if (self.active_mask & PMC_BIT_PFIFO) != 0 {
@@ -1739,9 +1906,9 @@ impl StormGuardedServicer {
             io.write32(PMC_INTR_EN_CLEAR_0, remaining)?;
         }
         outcome.stuck_mask = self.stuck_mask;
-        outcome.rearmed_mask = self.active_mask;
+        outcome.rearmed_mask = if reenable { self.active_mask } else { 0 };
 
-        if self.active_mask != 0 {
+        if reenable && self.active_mask != 0 {
             io.write32(XVE_EOI, 0)?;
             io.write32(PMC_INTR_EN_SET_0, self.active_mask)?;
             let _ = io.read32(PMC_INTR_EN_0)?;
@@ -4511,6 +4678,85 @@ mod tests {
         }
     }
 
+    #[test]
+    fn top_half_retries_clear_on_readback_failure_and_rejects_pri_fault_intr() {
+        struct TopHalfIo {
+            intr_word: u32,
+            en_reads: std::vec::Vec<Result<u32, NvStatus>>,
+            en_idx: usize,
+            clears: std::vec::Vec<u32>,
+        }
+        impl RegisterIo for TopHalfIo {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                match offset {
+                    PMC_INTR_0 => Ok(self.intr_word),
+                    PMC_INTR_EN_0 => {
+                        let res = self.en_reads.get(self.en_idx).copied().unwrap_or(Ok(0));
+                        self.en_idx += 1;
+                        res
+                    }
+                    _ => Ok(0),
+                }
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                if offset == PMC_INTR_EN_CLEAR_0 {
+                    self.clears.push(value);
+                }
+                Ok(())
+            }
+        }
+
+        let servicer = StormGuardedServicer::new(PMC_BIT_PFIFO | PMC_BIT_PGRAPH);
+
+        // 1. PRI-fault word on initial `PMC_INTR_0` fails closed with `Err(NvStatus(0x40))`
+        //    and performs zero mask writes.
+        for &fault in &[0xbadf_0000u32, u32::MAX] {
+            let mut io = TopHalfIo {
+                intr_word: fault,
+                en_reads: std::vec::Vec::new(),
+                en_idx: 0,
+                clears: std::vec::Vec::new(),
+            };
+            assert_eq!(servicer.top_half(&mut io), Err(NvStatus(0x40)));
+            assert!(io.clears.is_empty());
+        }
+
+        // 2. Failed first `PMC_INTR_EN_0` readback retries clear once and wakes thread (`Ok(true)`).
+        let mut io_err = TopHalfIo {
+            intr_word: PMC_BIT_PGRAPH,
+            en_reads: std::vec![Err(NvStatus(0x40)), Ok(0)],
+            en_idx: 0,
+            clears: std::vec::Vec::new(),
+        };
+        assert_eq!(servicer.top_half(&mut io_err), Ok(true));
+        assert_eq!(io_err.clears, std::vec![PMC_BIT_PFIFO | PMC_BIT_PGRAPH; 2]);
+
+        // 3. Persistent non-zero bit after second clear still retries and wakes thread.
+        let mut io_persist = TopHalfIo {
+            intr_word: PMC_BIT_PGRAPH,
+            en_reads: std::vec![Ok(PMC_BIT_PGRAPH), Ok(PMC_BIT_PGRAPH)],
+            en_idx: 0,
+            clears: std::vec::Vec::new(),
+        };
+        assert_eq!(servicer.top_half(&mut io_persist), Ok(true));
+        assert_eq!(
+            io_persist.clears,
+            std::vec![PMC_BIT_PFIFO | PMC_BIT_PGRAPH; 2]
+        );
+
+        // 4. PRI-fault word on `PMC_INTR_EN_0` readback retries clear once and wakes thread.
+        for &fault in &[0xbadf_0000u32, u32::MAX] {
+            let mut io_pri = TopHalfIo {
+                intr_word: PMC_BIT_PGRAPH,
+                en_reads: std::vec![Ok(fault), Ok(fault)],
+                en_idx: 0,
+                clears: std::vec::Vec::new(),
+            };
+            assert_eq!(servicer.top_half(&mut io_pri), Ok(true));
+            assert_eq!(io_pri.clears, std::vec![PMC_BIT_PFIFO | PMC_BIT_PGRAPH; 2]);
+        }
+    }
+
     type RecSink = std::vec::Vec<(u32, Option<u64>)>;
     impl FatalFaultSink for RecSink {
         fn can_accept(&mut self) -> bool {
@@ -4587,6 +4833,32 @@ mod tests {
             assert!(f.pbdma_intr0 == PPBDMA_INTR_0_DEVICE && f.fatal_xid == 0 && f.stuck_mask == 0);
         }
         last
+    }
+
+    /// "Multiple warp errors" next to the warp error 0x20 is no other error only where 0x20 is
+    /// MMU_NACK. A GM107 keeps the fatal bit.
+    #[test]
+    fn multiple_warp_errors_next_to_0x20_are_fatal_before_volta() {
+        for (boot0, fatal) in [
+            (0x1400_00a1, 0),
+            (0x1170_00a2, SM_GLOBAL_ESR_MULTIPLE_WARP_ERRORS),
+        ] {
+            let mut g = FakeGpu::new();
+            g.set(PMC_BOOT_0, boot0);
+            g.set(PGRAPH_EXCEPTION, PGRAPH_EX_GPC);
+            g.set(PGRAPH_EXCEPTION1, 1);
+            g.set(FECS_CURRENT_CTX, 0x8000_0100);
+            for (reg, value) in [(0x50_4508, 2), (0x50_4730, MMU_NACK), (0x50_4734, 4)] {
+                g.set(reg, value);
+            }
+            let mut summary = PgraphExceptionSummary::default();
+            clear_pgraph_exceptions_into(&mut g, false, &mut summary).unwrap();
+            assert_eq!(
+                (summary.warp_esr, summary.sm_global_esr_fatal),
+                (MMU_NACK, fatal),
+                "{boot0:x}"
+            );
+        }
     }
 
     #[test]

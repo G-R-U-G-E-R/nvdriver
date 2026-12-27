@@ -113,6 +113,8 @@ pub(super) struct RecordingEngine {
     pub peer_ids: Option<(u8, u8)>,
     /// The P2P link: (local GPU, remote GPU, peer id) of each side.
     pub p2p_link: Option<[(u32, u32, u8); 2]>,
+    /// `channel::restarts()` when a channel was last switched on.
+    pub restarts: u64,
 }
 
 impl Default for RecordingEngine {
@@ -160,6 +162,7 @@ impl Default for RecordingEngine {
             irq: None,
             peer_ids: None,
             p2p_link: None,
+            restarts: 0,
         }
     }
 }
@@ -180,6 +183,9 @@ impl RecordingEngine {
 }
 
 impl Engine for RecordingEngine {
+    fn end_mmu_faults(&mut self, _: u32, instance: u64) {
+        self.log.push(format!("end faults inst={instance:x}"));
+    }
     fn present(&self, _: u32) -> bool {
         self.present
     }
@@ -434,6 +440,7 @@ impl Engine for RecordingEngine {
     }
     fn enable(&mut self, _: u32, channel: u32) -> NvStatus {
         self.log.push(format!("enable ch={channel:x}"));
+        self.restarts = channel::restarts();
         self.result("enable")
     }
     fn disable(&mut self, _: u32, channel: u32) -> NvStatus {
@@ -2154,7 +2161,7 @@ fn a_channel_refused_after_the_legacy_transition_leaves_the_shares_recorded() {
         .group(world.client, COPY_TSG)
         .unwrap();
     assert!(group.legacy && group.subcontexts == 3);
-    for share in group.legacy_shares {
+    for share in group.legacy_shares.unwrap() {
         assert!(world
             .node
             .classes
@@ -2184,10 +2191,13 @@ fn a_channel_refused_after_the_legacy_transition_leaves_the_shares_recorded() {
         .channels
         .channel(world.client, CH0)
         .unwrap();
-    assert_eq!((retried.veid, retried.share), (0, group.legacy_shares[0]));
+    assert_eq!(
+        (retried.veid, retried.share),
+        (0, group.legacy_shares.unwrap()[0])
+    );
 
     assert_eq!(world.free(COPY_TSG), 0);
-    for share in group.legacy_shares {
+    for share in group.legacy_shares.unwrap() {
         assert!(world
             .node
             .classes
@@ -2228,7 +2238,8 @@ fn a_channel_on_a_freed_legacy_share_is_refused() {
         .channels
         .group(world.client, COPY_TSG)
         .unwrap()
-        .legacy_shares;
+        .legacy_shares
+        .unwrap();
     assert_eq!(world.free(CH0), 0);
     assert_eq!(world.free(shares[0]), 0);
     assert!(world.node.server.object(world.client, shares[0]).is_none());
@@ -2311,7 +2322,10 @@ fn legacy_and_subcontext_modes_do_not_mix() {
         .channels
         .channel(world.client, CH0)
         .unwrap();
-    assert_eq!((first.veid, first.share), (0, group.legacy_shares[0]));
+    assert_eq!(
+        (first.veid, first.share),
+        (0, group.legacy_shares.unwrap()[0])
+    );
     // Both legacy subcontexts are valid in the instance block.
     assert_eq!(world.engine.word(first.instance.address, 0x298), Some(3));
     // Thread 1 (compute) with runqueue 1 selects the ASYNC share.
@@ -2734,7 +2748,7 @@ fn schedule_needs_bound_graphics_channels() {
     let copy_group = world.node.classes.channels.group(client, COPY_TSG).unwrap();
     assert_eq!(
         (info.share, info.space, info.context_bound),
-        (copy_group.legacy_shares[0], SPACE, false)
+        (copy_group.legacy_shares.unwrap()[0], SPACE, false)
     );
 }
 
@@ -4014,6 +4028,183 @@ fn rc_retry_delivers_the_latest_recovery_record() {
     assert_eq!(world.os.stored[&(pages, 8)], 43u32.to_le_bytes());
     assert_eq!(world.os.stored[&(pages, 12)], 2u16.to_le_bytes());
     assert_eq!(world.os.stored[&(pages, 14)], 0xffffu16.to_le_bytes());
+}
+
+/// A scheduled group with the channels [`CH0`] and [`CH1`], and the place of the Xid in the notifier
+/// of the first.
+fn notifier_world() -> (World, (OsToken, u64)) {
+    let mut world = World::new();
+    world.compute_group(TSG, SHARE);
+    for (n, ch, notifier) in [(0, CH0, NOTIFIER), (1, CH1, 0)] {
+        let params = ChannelParams::workload(n, notifier, SHARE);
+        assert_eq!(world.channel(TSG, ch, &params).0, 0);
+        let object = 0x5c00_0050 + n as u32;
+        let class = channel::CLASS_COMPUTE;
+        assert_eq!(world.alloc(ch, object, class, &[0; 16]).0, 0);
+        let channels = &mut world.node.classes.channels;
+        assert!(channels.set_context_bound(world.client, ch, true));
+    }
+    assert_eq!(world.control(TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0, 0);
+    let channels = &world.node.classes.channels;
+    let channel = channels.channel(world.client, CH0).unwrap();
+    (world, (channel.notifier.unwrap().pages, 8))
+}
+
+fn recover_ch0(world: &mut World, xid: u32) {
+    let (engine, os) = (&mut world.engine, &mut world.os);
+    let channels = &mut world.node.classes.channels;
+    let channel = channels.channel(world.client, CH0).unwrap();
+    let (gpu, inst) = (channel.gpu, channel.instance.address);
+    let recovered = channels.rc_recover_by_instance(engine, os, gpu, inst, xid, 1);
+    assert!(recovered.is_some());
+}
+
+/// The confirmed stop ends with the next start of the channel: a later stop that the hardware
+/// refuses does not count as it.
+#[test]
+fn a_confirmed_stop_does_not_outlive_the_next_start() {
+    let (mut world, _) = notifier_world();
+    let channels = &mut world.node.classes.channels;
+    let ch = channels.channel(world.client, CH0).unwrap();
+    let stopped = |world: &World| {
+        let channels = &world.node.classes.channels;
+        channels.stop_confirmed(ch.gpu, ch.instance.address)
+    };
+    channels.keep_mmu_fault(ch.gpu, ch.instance.address, 0);
+    recover_ch0(&mut world, 31);
+    assert!(stopped(&world));
+    assert_eq!(world.control(TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0, 0);
+    assert!(!stopped(&world));
+    // UVM's stop, which marks the channel before the eviction that can fail.
+    assert!(world.node.classes.channels.mark_stopped(world.client, CH0));
+    assert!(!stopped(&world));
+}
+
+/// The start of a group after a confirmed stop ends the MMU faults of its channels first, also of one
+/// that stays off. Any other start leaves them. The start has its number before the channel can run.
+#[test]
+fn a_new_start_ends_the_mmu_faults_of_the_group() {
+    let (mut world, _) = notifier_world();
+    let channels = &world.node.classes.channels;
+    let [first, second] = [CH0, CH1].map(|h| channels.channel(world.client, h).unwrap());
+    recover_ch0(&mut world, 13);
+    let log = world.engine.take();
+    assert!(
+        log.iter().any(|line| line.starts_with("enable")),
+        "the first start"
+    );
+    assert!(!log.iter().any(|line| line.starts_with("end faults")));
+    let mut channels = world.node.classes.channels.channels.iter_mut().flatten();
+    let ch1 = channels.find(|ch| ch.handle == CH1).unwrap();
+    ch1.disables += 1;
+    assert_eq!(world.control(TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0, 0);
+    let log = world.engine.take();
+    let at = |line: String| log.iter().position(|entry| *entry == line);
+    let start = at(format!("enable ch={:x}", first.id)).unwrap();
+    assert_eq!(
+        at(format!("enable ch={:x}", second.id)),
+        None,
+        "it stays off"
+    );
+    let restart = world
+        .node
+        .classes
+        .channels
+        .channel(world.client, CH0)
+        .unwrap()
+        .restart;
+    assert!(first.restart < restart && restart <= world.engine.restarts);
+    for inst in [first, second].map(|ch| ch.instance.address) {
+        assert!(at(format!("end faults inst={inst:x}")).is_some_and(|end| end < start));
+    }
+}
+
+/// Also an error of a channel that stays off must not stop the ones of its group that run again.
+#[test]
+fn an_error_is_old_only_while_its_group_runs_again() {
+    let (mut world, _) = notifier_world();
+    let channels = &world.node.classes.channels;
+    let [ch, other] = [CH0, CH1].map(|h| channels.channel(world.client, h).unwrap());
+    let old = |world: &World, restarts| {
+        let channels = &world.node.classes.channels;
+        [ch, other].map(|ch| channels.error_of_ended_run(ch.gpu, ch.instance.address, restarts))
+    };
+    let before = channel::restarts();
+    assert_eq!(old(&world, before), [false; 2]);
+    recover_ch0(&mut world, 13);
+    assert_eq!(old(&world, before), [false; 2], "nothing runs");
+    let mut channels = world.node.classes.channels.channels.iter_mut().flatten();
+    let second = channels.find(|ch| ch.handle == CH1).unwrap();
+    second.number_start();
+    second.set_enabled(true);
+    let restart = second.restart;
+    assert_eq!(old(&world, restart - 1), [true; 2]);
+    assert_eq!(old(&world, restart), [true, false]);
+}
+
+/// After the Xid 31 of a channel, another MMU fault of it is a second one of the same run until the channel starts
+/// again. After another error it is the first one, and so is that of another channel of the group.
+#[test]
+fn a_second_mmu_fault_is_of_the_run_that_the_first_one_stopped() {
+    let second = |world: &World| {
+        let channels = &world.node.classes.channels;
+        [CH0, CH1].map(|handle| {
+            let ch = channels.channel(world.client, handle).unwrap();
+            channels.stopped_by_mmu_fault(ch.gpu, ch.instance.address)
+        })
+    };
+    let (mut world, _) = notifier_world();
+    recover_ch0(&mut world, 13);
+    assert_eq!(second(&world), [false; 2]);
+    recover_ch0(&mut world, 31);
+    assert_eq!(second(&world), [true, false]);
+    let (mut world, _) = notifier_world();
+    recover_ch0(&mut world, 31);
+    assert_eq!(second(&world), [true, false]);
+    assert_eq!(world.control(TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0, 0);
+    assert_eq!(second(&world), [false; 2]);
+    recover_ch0(&mut world, 13);
+    assert_eq!(second(&world), [false; 2]);
+}
+
+/// A switch-on that returns an error can have started the channel. An MMU fault after it is the first one of a new
+/// run. An error with a lower number is of the old one and must not count as the fault of the new one.
+#[test]
+fn a_failed_start_ends_the_confirmed_stop_too() {
+    let (mut world, _) = notifier_world();
+    let before = channel::restarts();
+    recover_ch0(&mut world, 31);
+    world.engine.fail = Some(("enable", NvStatus(0x65)));
+    assert_ne!(world.control(TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0, 0);
+    let channels = &world.node.classes.channels;
+    let ch = channels.channel(world.client, CH0).unwrap();
+    let (gpu, inst) = (ch.gpu, ch.instance.address);
+    assert!(!ch.enabled && ch.restart > before);
+    assert!(!channels.stop_confirmed(gpu, inst) && !channels.stopped_by_mmu_fault(gpu, inst));
+    assert!(channels.restarted_since(gpu, inst, ch.restart - 1));
+    assert!(!channels.restarted_since(gpu, inst, ch.restart));
+    assert!(channels.error_of_ended_run(gpu, inst, ch.restart - 1));
+    assert!(!channels.error_of_ended_run(gpu, inst, ch.restart));
+}
+
+/// One channel of the group that is not confirmed to be off the hardware is enough: no channel of
+/// the group counts as stopped.
+#[test]
+fn a_stop_counts_only_if_each_channel_of_the_group_is_confirmed() {
+    for refused in [false, true] {
+        let (mut world, _) = notifier_world();
+        let channels = &world.node.classes.channels;
+        let [ch, other] = [CH0, CH1].map(|h| channels.channel(world.client, h).unwrap());
+        world.engine.fail_unbind = refused.then_some(other.id);
+        recover_ch0(&mut world, 31);
+        let channels = &world.node.classes.channels;
+        for ch in [ch, other] {
+            assert_eq!(
+                channels.stop_confirmed(ch.gpu, ch.instance.address),
+                !refused
+            );
+        }
+    }
 }
 
 /// A channel whose disable failed can be loaded again after the preempt. The recovery does not
@@ -5459,7 +5650,18 @@ fn a_channel_that_joins_an_emptied_group_is_freed_from_its_runlist() {
     world.engine.take();
     let joined = ChannelParams::workload(1, 0, 0);
     assert_eq!(world.channel(COPY_TSG, CH1, &joined).0, 0);
-    assert_eq!(world.engine.take().last().unwrap(), "runlist-submit rl=2");
+    let log = world.engine.take();
+    assert_eq!(log.last().unwrap(), "runlist-submit rl=2");
+    // This start too ends an MMU fault from before it, before the channel can run.
+    let started = world
+        .node
+        .classes
+        .channels
+        .channel(world.client, CH1)
+        .unwrap();
+    let at = |line: String| log.iter().position(|entry| *entry == line).unwrap();
+    let ended = at(format!("end faults inst={:x}", started.instance.address));
+    assert!(ended < at(format!("enable ch={:x}", started.id)));
 
     let client = world.client;
     let channels = &mut world.node.classes.channels;

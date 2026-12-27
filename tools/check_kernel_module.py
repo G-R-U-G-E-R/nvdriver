@@ -50,7 +50,7 @@ def disassemble(jobs):
  # objdump is single-threaded and takes most of this check, so contiguous runs of code sections are disassembled by
  # several processes and joined in file order: the same text as one `objdump -dr`. Anything unexpected (a repeated
  # name, which -j cannot tell apart, or a part that does not list exactly its sections) falls back to that one call.
- code=[(n,s[5]) for s,(n,_,_) in zip(shlist,sections) if s[2]&EXEC and s[1]!=8 and s[5]]
+ code=[(n,s[5]) for s,(n,_,_) in zip(shlist,sections,strict=True) if s[2]&EXEC and s[1]!=8 and s[5]]
  names=[n for n,_ in code]
  if jobs<2 or len(code)<64 or len(set(names))!=len(names):return run('objdump','-dr',str(obj))
  total=sum(z for _,z in code);parts=[[] for _ in range(jobs)];done=0
@@ -60,8 +60,8 @@ def disassemble(jobs):
   with ThreadPoolExecutor(jobs) as pool:texts=list(pool.map(lambda p:run('objdump','-dr',*(a for n in p for a in ('-j',n)),str(obj)),parts))
  except (OSError,subprocess.CalledProcessError):return run('objdump','-dr',str(obj))
  mark='\nDisassembly of section ';heads=[t.find(mark) for t in texts]
- if any(re.findall(r'^Disassembly of section (.+):$',t,re.M)!=p for t,p in zip(texts,parts)) or len({t[:h] for t,h in zip(texts,heads)})!=1:return run('objdump','-dr',str(obj))
- return texts[0]+''.join(t[h:] for t,h in zip(texts[1:],heads[1:]))
+ if any(re.findall(r'^Disassembly of section (.+):$',t,re.M)!=p for t,p in zip(texts,parts,strict=True)) or len({t[:h] for t,h in zip(texts,heads,strict=True)})!=1:return run('objdump','-dr',str(obj))
+ return texts[0]+''.join(t[h:] for t,h in zip(texts[1:],heads[1:],strict=True))
 assembly=disassemble(min(4,len(os.sched_getaffinity(0))));reloc_text=run('readelf','-rW',str(module)) if not object_only and module.exists() else '';undefined=run('nm','-u',str(module)) if not object_only and module.exists() else '';frames={};fn='';first_instr={};instr_at={};ambiguous=set();unattributable=set();duplicate_names=set();name_map={}
 for i,(n,_f,_inf) in enumerate(sections):
  name_map.setdefault(n,[]).append(i)

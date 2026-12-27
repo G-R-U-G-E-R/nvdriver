@@ -9380,6 +9380,7 @@ fn free_channel_groups_first(
     let bound = nv_rs_core::rmapi::gpu::Bound {
         classes: &mut node.classes,
         gpus: &mut node.gpus,
+        nice: &mut node.gpu_nice,
         os: &mut crate::rmapi_node::memory_os::KernelOs,
         engine,
         nested: &mut [],
@@ -22535,6 +22536,7 @@ mod tests {
                 nv_rs_core::rmapi::gpu::Bound {
                     classes: &mut node.classes,
                     gpus: &mut node.gpus,
+                    nice: &mut node.gpu_nice,
                     os: &mut nv_rs_core::rmapi::memory::NoOs,
                     engine: &mut crate::rmapi_engine::LiveEnginePool::new(),
                     nested: &mut [],

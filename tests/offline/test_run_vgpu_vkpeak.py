@@ -34,10 +34,10 @@ class Collect9pModulesTests(unittest.TestCase):
                 (base / "9p.ko").touch()
                 (base / "modules.dep").write_text(f"{compressed.name}:\n9p.ko:\n")
 
-                def kernel_path(value):
+                def kernel_path(value, base=base):
                     return base if value == "/lib/modules/fake" else Path(value)
 
-                def timeout(argv, *, stdout, check, timeout):
+                def timeout(argv, *, stdout, check, timeout, exe=exe, compressed=compressed):
                     self.assertEqual(argv, [exe, "-d", "-c", str(compressed)])
                     self.assertTrue(check)
                     self.assertEqual(timeout, 60)
@@ -117,7 +117,11 @@ class RunVgpuVkpeakTests(unittest.TestCase):
             for package, error in ((damaged, zipfile.BadZipFile), (ambiguous, ValueError)):
                 with self.subTest(error=error):
                     binary.write_bytes(b"known good")
-                    with mock.patch.object(harness, "download_file", side_effect=lambda url, p: p.write_bytes(package)):
+                    with mock.patch.object(
+                        harness,
+                        "download_file",
+                        side_effect=lambda url, p, package=package: p.write_bytes(package),
+                    ):
                         with self.assertRaises(error):
                             harness.ensure_vkpeak(cache, force_fetch=True)
                     self.assertEqual(harness.ensure_vkpeak(cache).read_bytes(), b"known good")

@@ -188,11 +188,51 @@ pub fn write_rm_args(out: &mut [u8], a: &RmArgs) -> Result<()> {
     wr32(out, at(l.gpu_instance), a.gpu_instance)
 }
 
+/// Turns the arguments [`write_rm_args`] wrote for a normal boot into those of a resume
+/// (`kgspPopulateGspRmInitArgs_IMPL` with `pGspInitArgs`): only the PM-transition flag, not where the stack is, and
+/// `old_level` and `flags` in `srInitArguments`.
+pub fn set_resume_args(rm_args: &mut [u8], old_level: u32, flags: u32) -> Result<()> {
+    wr64(rm_args, rm_args::flags(), rm_args::flag_in_pm_transition())?;
+    wr32(rm_args, rm_args::sr_init(), old_level)?;
+    wr32(rm_args, rm_args::sr_init() + 4, flags)
+}
+
 #[cfg(test)]
 mod tests {
     extern crate std;
     use super::*;
     use crate::gpu::ga10x_gsp::{rd32, rd64};
+
+    #[test]
+    fn resume_args_change_only_the_flags_and_the_sr_arguments() {
+        let mut page = [0u8; 256];
+        let args = RmArgs {
+            shared_mem_pa: 0x1234_5000,
+            pte_count: 129,
+            page_table_bytes: 0x1000,
+            command_queue_bytes: 0x4_0000,
+            stack_in_dmem: true,
+            gpu_instance: 3,
+        };
+        write_rm_args(&mut page, &args).unwrap();
+        let boot = page;
+        set_resume_args(&mut page, 3, 1 << 3).unwrap();
+        assert_eq!(
+            rd64(&page, rm_args::flags()).unwrap(),
+            rm_args::flag_in_pm_transition(),
+            "the stack's place is GSP-RM's to restore"
+        );
+        let sr = rm_args::sr_init();
+        assert_eq!(
+            (rd32(&page, sr).unwrap(), rd32(&page, sr + 4).unwrap()),
+            (3, 8)
+        );
+        for (at, (new, old)) in page.iter().zip(&boot).enumerate() {
+            let changed = (rm_args::flags()..rm_args::flags() + 8).contains(&at)
+                || (sr..sr + 8).contains(&at);
+            assert!(changed || new == old, "byte {at:#x}");
+        }
+    }
 
     #[test]
     fn default_queue_page_table_matches_get_msg_queue_params() {

@@ -198,6 +198,7 @@ fn round13_mem_mapper_unconfirmed_dma_map_pins_backing_until_drain() {
     let mut bound = Bound {
         classes: &mut f.node.classes,
         gpus: &mut f.node.gpus,
+        nice: &mut f.node.gpu_nice,
         os: &mut f.os,
         engine: &mut f.engine,
         nested: &mut [],

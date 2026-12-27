@@ -57,7 +57,7 @@ class DesktopStockModulesTests(unittest.TestCase):
                              "--ro-bind", str(work / "cmdline"), "/proc/cmdline",
                              "--ro-bind", str(work / "modules"), "/usr/lib/modules", "--clearenv",
                              "--setenv", "PATH", "/usr/bin:/bin", "--setenv", "BASH_ENV", "/work/hooks",
-                             "/bin/bash", "/work/loader"], capture_output=True, text=True, timeout=5,
+                             "/bin/bash", "/work/loader"], check=False, capture_output=True, text=True, timeout=5,
                         )
                         selected = [Path(line).name for line in (work / "loaded").read_text().splitlines()]
                         self.assertEqual(selected, [file.name for file in files])
@@ -100,7 +100,7 @@ class DesktopStockModulesTests(unittest.TestCase):
                  "--clearenv", "--setenv", "PATH", "/usr/bin:/bin",
                  "--setenv", "BASH_ENV", "/work/hooks",
                  "/bin/bash", "/work/loader"],
-                capture_output=True, text=True, timeout=5,
+                check=False, capture_output=True, text=True, timeout=5,
             )
             self.assertEqual(proc.returncode, 0, proc.stderr)
             insmods = (work / "insmods").read_text()
@@ -126,7 +126,7 @@ class DesktopStockModulesTests(unittest.TestCase):
                 proc = subprocess.run(
                     ["bash", "-c",
                      f'. "{release_sh}"; NV_RS_BOOT_HOOK="{hook}"; nv_rs_hook_missing_580_dir "{stock_dir}"'],
-                    capture_output=True, text=True, timeout=5,
+                    check=False, capture_output=True, text=True, timeout=5,
                 )
                 self.assertEqual(proc.returncode, expected_rc, (hook, stock_dir, proc.stderr))
 
@@ -212,7 +212,7 @@ class DesktopStockModulesTests(unittest.TestCase):
                      "--ro-bind", str(work / "cmdline"), "/proc/cmdline",
                      "--ro-bind", str(work / "modules"), "/usr/lib/modules", "--clearenv",
                      "--setenv", "PATH", "/usr/bin:/bin", "--setenv", "BASH_ENV", "/work/hooks",
-                     "/bin/bash", "/work/loader"], capture_output=True, text=True, timeout=5,
+                     "/bin/bash", "/work/loader"], check=False, capture_output=True, text=True, timeout=5,
                 )
                 loaded = work / "loaded"
                 return proc.returncode, loaded.read_text().splitlines() if loaded.exists() else []
@@ -280,7 +280,7 @@ class DesktopStockModulesTests(unittest.TestCase):
                  "--clearenv", "--setenv", "PATH", "/usr/bin:/bin",
                  "--setenv", "BASH_ENV", "/work/hooks",
                  "/bin/bash", "/work/loader"],
-                capture_output=True, text=True, timeout=5,
+                check=False, capture_output=True, text=True, timeout=5,
             )
             self.assertEqual(proc.returncode, 0, proc.stderr)
             self.assertIn("driver_version=580.196.07", (work / "insmods").read_text())
@@ -308,7 +308,7 @@ class DesktopStockModulesTests(unittest.TestCase):
                      "--clearenv", "--setenv", "PATH", "/usr/bin:/bin",
                      "/bin/bash", "-c",
                      f'. /release.sh; nv_rs_gsp_image_present test-kernel "{ver}" 0000:01:00.0'],
-                    capture_output=True, text=True, timeout=5,
+                    check=False, capture_output=True, text=True, timeout=5,
                 )
                 self.assertEqual(proc.returncode, expected_rc, (ver, proc.stderr))
 
@@ -329,7 +329,7 @@ class DesktopStockModulesTests(unittest.TestCase):
                  "--setenv", "NV_RS_PCI_SYSFS", "/pci",
                  "/bin/bash", "-c",
                  '. /release.sh; nv_rs_gsp_image_present test-kernel "580.196.07" 0000:01:00.0'],
-                capture_output=True, text=True, timeout=5,
+                check=False, capture_output=True, text=True, timeout=5,
             )
             self.assertEqual(proc_ga100.returncode, 0, proc_ga100.stderr)
 

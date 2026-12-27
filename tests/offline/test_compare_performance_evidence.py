@@ -71,16 +71,16 @@ class EvidenceTest(unittest.TestCase):
             path = root / "manifest.json"
             path.write_text(json.dumps(manifest))
             cmd = [sys.executable, p.__file__, str(path), "--artifact-dir", str(root)]
-            good = subprocess.run(cmd, capture_output=True, text=True)
+            good = subprocess.run(cmd, check=False, capture_output=True, text=True)
             self.assertEqual(good.returncode, 0, good.stderr)
             self.assertEqual(json.loads(good.stdout)["verified_artifact_count"], 10)
             (root / "2-stock.log").write_bytes(b"changed")
-            bad = subprocess.run(cmd, capture_output=True, text=True)
+            bad = subprocess.run(cmd, check=False, capture_output=True, text=True)
             self.assertNotEqual(bad.returncode, 0)
             self.assertIn("2-stock.log", bad.stderr)
             self.assertIn("digest", bad.stderr)
             (root / "2-stock.log").unlink()
-            missing = subprocess.run(cmd, capture_output=True, text=True)
+            missing = subprocess.run(cmd, check=False, capture_output=True, text=True)
             self.assertNotEqual(missing.returncode, 0)
             self.assertIn("2-stock.log", missing.stderr)
 
@@ -93,7 +93,7 @@ class EvidenceTest(unittest.TestCase):
             path = root / "manifest.json"
             path.write_text(json.dumps(f))
             cmd = [sys.executable, p.__file__, str(path)]
-            self.assertNotEqual(subprocess.run(cmd, capture_output=True).returncode, 0)
+            self.assertNotEqual(subprocess.run(cmd, check=False, capture_output=True).returncode, 0)
             result = subprocess.run(cmd + ["--artifact-dir", str(root)], check=True, capture_output=True)
             self.assertTrue(json.loads(result.stdout)["capture_contents_checked"])
             # Valid unchanged digest, but falsified manifest timing.
