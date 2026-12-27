@@ -191,7 +191,10 @@ Existing entries keep their original numbers.
 - **Stock [A/O]:** `_nv050960rm` reads a 31-bit count and resets it with bit 31.
   The GV100 capture has an FB-only mask (`0x80`) at `0x10a544`. Stock stays
   within its qualified memory timings; this is not evidence of stock overclocking.
-- **nvdriver:** the caller retains one `Sxm2Boot` per GPU for the lifetime
+- **nvdriver:** before creating a session the caller must supply this GPU's
+  current `runtime_hbm_precharge` result (SD-193). A refusal blocks both
+  promotion and rollback for that start, regardless of PLL or ECC readings.
+  The caller retains one `Sxm2Boot` per GPU for the lifetime
   of the loaded driver. Its first valid survey takes the only promotion
   permit. Re-survey never renews it. Under RM admission with
   every runlist paused, `Sxm2IdleWindow` in `pmu_pmgr.rs` borrows slot 4 only
