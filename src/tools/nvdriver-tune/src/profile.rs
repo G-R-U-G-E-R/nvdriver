@@ -2,8 +2,10 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -11,7 +13,10 @@ use crate::gpu::{normalize_bdf, DiscoveredGpu, GpuFamily};
 use crate::sys;
 
 pub const DEFAULT_STATE_PATH: &str = "/var/lib/nvdriver/profiles.conf";
+pub const SXM2_STATE_PATH: &str = "/var/lib/nvdriver/profiles-sxm2.conf";
 pub const SCHEMA_VERSION: u32 = 2;
+// Only an outstanding Rail watch needs the incompatible recovery key.
+const RAIL_WATCH_SCHEMA: u32 = 3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProfileStatus {
@@ -140,6 +145,8 @@ pub struct GpuProfile {
     pub pending_confirm_hbm_boot_id: Option<String>,
     /// True when a GPC demotion was persisted durably before sysfs application succeeded.
     pub pending_sync_gpc: bool,
+    /// Rail watch may have consumed an SM record not yet committed to disk.
+    pub rail_watch_open: bool,
     /// Old PCI BDFs whose kernel map entries must be retired after this card moved slots;
     /// each entry is retained until both HBM and GPC map retirements succeed.
     pub pending_retire_bdfs: Vec<String>,
@@ -172,6 +179,7 @@ impl GpuProfile {
             pending_confirm_hbm_baseline: 0,
             pending_confirm_hbm_boot_id: None,
             pending_sync_gpc: false,
+            rail_watch_open: false,
             pending_retire_bdfs: Vec::new(),
             demotions: 0,
             updated_epoch: now_epoch(),
@@ -258,6 +266,10 @@ impl GpuProfile {
     /// (`0`), schedules removal of any per-BDF sysfs entry, and marks the profile `Failed` so the
     /// failed floor is never re-applied or re-probed automatically.
     pub fn reconcile_crash_breadcrumb(&mut self, pmu_volt_enabled: bool) -> bool {
+        self.reconcile_with_gpc_ladder(self.family.gpc_ladder(pmu_volt_enabled))
+    }
+
+    pub(crate) fn reconcile_with_gpc_ladder(&mut self, ladder: &[u16]) -> bool {
         if self.testing_domain == ClockDomain::None || self.testing_ndiv == 0 {
             return false;
         }
@@ -290,7 +302,7 @@ impl GpuProfile {
             ClockDomain::Gpc => {
                 self.record_bad_gpc(bad);
                 if self.gpc_ndiv == 0 || self.gpc_ndiv >= bad {
-                    match self.family.next_lower_gpc(bad, pmu_volt_enabled) {
+                    match GpuFamily::next_lower(ladder, bad) {
                         Some(next) if self.is_gpc_allowed(next) => {
                             self.gpc_ndiv = next;
                             self.pending_sync_gpc = true;
@@ -392,28 +404,24 @@ impl GpuProfile {
     /// Returns `Some(new_ndiv)` if the stored ceiling changed (`Some(0)` means no allowed rung
     /// remains and any per-BDF override should be removed).
     pub fn demote_gpc(&mut self, pmu_volt_enabled: bool) -> Option<u16> {
-        let floor = self.family.safe_gpc_ndiv();
-        if floor == 0 {
-            return None;
-        }
+        self.demote_with_gpc_ladder(self.family.gpc_ladder(pmu_volt_enabled), false)
+    }
+
+    pub(crate) fn demote_with_gpc_ladder(&mut self, ladder: &[u16], rail: bool) -> Option<u16> {
+        let floor = *ladder.last()?;
         let current = if self.gpc_ndiv != 0 {
             self.gpc_ndiv
         } else {
-            // If unprofiled/defaulted and faulted, try capping at safe floor (if allowed).
-            floor
+            self.family.safe_gpc_ndiv()
         };
-        if current > floor {
+        if current > floor || rail {
             self.record_bad_gpc(current);
         }
-        let candidate = self
-            .family
-            .next_lower_gpc(current, pmu_volt_enabled)
-            .unwrap_or(floor);
+        let candidate = GpuFamily::next_lower(ladder, current).unwrap_or(floor);
         let allowed_next = if self.is_gpc_allowed(candidate) {
             Some(candidate)
         } else {
-            self.family
-                .gpc_ladder(pmu_volt_enabled)
+            ladder
                 .iter()
                 .copied()
                 .find(|&n| n <= candidate && self.is_gpc_allowed(n))
@@ -436,7 +444,11 @@ impl GpuProfile {
                     return None;
                 }
                 self.gpc_ndiv = 0;
-                self.pending_restore_gpc = Some(RestoreTarget::Remove);
+                self.pending_restore_gpc = Some(if rail {
+                    RestoreTarget::Set(0)
+                } else {
+                    RestoreTarget::Remove
+                });
                 self.status = ProfileStatus::Failed;
                 self.demotions = self.demotions.saturating_add(1);
                 self.updated_epoch = now_epoch();
@@ -737,6 +749,7 @@ impl ProfileStore {
                         pending_confirm_hbm_baseline: 0,
                         pending_confirm_hbm_boot_id: None,
                         pending_sync_gpc: false,
+                        rail_watch_open: false,
                         pending_retire_bdfs: Vec::new(),
                         demotions: 0,
                         updated_epoch: 0,
@@ -754,11 +767,11 @@ impl ProfileStore {
                     let ver = val.parse::<u32>().map_err(|_| {
                         parse_err(line_no, format!("invalid schema_version: {val:?}"))
                     })?;
-                    if ver != 1 && ver != SCHEMA_VERSION {
+                    if !(1..=RAIL_WATCH_SCHEMA).contains(&ver) {
                         return Err(parse_err(
                             line_no,
                             format!(
-                                "unsupported schema_version {ver} (supported: 1..={SCHEMA_VERSION})"
+                                "unsupported schema_version {ver} (supported: 1..={RAIL_WATCH_SCHEMA})"
                             ),
                         ));
                     }
@@ -1020,6 +1033,9 @@ impl ProfileStore {
                 "pending_sync_gpc" => {
                     prof.pending_sync_gpc = parse_bool_field(val, line_no, "pending_sync_gpc")?;
                 }
+                "rail_watch_open" => {
+                    prof.rail_watch_open = parse_bool_field(val, line_no, key)?;
+                }
                 "pending_retire_bdf" | "pending_retire_bdfs" => {
                     for part in val.split(',') {
                         let b = part.trim();
@@ -1089,7 +1105,12 @@ impl ProfileStore {
     pub fn serialize(&self) -> String {
         let mut out = String::new();
         out.push_str("# Managed by nvdriver-tune (per-GPU silicon capability store)\n");
-        out.push_str(&format!("schema_version = {}\n", SCHEMA_VERSION));
+        let version = if self.profiles.values().any(|p| p.rail_watch_open) {
+            RAIL_WATCH_SCHEMA
+        } else {
+            SCHEMA_VERSION
+        };
+        out.push_str(&format!("schema_version = {version}\n"));
         if self.reset_gen > 0 {
             out.push_str(&format!("reset_gen = {}\n", self.reset_gen));
         }
@@ -1202,6 +1223,9 @@ impl ProfileStore {
             if p.pending_sync_gpc {
                 out.push_str("pending_sync_gpc = true\n");
             }
+            if p.rail_watch_open {
+                out.push_str("rail_watch_open = true\n");
+            }
             if !p.pending_retire_bdfs.is_empty() {
                 out.push_str(&format!(
                     "pending_retire_bdfs = {}\n",
@@ -1289,6 +1313,103 @@ pub struct StateLock {
 }
 
 impl StateLock {
+    /// Rail clocks are host-local even when a profile is on network storage.
+    pub(crate) fn rail_owner() -> io::Result<Self> {
+        Self::owner_in(Path::new("/run/nvdriver-tune"))
+    }
+
+    fn owner_in(dir: &Path) -> io::Result<Self> {
+        Self::private_lock(dir, "owner.lock", sys::LOCK_EX)
+    }
+
+    /// Held across watch sleeps. A competing apply must not replay a
+    /// ceiling or treat an active watcher's crash marker as stale.
+    pub fn rail_session() -> io::Result<Self> {
+        Self::private_lock(
+            Path::new("/run/nvdriver-tune"),
+            "session.lock",
+            sys::LOCK_EX | sys::LOCK_NB,
+        )
+    }
+
+    /// The kernel map outlives a watcher. Pin the recovery path for this
+    /// boot in the private, host-local lock, not in the selectable store.
+    pub(crate) fn bind_rail_store(
+        &self,
+        path: &Path,
+        validate: impl FnOnce(&ProfileStore) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let name = path
+            .file_name()
+            .ok_or_else(|| io::Error::other("invalid Rail profile path"))?;
+        let canonical = parent.canonicalize()?.join(name);
+        match fs::symlink_metadata(&canonical) {
+            Ok(meta) if !meta.is_file() => {
+                return Err(io::Error::other("Rail profile must be a regular file"))
+            }
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+        let mut key = canonical.as_os_str().as_bytes().to_vec();
+        // A torn prefix must never match another, shorter path.
+        key.push(0);
+        let mut file = &self.file;
+        let mut saved = Vec::new();
+        file.take(8192).read_to_end(&mut saved)?;
+        // No clock operation can start until the full NUL-terminated key
+        // has been synced. Resume a short initial write at the read offset.
+        // A complete key cannot prefix a different Unix path.
+        if !key.starts_with(&saved) {
+            return Err(io::Error::other(
+                "Rail recovery belongs to another state file; use the original path for this boot",
+            ));
+        }
+        validate(&ProfileStore::load(&canonical)?)?;
+        if saved.len() < key.len() {
+            file.write_all(&key[saved.len()..])?;
+        }
+        file.sync_all()?;
+        Ok(())
+    }
+
+    fn private_lock(dir: &Path, name: &str, flags: i32) -> io::Result<Self> {
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o755)
+            .create(dir)?;
+        let uid = fs::metadata("/proc/self")?.uid();
+        let parent = fs::symlink_metadata(dir)?;
+        if !parent.is_dir() || parent.uid() != uid || parent.mode() & 0o022 != 0 {
+            return Err(io::Error::other("unsafe Rail state directory"));
+        }
+        let path = dir.join(".rail-owner");
+        match fs::DirBuilder::new().mode(0o700).create(&path) {
+            Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e),
+            _ => {}
+        }
+        let meta = fs::symlink_metadata(&path)?;
+        if !meta.is_dir() || meta.uid() != uid || meta.mode() & 0o077 != 0 {
+            return Err(io::Error::other("unsafe Rail owner lock"));
+        }
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(0x20000) // Linux O_NOFOLLOW
+            .open(path.join(name))?;
+        let meta = file.metadata()?;
+        if !meta.is_file() || meta.uid() != uid || meta.mode() & 0o077 != 0 || meta.nlink() != 1 {
+            return Err(io::Error::other("unsafe Rail lock file"));
+        }
+        Self::lock(file, flags)
+    }
+
     pub fn acquire(state_path: &Path) -> io::Result<Self> {
         let parent = match state_path.parent() {
             Some(p) if !p.as_os_str().is_empty() => p,
@@ -1299,11 +1420,17 @@ impl StateLock {
         lock_os.push(".lock");
         let file = OpenOptions::new()
             .create(true)
+            .mode(0o600)
             .read(true)
             .write(true)
             .truncate(false)
             .open(PathBuf::from(lock_os))?;
-        let rc = unsafe { sys::flock(file.as_raw_fd(), sys::LOCK_EX) };
+        Self::lock(file, sys::LOCK_EX)
+    }
+
+    fn lock(file: File, flags: i32) -> io::Result<Self> {
+        // SAFETY: the owned file keeps this descriptor live until unlock.
+        let rc = unsafe { sys::flock(file.as_raw_fd(), flags) };
         if rc != 0 {
             return Err(io::Error::last_os_error());
         }
@@ -1313,6 +1440,7 @@ impl StateLock {
 
 impl Drop for StateLock {
     fn drop(&mut self) {
+        // SAFETY: the lock file is still owned until this guard is dropped.
         unsafe {
             let _ = sys::flock(self.file.as_raw_fd(), sys::LOCK_UN);
         }
@@ -1329,6 +1457,62 @@ pub fn now_epoch() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rail_recovery_path_survives_owner_exit() {
+        let dir = std::env::temp_dir().join(format!("rail-store-{}", sys::current_pid()));
+        fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let bind = |p: &Path| {
+            StateLock::owner_in(&dir)
+                .unwrap()
+                .bind_rail_store(p, |_| Ok(()))
+        };
+        assert!(bind(&dir).is_err());
+        fs::write(dir.join("bad"), "schema_version = 999\n").unwrap();
+        assert!(bind(&dir.join("bad")).is_err());
+        assert!(StateLock::owner_in(&dir)
+            .unwrap()
+            .bind_rail_store(&dir.join("other"), |_| Err(io::Error::other("invalid map")))
+            .is_err());
+        let interrupted = StateLock::owner_in(&dir).unwrap();
+        let first = dir.canonicalize().unwrap().join("first");
+        (&interrupted.file)
+            .write_all(first.as_os_str().as_bytes())
+            .unwrap();
+        drop(interrupted);
+        assert!(bind(&dir.join("other")).is_err());
+        bind(&dir.join("first")).unwrap();
+        assert!(bind(&dir.join("first-more")).is_err());
+        assert!(bind(&dir.join("second")).is_err());
+        bind(&dir.join("./first")).unwrap();
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn independent_profile_files_share_the_rail_owner_lock() {
+        let dir = std::env::temp_dir().join(format!("rail-lock-{}", sys::current_pid()));
+        fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let owner = StateLock::owner_in(&dir).unwrap();
+        let session = || StateLock::private_lock(&dir, "session.lock", sys::LOCK_EX | sys::LOCK_NB);
+        let live = session().unwrap();
+        assert_eq!(session().err().unwrap().kind(), io::ErrorKind::WouldBlock);
+        drop(live);
+        drop(session().unwrap());
+        let first = StateLock::acquire(&dir.join("first")).unwrap();
+        let second = StateLock::acquire(&dir.join("second")).unwrap();
+        let contender = File::open(dir.join(".rail-owner/owner.lock")).unwrap();
+        assert_eq!(contender.metadata().unwrap().mode() & 0o077, 0);
+        assert!(contender.try_lock().is_err());
+        drop((first, second));
+        assert!(contender.try_lock().is_err());
+        drop(owner);
+        contender.try_lock().unwrap();
+        drop(contender);
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dir.join(".rail-owner"), fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(StateLock::owner_in(&dir).is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     fn sample_gpu() -> DiscoveredGpu {
         DiscoveredGpu {

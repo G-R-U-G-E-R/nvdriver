@@ -5,6 +5,7 @@ use std::ffi::{c_char, c_int, c_void};
 pub const RTLD_LAZY: c_int = 0x00001;
 pub const RTLD_LOCAL: c_int = 0x00000;
 pub const LOCK_EX: c_int = 2;
+pub const LOCK_NB: c_int = 4;
 pub const LOCK_UN: c_int = 8;
 pub const CLOCK_MONOTONIC: c_int = 1;
 

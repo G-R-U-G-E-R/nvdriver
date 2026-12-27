@@ -5,7 +5,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::Path;
 
-use crate::gpu::parse_bdf_parts;
+use crate::gpu::{parse_bdf_parts, GpuFamily};
 
 pub const SYSFS_PARAMS_DIR: &str = "/sys/module/nvidia_rs/parameters";
 pub const MODPROBE_DIR: &str = "/etc/modprobe.d";
@@ -489,6 +489,86 @@ pub fn read_param(params_dir: &Path, name: &str) -> io::Result<String> {
     fs::read_to_string(params_dir.join(name)).map(|s| s.trim().to_string())
 }
 
+/// A fixed rail has a live GPC ceiling but no live HBM ladder. Changing even
+/// one HBM selector may permanently return that card to stock for this boot.
+/// An older driver without either switch uses the original interface.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ClockMode {
+    #[default]
+    Standard,
+    Sxm2Rail,
+}
+
+impl ClockMode {
+    pub fn detect(params: &Path) -> io::Result<Self> {
+        let mut enabled = None;
+        for name in ["gv100_sxm2_rail", "gv100_native_pmgr"] {
+            let raw = match read_param(params, name) {
+                Ok(v) => v,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+            };
+            let value = match raw.to_ascii_lowercase().as_str() {
+                "1" | "true" | "y" => true,
+                "0" | "false" | "n" => false,
+                _ => return Err(io::Error::new(io::ErrorKind::InvalidData, name)),
+            };
+            if enabled.replace(value).is_some_and(|old| old != value) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "conflicting GV100 clock owners",
+                ));
+            }
+        }
+        Ok(if enabled == Some(true) {
+            Self::Sxm2Rail
+        } else {
+            Self::Standard
+        })
+    }
+
+    pub fn is_rail(self, family: GpuFamily) -> bool {
+        self == Self::Sxm2Rail && family == GpuFamily::Gv100
+    }
+
+    pub fn pmu_volt(self, requested: bool) -> bool {
+        self == Self::Standard && requested
+    }
+
+    /// Also used for stale BDF retirement and reset, which may have no live GPU.
+    pub fn protect_hbm(self, locks: &mut ManualOverrides) {
+        if self == Self::Sxm2Rail {
+            let global = "v100_hbm_ndiv";
+            if !locks.global_params.iter().any(|k| k == global) {
+                locks.global_params.push(global.into());
+            }
+        }
+    }
+
+    pub fn check_write(self, param: &str, map: &BdfClockMap) -> io::Result<()> {
+        if self == Self::Sxm2Rail && Some(param) == GpuFamily::Gv100.hbm_map_param() {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "SXM2 HBM is boot-selected; the driver owns runtime rollback",
+            ));
+        }
+        if self == Self::Sxm2Rail
+            && Some(param) == GpuFamily::Gv100.gpc_map_param()
+            && (map.has_malformed_tokens
+                || map
+                    .entries
+                    .iter()
+                    .any(|(_, v)| *v != 0 && !(18..=GpuFamily::Gv100.safe_gpc_ndiv()).contains(v)))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid SXM2 GPC map",
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Writes a sysfs parameter string under `params_dir`, classifying whether a failure
 /// occurred before the driver accepted the write (`confirmed_not_applied`).
 ///
@@ -605,6 +685,34 @@ pub fn is_gpu_open_by_other_process(proc_root: &Path, minor: u32, ignore_pid: u3
 mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
+
+    #[test]
+    fn rail_detection_and_write_guards_fail_closed() {
+        let dir = std::env::temp_dir().join(format!("nvdriver-mode-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let rail = dir.join("gv100_sxm2_rail");
+        let alias = dir.join("gv100_native_pmgr");
+        assert_eq!(ClockMode::detect(&dir).unwrap(), ClockMode::Standard);
+        fs::write(&alias, "Y\n").unwrap();
+        assert_eq!(ClockMode::detect(&dir).unwrap(), ClockMode::Sxm2Rail);
+        fs::write(&rail, "1").unwrap();
+        let mode = ClockMode::detect(&dir).unwrap();
+        assert_eq!(mode, ClockMode::Sxm2Rail);
+        let map = BdfClockMap::parse("0000:01:00.0=172");
+        assert!(mode.check_write("v100_p0_gpc_ndiv_map", &map).is_ok());
+        assert!(mode.check_write("v100_hbm_ndiv_map", &map).is_err());
+        for raw in ["01:00.0=173", "01:00.0=1", "01:00.0=160,bad"] {
+            let map = BdfClockMap::parse(raw);
+            assert!(mode.check_write("v100_p0_gpc_ndiv_map", &map).is_err());
+        }
+        fs::write(&rail, "N").unwrap();
+        assert!(ClockMode::detect(&dir).is_err());
+        fs::write(&alias, "0").unwrap();
+        assert_eq!(ClockMode::detect(&dir).unwrap(), ClockMode::Standard);
+        fs::write(&alias, "unknown").unwrap();
+        assert!(ClockMode::detect(&dir).is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn bdf_map_preserves_domain_selectors_and_last_match_precedence() {
