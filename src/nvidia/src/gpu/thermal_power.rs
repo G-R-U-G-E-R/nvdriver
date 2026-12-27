@@ -705,8 +705,7 @@ impl PowerCapGovernor {
         if hw_power_mw.is_some() {
             self.measured = true;
             // On from the clock that was last allowed, so that the cap rises in the usual steps.
-            self.closed_loop_cap = self.closed_loop_cap.min(self.limit_cap);
-            self.limit_cap = u16::MAX;
+            self.take_pending_cap();
         }
         let cap = self.next_cap(limit_mw, target_ndiv, hw_power_mw, work_us);
         // A thermal clamp also lowers the cap, but only power above the limit starts this state.
@@ -840,6 +839,14 @@ impl PowerCapGovernor {
         self.closed_loop_cap == 0 && !self.zero_vote
     }
 
+    fn take_pending_cap(&mut self) {
+        let cap = core::mem::replace(&mut self.limit_cap, u16::MAX);
+        self.closed_loop_cap = self.closed_loop_cap.min(cap);
+        // A missing-read estimate can itself be a real zero vote, even
+        // before hardware has followed the previous non-zero cap.
+        self.zero_vote |= cap == 0;
+    }
+
     /// One fresh sample with an independently observed clock. A lower firmware
     /// or VF ceiling can leave the vote far above the actual frequency. If we
     /// are over budget, step down from the lower of the two, never below the
@@ -851,6 +858,7 @@ impl PowerCapGovernor {
         applied_ndiv: u16,
         measured_mw: u32,
     ) -> u16 {
+        self.take_pending_cap();
         if measured_mw > limit_mw && limit_mw != 0 {
             if self.needs_seed() {
                 self.closed_loop_cap = target_ndiv;
@@ -1777,6 +1785,16 @@ mod tests {
             assert_eq!(gov.tick_with_readback(100_000, 0, 0, 95_000), 0);
             assert_eq!(gov.tick_with_readback(100_000, 172, 0, 95_000), 172);
         }
+    }
+
+    #[test]
+    fn pending_zero_cap_cannot_reseed_from_an_unapplied_readback() {
+        let mut gov = PowerCapGovernor::new(300_000, 0, 172);
+        assert_eq!(gov.tick_with_readback(100_000, 172, 10, 125_754), 4);
+        assert_eq!(gov.tick(100_000, 172, None), 0);
+        assert_eq!(gov.tick_with_readback(100_000, 172, 4, 125_754), 0);
+        assert_eq!(gov.tick_with_readback(100_000, 172, 4, 95_000), 0);
+        assert_eq!(gov.tick_with_readback(100_000, 172, 4, 70_000), 2);
     }
 
     #[test]

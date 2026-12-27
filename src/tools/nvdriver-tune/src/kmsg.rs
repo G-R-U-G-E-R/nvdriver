@@ -13,7 +13,7 @@ const O_NONBLOCK: i32 = 0x800;
 pub enum FaultKind {
     /// SM graphics/register-file exception (`Xid 13`, or `Xid 48` with PGRAPH `ExDetail`).
     SmFault { xid: u32 },
-    /// Late fault at a clock the current probe could not confirm.
+    /// Fault at a clock the current probe could not confirm.
     UnconfirmedSm { xid: u32 },
     /// The pending clock delivery could not be verified against the live map.
     UnknownDelivery { xid: u32 },

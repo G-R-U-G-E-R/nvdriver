@@ -798,7 +798,7 @@ impl CuContextGuard {
     ) -> Result<(), ProbeOutcome>
     where
         FBusy: FnMut() -> bool,
-        FFault: FnMut() -> Option<String>,
+        FFault: FnMut() -> Option<ProbeOutcome>,
         FReadClock: FnMut() -> Option<u32>,
         FAcceptClock: FnMut(u32),
     {
@@ -838,8 +838,8 @@ impl CuContextGuard {
                             });
                         }
                     }
-                    if let Some(reason) = check_fault() {
-                        return Err(ProbeOutcome::Failed { reason });
+                    if let Some(fault) = check_fault() {
+                        return Err(fault);
                     }
                     if is_busy() {
                         return Err(ProbeOutcome::YieldedBusy);
@@ -1033,7 +1033,7 @@ where
         if let Err(outcome) = guard.wait_slice_bounded(
             "hbm",
             &mut is_busy,
-            &mut check_fault,
+            &mut || check_fault().map(|reason| ProbeOutcome::Failed { reason }),
             &mut read_mem_clock_mhz,
             &mut |clk| {
                 last_slice_clock_mhz = Some(clk);
@@ -1096,7 +1096,7 @@ pub fn run_sm_probe<FBusy, FFault, FClk>(
     expected_mhz: f32,
     clock_tol_mhz: f32,
     is_busy: FBusy,
-    check_fault: FFault,
+    mut check_fault: FFault,
     read_gpc_clock_mhz: FClk,
 ) -> ProbeOutcome
 where
@@ -1111,7 +1111,7 @@ where
         expected_mhz,
         clock_tol_mhz,
         is_busy,
-        check_fault,
+        |_| check_fault().map(|reason| ProbeOutcome::Failed { reason }),
         read_gpc_clock_mhz,
     )
 }
@@ -1123,6 +1123,10 @@ fn sm_ecc_outcome(failure: ProbeOutcome, rail: bool) -> ProbeOutcome {
         ProbeOutcome::Failed { reason } if rail => ProbeOutcome::SetupError { reason },
         other => other,
     }
+}
+
+fn sm_clock_confirmed(peak: Option<u32>, expected: f32, tolerance: f32) -> bool {
+    peak.is_some_and(|mhz| (mhz as f32 - expected).abs() <= tolerance)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1138,7 +1142,7 @@ pub(crate) fn run_sm_probe_with_policy<FBusy, FFault, FClk>(
 ) -> ProbeOutcome
 where
     FBusy: FnMut() -> bool,
-    FFault: FnMut() -> Option<String>,
+    FFault: FnMut(bool) -> Option<ProbeOutcome>,
     FClk: FnMut() -> Option<u32>,
 {
     if is_gpu_teardown_pending(bdf) {
@@ -1186,14 +1190,18 @@ where
     let gpc_fresh_after = (duration / 2).min(Duration::from_millis(1100));
     let mut total_flops: f64 = 0.0;
     let mut slices = 0u32;
-    let mut peak_gpc_mhz: Option<u32> = None;
+    // Both callbacks borrow the peak: only samples bracketed by two
+    // NOT_READY observations can establish the clock for fault attribution.
+    let peak = std::cell::Cell::new(None::<u32>);
+    let confirmed = || sm_clock_confirmed(peak.get(), expected_mhz, clock_tol_mhz);
+    let mut poll_fault = || check_fault(confirmed());
 
     while slices < 2 || start.elapsed() < duration {
         if is_busy() {
             return ProbeOutcome::YieldedBusy;
         }
-        if let Some(reason) = check_fault() {
-            return ProbeOutcome::Failed { reason };
+        if let Some(fault) = poll_fault() {
+            return fault;
         }
         let mut params: [*mut c_void; 3] = [
             (&raw mut d_out).cast(),
@@ -1224,7 +1232,7 @@ where
         if let Err(outcome) = guard.wait_slice_bounded(
             "sm",
             &mut is_busy,
-            &mut check_fault,
+            &mut poll_fault,
             &mut || {
                 if slices >= 1 && start.elapsed() >= gpc_fresh_after {
                     read_gpc_clock_mhz()
@@ -1233,7 +1241,7 @@ where
                 }
             },
             &mut |clk| {
-                peak_gpc_mhz = Some(peak_gpc_mhz.map_or(clk, |p| p.max(clk)));
+                peak.set(Some(peak.get().map_or(clk, |p| p.max(clk))));
             },
         ) {
             return outcome;
@@ -1290,16 +1298,16 @@ where
         slices += 1;
     }
 
-    if let Some(reason) = check_fault() {
-        return ProbeOutcome::Failed { reason };
+    if let Some(fault) = poll_fault() {
+        return fault;
     }
     if is_busy() {
         return ProbeOutcome::YieldedBusy;
     }
-    if peak_gpc_mhz.is_none_or(|c| (c as f32 - expected_mhz).abs() > clock_tol_mhz) {
+    if !confirmed() {
         return ProbeOutcome::ClockNotApplied {
             requested_mhz: expected_mhz,
-            observed_mhz: peak_gpc_mhz,
+            observed_mhz: peak.get(),
         };
     }
     let secs = start.elapsed().as_secs_f64().max(1e-6);
@@ -1529,6 +1537,14 @@ mod tests {
     }
 
     static MOCK_CUDA_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn sm_fault_needs_an_in_flight_sample_at_the_requested_rung() {
+        for peak in [None, Some(1222), Some(1223), Some(1292)] {
+            assert!(!sm_clock_confirmed(peak, 1290.0, 1.0));
+        }
+        assert!(sm_clock_confirmed(Some(1290), 1290.0, 1.0));
+    }
 
     #[test]
     fn wait_slice_bounded_discards_clock_sample_if_event_completes_during_read() {
