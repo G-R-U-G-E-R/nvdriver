@@ -78,6 +78,14 @@ static uint64_t fnv1a_64(const void *data, size_t len) {
         return 2;                                          \
     }
 
+/* Name failed calls in the main test chain; the optional PTX capability query falls back
+ * independently. Early failures otherwise leave zero mismatches and digests (#522). */
+static CUresult report(CUresult rc, const char *call, int gpu) {
+    if (rc != 0) fprintf(stderr, "GPU %d: %s failed with %d\n", gpu, call, rc);
+    return rc;
+}
+#define CALL(gpu, name, args) report(p_##name args, #name, gpu)
+
 int main(void) {
     void *lib = dlopen("libcuda.so.1", RTLD_NOW | RTLD_LOCAL);
     if (!lib) {
@@ -106,9 +114,9 @@ int main(void) {
     LOAD_SYM(lib, cuCtxEnablePeerAccess, CUresult, (CUcontext, unsigned int));
     LOAD_SYM(lib, cuCtxDisablePeerAccess, CUresult, (CUcontext));
 
-    CUresult rc = p_cuInit(0);
+    CUresult rc = CALL(-1, cuInit, (0));
     int ngpus = 0;
-    if (rc == 0) rc = p_cuDeviceGetCount(&ngpus);
+    if (rc == 0) rc = CALL(-1, cuDeviceGetCount, (&ngpus));
     if (rc != 0 || ngpus < 2 || ngpus > MAX_GPUS) {
         printf("{\"passed\":false,\"rc\":%d,\"device_count\":%d}\n", rc, ngpus);
         return 1;
@@ -135,21 +143,21 @@ int main(void) {
     }
 
     for (int g = 0; g < ngpus && rc == 0; g++) {
-        rc = p_cuDeviceGet(&devs[g], g);
-        if (rc == 0) rc = p_cuCtxCreate_v2(&ctxs[g], 0, devs[g]);
+        rc = CALL(g, cuDeviceGet, (&devs[g], g));
+        if (rc == 0) rc = CALL(g, cuCtxCreate_v2, (&ctxs[g], 0, devs[g]));
         /* One copy per GPU: their architectures can differ. */
         char ptx[sizeof(PTX_MODULE)];
         memcpy(ptx, PTX_MODULE, sizeof(ptx));
         if (rc == 0) ptx_retarget_for_device(ptx, devs[g]);
-        if (rc == 0) rc = p_cuModuleLoadData(&mods[g], ptx);
-        if (rc == 0) rc = p_cuModuleGetFunction(&fns[g], mods[g], "p2p_cyclic_read");
-        if (rc == 0) rc = p_cuMemAlloc_v2(&d_src[g], BYTES);
-        if (rc == 0) rc = p_cuMemAlloc_v2(&d_dst[g], BYTES);
+        if (rc == 0) rc = CALL(g, cuModuleLoadData, (&mods[g], ptx));
+        if (rc == 0) rc = CALL(g, cuModuleGetFunction, (&fns[g], mods[g], "p2p_cyclic_read"));
+        if (rc == 0) rc = CALL(g, cuMemAlloc_v2, (&d_src[g], BYTES));
+        if (rc == 0) rc = CALL(g, cuMemAlloc_v2, (&d_dst[g], BYTES));
         if (rc == 0) {
             for (uint32_t i = 0; i < WORDS; i++) {
                 h_buf[i] = ((uint32_t)(g + 1) << 24) ^ (i * 2654435761u) ^ 0x5a3c9617u;
             }
-            rc = p_cuMemcpyHtoD_v2(d_src[g], h_buf, BYTES);
+            rc = CALL(g, cuMemcpyHtoD_v2, (d_src[g], h_buf, BYTES));
         }
     }
 
@@ -159,15 +167,15 @@ int main(void) {
     for (int g = 0; g < ngpus && rc == 0; g++) {
         int peer = (g + 1) % ngpus;
         int can = 0;
-        rc = p_cuDeviceCanAccessPeer(&can, devs[g], devs[peer]);
+        rc = CALL(g, cuDeviceCanAccessPeer, (&can, devs[g], devs[peer]));
         if (rc == 0 && !can) {
             unsupported_source = g;
             unsupported_peer = peer;
             fprintf(stderr, "Peer access is unsupported from GPU %d to GPU %d\n", g, peer);
             rc = CUDA_ERROR_PEER_ACCESS_UNSUPPORTED;
         }
-        if (rc == 0) rc = p_cuCtxSetCurrent(ctxs[g]);
-        if (rc == 0) rc = p_cuCtxEnablePeerAccess(ctxs[peer], 0);
+        if (rc == 0) rc = CALL(g, cuCtxSetCurrent, (ctxs[g]));
+        if (rc == 0) rc = CALL(g, cuCtxEnablePeerAccess, (ctxs[peer], 0));
         if (rc == 0) peer_enabled[g] = 1;
     }
 
@@ -185,22 +193,22 @@ int main(void) {
         /* Single simultaneous wave: all N GPUs launch concurrent reads from (g+1)%N! */
         for (int g = 0; g < ngpus && rc == 0; g++) {
             int peer = (g + 1) % ngpus;
-            rc = p_cuCtxSetCurrent(ctxs[g]);
+            rc = CALL(g, cuCtxSetCurrent, (ctxs[g]));
             if (rc == 0) {
                 uint32_t cnt = WORDS;
                 CUdeviceptr src_ptr = d_src[peer];
                 void *params[4] = {&src_ptr, &d_dst[g], &rxor, &cnt};
-                rc = p_cuLaunchKernel(fns[g], WORDS / 256, 1, 1, 256, 1, 1, 0, NULL, params, NULL);
+                rc = CALL(g, cuLaunchKernel, (fns[g], WORDS / 256, 1, 1, 256, 1, 1, 0, NULL, params, NULL));
             }
         }
         for (int g = 0; g < ngpus && rc == 0; g++) {
-            rc = p_cuCtxSetCurrent(ctxs[g]);
-            if (rc == 0) rc = p_cuCtxSynchronize();
+            rc = CALL(g, cuCtxSetCurrent, (ctxs[g]));
+            if (rc == 0) rc = CALL(g, cuCtxSynchronize, ());
         }
         for (int g = 0; g < ngpus && rc == 0; g++) {
             int peer = (g + 1) % ngpus;
-            rc = p_cuCtxSetCurrent(ctxs[g]);
-            if (rc == 0) rc = p_cuMemcpyDtoH_v2(h_out, d_dst[g], BYTES);
+            rc = CALL(g, cuCtxSetCurrent, (ctxs[g]));
+            if (rc == 0) rc = CALL(g, cuMemcpyDtoH_v2, (h_out, d_dst[g], BYTES));
             if (rc == 0) {
                 for (uint32_t i = 0; i < WORDS; i++) {
                     uint32_t exp = (((uint32_t)(peer + 1) << 24) ^ (i * 2654435761u) ^ 0x5a3c9617u) ^ rxor;

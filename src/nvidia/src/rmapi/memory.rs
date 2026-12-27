@@ -5123,6 +5123,16 @@ impl<A: RmAlloc> Table<A> {
         self.touch_video(slot);
     }
 
+    /// The memory of `backing` stays where it is from now on: page table entries point to it that have no record.
+    /// `pin_export` has already ended its return to video memory.
+    pub(super) fn keep_in_place(&mut self, gpu: u32, backing: Backing) {
+        for (object, stamp) in self.objects.iter().zip(self.video_use.iter_mut()) {
+            if object.is_some_and(|o| backing_shares_resource(o.gpu, o.backing, gpu, backing)) {
+                *stamp = 0;
+            }
+        }
+    }
+
     fn forget_promotion(&mut self, matches: impl Fn(usize, OsToken) -> bool) {
         if let Some(i) = self
             .promotions

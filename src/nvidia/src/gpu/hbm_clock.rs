@@ -916,22 +916,33 @@ impl FbpaEccSnapshot {
 
     /// Updates the readable DBE baselines and returns the locations and sum of positive deltas.
     pub fn take_dbe_increases(&self, known: &mut SubpDbe) -> (u32, u64) {
-        self.take_ecc_increases(&self.per_subp_dbe, known)
+        self.take_ecc_increases(&self.per_subp_dbe, known, false)
     }
 
     /// Updates the readable SBE baselines and reports whether at least one counter rose.
     pub fn take_sbe_increase(&self, known: &mut SubpDbe) -> bool {
-        self.take_ecc_increases(&self.per_subp_sbe, known).0 != 0
+        self.take_ecc_increases(&self.per_subp_sbe, known, false).0 != 0
+    }
+
+    /// Fill only counters that were unreadable at the first startup sample.
+    pub fn seed_missing_baselines(&self, dbe: &mut SubpDbe, sbe: &mut SubpDbe) {
+        self.take_ecc_increases(&self.per_subp_dbe, dbe, true);
+        self.take_ecc_increases(&self.per_subp_sbe, sbe, true);
     }
 
     // u64::MAX denotes no prior reading. A first valid count replaces it without a delta.
-    fn take_ecc_increases(&self, counts: &SubpDbe, known: &mut SubpDbe) -> (u32, u64) {
+    fn take_ecc_increases(
+        &self,
+        counts: &SubpDbe,
+        known: &mut SubpDbe,
+        seed_only: bool,
+    ) -> (u32, u64) {
         let mut risen = 0;
         let mut delta = 0;
         for (i, (now, known)) in counts.iter().zip(known).enumerate() {
             for (s, (now, known)) in now.iter().zip(known).enumerate() {
                 let bit = 1u32 << (2 * i + s);
-                if self.valid_subp_mask & bit != 0 {
+                if self.valid_subp_mask & bit != 0 && (!seed_only || *known == u64::MAX) {
                     if *now > *known {
                         risen |= bit;
                         delta += *now - *known;

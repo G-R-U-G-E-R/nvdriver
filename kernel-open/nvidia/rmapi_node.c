@@ -39,6 +39,7 @@
 #include <linux/pid_namespace.h>
 #include <linux/poll.h>
 #include <linux/proc_fs.h>
+#include <linux/ratelimit.h>
 #include <linux/rcupdate.h>
 #include <linux/scatterlist.h>
 /* the firmware's console as stock nv_get_screen_info reads it (screen_info), where this kernel exports it */
@@ -13083,8 +13084,18 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
              * 0x2080012f (NV2080_CTRL_CMD_GPU_QUERY_ECC_STATUS) and 0x20808546
              * (NV2080_CTRL_CMD_THERMAL_EVENT_TEMP) returning 0x56 (NV_ERR_NOT_SUPPORTED) are
              * expected on non-ECC / VBIOS-subset SKUs, so suppress their routine dmesg chatter. */
-            if (st != 0 && request.command == 0x2b &&
-                !(id == 0x83deu && st == 0x19u))
+            if (st == 0x56u &&
+                ((request.command == 0x2b && (id == 0xc639u || id == 0xc640u)) ||
+                 (request.command == 0x2a && (id == 0x2080a61du || id == 0x2080852fu)))) {
+                /* #2354: sample the noisy pairs without consuming the normal failure budget.
+                 * The rm_op trace retains individual failures, including non-poll callers. */
+                static DEFINE_RATELIMIT_STATE(noisy_unsupported, 60 * HZ, 1);
+
+                if (__ratelimit(&noisy_unsupported))
+                    pr_info("nvidia_rs: rt %s[%d] RM ioctl=0x%x class/cmd=0x%x status=0x%x\n",
+                            current->comm, current->pid, request.command, id, st);
+            } else if (st != 0 && request.command == 0x2b &&
+                       !(id == 0x83deu && st == 0x19u))
                 pr_info_ratelimited("nvidia_rs: rt %s[%d] RM_ALLOC class=0x%x status=0x%x\n", current->comm, current->pid, id, st);
             else if (st != 0 && request.command == 0x2a && id != 0x2080182a && id != 0x00de0001 &&
                      id != 0x2080a637 && id != 0x20808165 &&

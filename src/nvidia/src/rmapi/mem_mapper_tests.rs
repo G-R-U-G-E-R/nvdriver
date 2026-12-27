@@ -311,6 +311,49 @@ fn mem_mapper_unmap_rejects_live_rmapi_dma_overlap_and_allows_sparse_mapper_rang
 }
 
 #[test]
+fn memory_that_the_mapper_has_mapped_is_not_evicted() {
+    const VIDEO: u32 = 0x3e02;
+    for (outcome, stays) in [(Ok(()), true), (Err((status::NO_MEMORY, 0, true)), false)] {
+        let mut f = MapperFixture::new();
+        let video = memory::Object {
+            handle: VIDEO,
+            backing: Backing::Video {
+                offset: 0x1000_0000,
+                bytes: 0x4000,
+                page: 0x1000,
+                pte_kind: 6,
+                scatter_id: 0,
+            },
+            ..f.phys(PHYS)
+        };
+        let memory = &mut f.node.classes.memory;
+        memory.insert(video).unwrap();
+        memory.enable_eviction_tracking();
+        memory.track_video(f.client, VIDEO, &[0; memory::PARAMS], true);
+        let victim = |f: &mut MapperFixture| {
+            let memory = &mut f.node.classes.memory;
+            memory
+                .select_eviction_victim(&NoEngine, GPU, |_| false)
+                .unwrap()
+        };
+        assert_eq!(victim(&mut f), Some(video));
+        let pin = f.admit(f.client, DMA, VA, VIDEO).unwrap();
+        assert_eq!(victim(&mut f), None, "pinned while the entries are written");
+        let _ = f
+            .node
+            .complete_mem_mapper_dma_map(&mut f.os, &mut f.engine, pin, false, outcome);
+        assert_eq!(f.node.classes.memory.export_pin_count(), 0);
+        assert_eq!(victim(&mut f), (!stays).then_some(video));
+        f.node.classes.memory.touch_object(f.client, VIDEO);
+        assert_eq!(
+            victim(&mut f),
+            (!stays).then_some(video),
+            "a later use does not make it movable again"
+        );
+    }
+}
+
+#[test]
 fn mem_mapper_admission_rejects_orphan_quarantined_ranges() {
     let mut f = MapperFixture::new();
     f.node

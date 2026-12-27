@@ -18070,6 +18070,7 @@ mod tests {
         fn destruct(&mut self, _: &nv_rs_core::rmapi::server::ObjectRef) {}
         fn control(
             &mut self,
+            _: &nv_rs_core::rmapi::server::Caller,
             _: &nv_rs_core::rmapi::server::ObjectRef,
             _: &nv_rs_core::rmapi::control_table::ControlMethod,
             _: &mut [u8],

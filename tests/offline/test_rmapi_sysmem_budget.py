@@ -88,7 +88,7 @@ class SysmemBudget(unittest.TestCase):
                 check=True, text=True, input=FIXTURE.replace("CEILINGS", ceilings_source()),
                 timeout=120,
             )
-            run = subprocess.run([exe], capture_output=True, text=True, timeout=60)
+            run = subprocess.run([exe], capture_output=True, text=True, check=False, timeout=60)
             self.assertEqual(run.returncode, 0, run.stderr)
             self.assertEqual(run.stdout.strip(), "ok")
 
