@@ -1061,9 +1061,10 @@ Existing entries keep their original numbers.
 - **nvdriver:** `plan_internal_vram_split` places the kernel pool at the bottom of GSP-RM's heap when the BAR1 and
   client-space checks allow it, otherwise at the top. Its headroom on a GPU whose stock reserved heap is modeled
   (Ampere and Ada, `fb_heap_gmc::stock_extra_context`, with GSP-RM's user register access map) is that reserved heap
-  (`fb_heap_gmc::reserved_heap` for GSP-RM's heap); elsewhere, and for a desktop with the whole heap behind BAR1, it is
-  sized for a number of GR context sets plus `heap / 512` of page tables. On top of it the pool holds what only it
-  holds: the GR global buffers, BAR1 page tables, display instance memory and a margin. `HEAP_FREE` and
+  (`fb_heap_gmc::reserved_heap` for GSP-RM's heap), whatever the BAR1 size; elsewhere it is sized for a number of GR
+  context sets (128 for a desktop with the whole heap behind BAR1, else 40) plus `heap / 512` of page tables. On top
+  of it the pool holds what only it holds: the GR global buffers, BAR1 page tables, display instance memory and a
+  margin. `HEAP_FREE` and
   `freePmaMemory` are the client heap (`[client_base, client_last]`) less what clients hold (`gsp_route::heap_info`).
   On the measured RTX 3090 (580 GSP-RM heap `[0x6040000, 0x5efadffff]`, 256 MiB BAR1, no decoded region table, so
   `HEAP_SIZE` is the client heap too), bottom placement would leave less than 128 MiB of BAR1 for clients, so the pool

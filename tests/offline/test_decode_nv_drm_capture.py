@@ -21,7 +21,7 @@ class DecodeCaptureTest(unittest.TestCase):
                 [sys.executable, "-c",
                  "import json, sys; from pathlib import Path; from decode_nv_drm import read_capture; "
                  "print(json.dumps(read_capture(Path(sys.argv[1]))))", str(path)],
-                cwd=CAPTURE_TOOLS,
+                check=False, cwd=CAPTURE_TOOLS,
                 env=dict(os.environ, LC_ALL="C", PYTHONUTF8="0"),
                 capture_output=True, text=True, timeout=10,
             )

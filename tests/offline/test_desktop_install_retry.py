@@ -188,7 +188,7 @@ class DesktopInstallRetryTests(unittest.TestCase):
                  "--setenv", "FAIL_UPDATE_AT", str(fail_update_at),
                  "--setenv", "BASH_ENV", "/work/hooks.sh",
                  "/bin/bash", "/work/tools/install_desktop_boot.sh"],
-                capture_output=True, text=True, timeout=15,
+                check=False, capture_output=True, text=True, timeout=15,
             )
             ops = (work / "ops").read_text().splitlines() if (work / "ops").exists() else []
             menu = (work / "boot/grub/grub.cfg").read_text()
