@@ -227,7 +227,7 @@ Existing entries keep their original numbers.
   back. Afterwards it writes the whole saved word (`_nv028122rm`).
 - **nvdriver:** for HBM, refuses a device table with gaps in the runlist IDs and requires the entire register to
   read back as the saved word with every discovered bit set. Afterwards it clears only the bits that it set itself.
-  A failed or all-ones PGRAPH read defers that restore. A fault stop (SD-322) still pauses the known runlists
+  A PGRAPH read error, all-ones result or PRI fault defers that restore. A fault stop (SD-322) still pauses the known runlists
   even on a sparse map: it does not authorize a memory clock change.
 - **Why:** the memory PLL is written next, and no runlist may start work on a clock that is changing. Other parts of
   the driver hold bits in the same register.
