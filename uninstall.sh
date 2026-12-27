@@ -8,6 +8,12 @@
 # /lib/firmware/nvidia-rs. Set UNLOAD=0 to leave the running modules loaded until the next boot.
 set -euo pipefail
 
+# The privileged steps below all call sudo, also when this runs as root.
+if ! command -v sudo >/dev/null 2>&1; then
+  echo "ERROR: uninstall.sh needs sudo, also when run as root. Install the sudo package first." >&2
+  exit 2
+fi
+
 UNLOAD=${UNLOAD:-1}
 REMOVE_FIRMWARE=${REMOVE_FIRMWARE:-0}
 
@@ -123,6 +129,7 @@ if [ "$UNLOAD" = "1" ]; then
       fi
       if ! sudo umount "$f" 2>/dev/null; then
         echo "ERROR: could not unmount verified alias $f." >&2
+        echo "       Check GPU users with 'sudo fuser -v /dev/nvidia*', stop them, and retry." >&2
         cleanup_failed=1
         continue
       fi

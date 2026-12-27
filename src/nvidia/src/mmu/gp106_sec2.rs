@@ -75,9 +75,7 @@ impl Mapping {
     /// PTEs reuse the Pascal ordinary uncompressed format implementation.
     pub fn prepare(&self, storage: &mut [u8]) -> Result<(), Error> {
         let storage = storage.get_mut(..STORAGE_BYTES).ok_or(Error::Buffer)?;
-        for byte in storage.iter_mut() {
-            *byte = core::hint::black_box(0);
-        }
+        crate::le::idx::zero(storage);
         put64(storage, 0x208, LIMIT);
         let pdb = ramin::encode_pdb(
             Some(ramin::RootDescriptor {
@@ -141,9 +139,7 @@ impl Mapping {
                 return Err(Error::Image);
             }
         }
-        for byte in descriptor.iter_mut() {
-            *byte = core::hint::black_box(0);
-        }
+        crate::le::idx::zero(descriptor);
         for (offset, value) in [
             (0x20, 1),
             (0x2c, layout[0]),
@@ -152,7 +148,7 @@ impl Mapping {
             (0x38, layout[6]),
             (0x48, layout[3]),
         ] {
-            descriptor[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+            crate::le::idx::put_u32(descriptor, offset, value);
         }
         put64(descriptor, 0x24, VA);
         put64(descriptor, 0x40, VA + u64::from(layout[2]));
@@ -168,7 +164,7 @@ impl Mapping {
     }
 }
 fn put64(bytes: &mut [u8], offset: usize, value: u64) {
-    bytes[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+    crate::le::idx::put_u64(bytes, offset, value);
 }
 
 #[cfg(test)]

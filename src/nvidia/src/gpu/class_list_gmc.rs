@@ -109,10 +109,7 @@ pub fn boot_class_list_probe(
     let Some(b) = reply.filter(|_| status == 0) else {
         return Ok(None);
     };
-    let word = |i: usize| {
-        b.get(4 * i..4 * i + 4)
-            .map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]))
-    };
+    let word = |i: usize| crate::le::get::u32(b, 4 * i);
     let n = (word(0).unwrap_or(0) as usize).min(CLASSLIST_MAX);
     Ok(Some((1..=n).any(|i| word(i) == Some(PMU_CLASS))))
 }

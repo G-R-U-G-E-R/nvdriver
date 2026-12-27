@@ -53,10 +53,10 @@ class Tests(unittest.TestCase):
         for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
             with self.subTest(signum=signum):
                 children = []
-                def launch(*args, **kwargs):
+                def launch(*args, _children=children, _signum=signum, **kwargs):
                     child = real_popen(*args, **kwargs)
-                    children.append(child)
-                    os.kill(os.getpid(), signum)
+                    _children.append(child)
+                    os.kill(os.getpid(), _signum)
                     return child
                 previous = signal.getsignal(signum)
                 try:

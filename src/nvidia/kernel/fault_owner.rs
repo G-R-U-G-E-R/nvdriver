@@ -62,6 +62,9 @@ impl<R> FaultOwner<R> {
         bits: u32,
         entries: u32,
     ) -> Result<Self, (Error, Self)> {
+        // SAFETY: Caller upholds `prepare`'s `# Safety` contract (live owned `pci` lease,
+        // process-context serialization, active module context, compatible DMA mask), forwarded
+        // to `prepare_backing`.
         unsafe {
             let mut owner = Self {
                 gpu: Some(ManuallyDrop::new(gpu)),
@@ -82,8 +85,12 @@ impl<R> FaultOwner<R> {
     /// physical PF monolithic, non-GSP-client route; boot identity does not prove
     /// that runtime selection. The fault producer is disabled, no live buffer
     /// is being replaced, and policy
-    /// derives from the actual original platform/GPU flags. The operation lock
-    /// must not already be held: this method acquires it through GpuLease.
+    /// derives from the actual original platform/GPU flags. The register sequence
+    /// must be valid for the GPU's initialization, mapping, and IRQ state. Must
+    /// run in sleepable process context with no spinlock or RCU read-side section
+    /// held and consistent registry/operation/PCI lock order; the operation lock
+    /// must not already be held on this task because this method acquires it
+    /// through GpuLease.
     #[allow(clippy::result_large_err)] // retains register progress + DMA/GPU owner
     pub unsafe fn prepare_default(
         gpu: GpuLease,
@@ -91,6 +98,11 @@ impl<R> FaultOwner<R> {
         bits: u32,
         policy: SizePolicy,
     ) -> Result<Self, (Error, Self)> {
+        // SAFETY: Caller upholds `prepare_default`'s `# Safety` contract (monolithic PF route,
+        // live owned `pci` lease, valid register sequence for the GPU's initialization/mapping/IRQ
+        // state, active module and sleepable process context with no spinlock/RCU read-side
+        // section or recursive operation lock, consistent lock order), forwarded to
+        // `discover_and_prepare`.
         unsafe {
             let mut owner = Self {
                 gpu: Some(ManuallyDrop::new(gpu)),
@@ -110,6 +122,9 @@ impl<R> FaultOwner<R> {
         bits: u32,
         policy: SizePolicy,
     ) -> Result<(), Error> {
+        // SAFETY: Called only from `prepare_default` whose `# Safety` contract guarantees
+        // `lock_register_io` and `prepare_backing` preconditions; `registers` is dropped on this
+        // task before returning.
         unsafe {
             self.validate_device(pci)?;
             let state = DefaultSize::new(policy, nv_rs_core::gpu::RuntimeVariant::PfMonolithic)
@@ -149,6 +164,10 @@ impl<R> FaultOwner<R> {
         bits: u32,
         entries: u32,
     ) -> Result<(), Error> {
+        // SAFETY: Called only from `prepare`/`prepare_default` with verified `gpu.matches_pci(pci)`;
+        // process context and `Storage<R>` alignment are verified before `nv_rs_clock_store_alloc`,
+        // every header field is initialized via raw writes before `prepare_in_place`, and `raw` is
+        // uniquely owned by `self.backing`.
         unsafe {
             self.validate_device(pci)?;
             if !nv_rs_clock_store_process_context() {
@@ -203,9 +222,13 @@ impl<R> FaultOwner<R> {
         Ok(())
     }
     /// # Safety
-    /// Same selected register/access policy as GpuLease::lock_register_io.
+    /// Same selected register/access policy, active module, sleepable process
+    /// context (no spinlock or RCU read-side section), task-local Drop, and
+    /// lock-ordering requirements as `GpuLease::lock_register_io`.
     /// This new BAR2 owner is exclusive and the operation lock is not held yet.
     pub(super) unsafe fn bar2_registers(&self) -> Result<crate::gpu::LockedGpuRegisters, Error> {
+        // SAFETY: Caller upholds `bar2_registers`'s `# Safety` contract, which forwards every
+        // `GpuLease::lock_register_io` precondition.
         unsafe {
             self.unpublished_extent()?;
             self.gpu
@@ -241,6 +264,8 @@ impl<R> FaultOwner<R> {
         pci: *mut c_void,
         bits: u32,
     ) -> Result<LinuxDma, Error> {
+        // SAFETY: `self.validate_device(pci)` verifies `pci` matches the live `gpu` lease and
+        // caller upholds `bar2_table_backend`'s `# Safety` lifetime/serialization contract.
         unsafe {
             self.validate_device(pci)?;
             self.unpublished_extent()?;
@@ -261,6 +286,8 @@ impl<R> FaultOwner<R> {
     /// wrapper's GPU lease does not replace the operation lock, register ownership
     /// or interrupt-source lifetime. Activation cannot race removal.
     pub unsafe fn activate(&mut self, registers: R) -> Result<(), (Error, R)> {
+        // SAFETY: Caller upholds `activate`'s `# Safety` contract, which forwards all
+        // `LinuxFaultRing::activate` hardware, IRQ, and serialization invariants.
         unsafe {
             if let Err(error) = self.available() {
                 return Err((error, registers));
@@ -280,11 +307,15 @@ impl<R> FaultOwner<R> {
             return Err(Error::State);
         }
         if let Some(mut pointer) = self.backing {
+            // SAFETY: `pointer` is uniquely owned by `self.backing` and `&mut self` ensures
+            // exclusive access to the initialized `Storage<R>` header.
             let storage = unsafe { pointer.as_mut() };
             if storage.registers.is_some() {
                 return Err(Error::State);
             }
             if storage.initialized && !storage.closed {
+                // SAFETY: `storage.initialized && !storage.closed` guarantees `storage.ring` was
+                // initialized by `prepare_in_place` and has not yet been closed.
                 unsafe { storage.ring.assume_init_mut() }
                     .close_unpublished()
                     .map_err(Error::Backing)?;
@@ -303,6 +334,9 @@ impl<R> FaultOwner<R> {
     /// Final lease release executes in a live module context. Failed cleanup
     /// retains backing/register owner/GPU lease and may be explicitly retried.
     pub unsafe fn close_after_quiescence(&mut self) -> Result<Option<R>, Error> {
+        // SAFETY: `self.backing` is uniquely owned and `&mut self` grants exclusive access;
+        // `storage.ring` is initialized when `storage.initialized && !storage.closed`, and caller
+        // upholds `close_after_quiescence`'s `# Safety` quiescence and module-context contract.
         unsafe {
             if self.gpu.is_none() {
                 return Err(Error::State);
@@ -325,32 +359,40 @@ impl<R> FaultOwner<R> {
         }
     }
     fn backing_ref(&self) -> Option<&LinuxFaultRing<R>> {
+        // SAFETY: `self.backing` is uniquely owned by `self` and lives for `&self`.
         let storage = unsafe { self.backing?.as_ref() };
         if !storage.initialized || storage.closed {
             return None;
         }
+        // SAFETY: `storage.initialized && !storage.closed` guarantees `storage.ring` is live.
         Some(unsafe { storage.ring.assume_init_ref() })
     }
     fn backing_mut(&mut self) -> Option<&mut LinuxFaultRing<R>> {
         let mut pointer = self.backing?;
+        // SAFETY: `self.backing` is uniquely owned by `self` and `&mut self` grants exclusivity.
         let storage = unsafe { pointer.as_mut() };
         if !storage.initialized || storage.closed {
             return None;
         }
+        // SAFETY: `storage.initialized && !storage.closed` guarantees `storage.ring` is live.
         Some(unsafe { storage.ring.assume_init_mut() })
     }
     fn release_storage(&mut self) -> Result<Option<R>, Error> {
         let Some(mut pointer) = self.backing else {
             return Ok(None);
         };
+        // SAFETY: Pure context-query C helper with no pointer preconditions.
         if !unsafe { nv_rs_clock_store_process_context() } {
             return Err(Error::Memory(-11));
         }
+        // SAFETY: `pointer` is uniquely owned by `self.backing` and `&mut self` grants exclusivity.
         let storage = unsafe { pointer.as_mut() };
         if storage.initialized && !storage.closed {
             return Err(Error::State);
         }
         let registers = storage.registers.take();
+        // SAFETY: Process context was checked above, `pointer` came from `nv_rs_clock_store_alloc`,
+        // `storage.ring` is closed (or uninitialized), and `self.backing` is cleared on success.
         let code = unsafe { nv_rs_clock_store_free(pointer.as_ptr().cast()) };
         if code != 0 {
             storage.registers = registers;

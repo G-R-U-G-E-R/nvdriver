@@ -86,7 +86,7 @@ impl MmuInitialization {
             return Err(Error::ForeignParent);
         }
         self.platform_handle = parent
-            .with_image(|bytes| u64::from_le_bytes(bytes[0x1e60..0x1e68].try_into().unwrap()))
+            .with_image(|bytes| nv_rs_core::le::idx::u64(bytes, 0x1e60))
             .map_err(Error::Parent)?;
         let missing = if self
             .os
@@ -123,7 +123,7 @@ impl MmuInitialization {
                 return Err(Error::ForeignParent);
             }
             let link = parent
-                .with_image(|image| u64::from_le_bytes(image[0x1e60..0x1e68].try_into().unwrap()))
+                .with_image(|image| nv_rs_core::le::idx::u64(image, 0x1e60))
                 .map_err(Error::Parent)?;
             if link != os.logical_base().get() {
                 return Err(Error::ForeignParent);
@@ -210,6 +210,8 @@ impl MmuInitialization {
             registry.close().map_err(Error::Registry)?;
         }
         if let Some(mut registry) = self.registry.take() {
+            // SAFETY: `registry.close()` succeeded above and `Option::take()` moved ownership
+            // exclusively to this local, so dropping it once cannot alias or double-drop.
             unsafe { ManuallyDrop::drop(&mut registry) }
         }
         self.os = None;

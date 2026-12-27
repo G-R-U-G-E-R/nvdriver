@@ -3,77 +3,25 @@
 import argparse
 import hashlib
 import json
-import os
 from pathlib import Path
-import platform
 import re
 import struct
 import subprocess
+import sys
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT / 'tools') not in sys.path:
+    sys.path.insert(0, str(ROOT / 'tools'))
+
+from _elf64_reader import (
+    find_nvidia_ko as _find_nvidia_ko,
+    load_elf64_symbols as _load_symbols,
+    parse_elf64_sections as _parse_elf64,
+)
 
 
 def find_nvidia_ko(explicit: Path | None = None) -> Path:
-    if explicit is not None:
-        if explicit.is_file():
-            return explicit
-        raise SystemExit(f'Explicit --nvidia-ko not found: {explicit}')
-    candidates = []
-    if os.environ.get('NV_RS_NVIDIA_KO'):
-        candidates.append(Path(os.environ['NV_RS_NVIDIA_KO']))
-    release = platform.release()
-    candidates.extend([
-        Path(f'/lib/modules/{release}/updates/dkms/nvidia.ko'),
-        Path('/lib/modules/5.15.0-202-generic/updates/dkms/nvidia.ko'),
-    ])
-    for candidate in candidates:
-        if candidate.is_file():
-            return candidate
-    raise SystemExit('Cannot find installed nvidia.ko; set NV_RS_NVIDIA_KO or pass --nvidia-ko')
-
-
-def _parse_elf64(raw: bytes):
-    if len(raw) < 64 or raw[:4] != b'\x7fELF' or raw[4] != 2 or raw[5] != 1:
-        raise SystemExit('input is not a valid 64-bit little-endian ELF file')
-    e_shoff, = struct.unpack_from('<Q', raw, 40)
-    e_shentsize, e_shnum, e_shstrndx = struct.unpack_from('<HHH', raw, 58)
-    sh0 = struct.unpack_from('<IIQQQQIIQQ', raw, e_shoff)
-    if e_shnum == 0:
-        e_shnum = sh0[5]
-    if e_shstrndx == 0xFFFF:
-        e_shstrndx = sh0[6]
-    hdrs = [struct.unpack_from('<IIQQQQIIQQ', raw, e_shoff + i * e_shentsize) for i in range(e_shnum)]
-    str_off, str_size = hdrs[e_shstrndx][4], hdrs[e_shstrndx][5]
-    shstr = raw[str_off:str_off + str_size]
-    sections = []
-    by_name = {}
-    for idx, h in enumerate(hdrs):
-        nul = shstr.find(b'\x00', h[0])
-        name = shstr[h[0]:nul if nul != -1 else len(shstr)].decode('utf-8', errors='replace')
-        sections.append((name, h))
-        by_name[name] = idx
-    return sections, by_name
-
-
-def _load_symbols(raw: bytes, sections, sym_idx: int):
-    _, h = sections[sym_idx]
-    entsize = h[9] or 24
-    str_h = sections[h[6]][1]
-    strtab = raw[str_h[4]:str_h[4] + str_h[5]]
-    ext = None
-    for _, sh in sections:
-        if sh[1] == 18 and sh[6] == sym_idx:
-            ext = struct.unpack_from(f'<{sh[5] // 4}I', raw, sh[4])
-            break
-    syms = []
-    for i in range(h[5] // entsize):
-        st_name, st_info, _st_other, st_shndx, st_value, st_size = struct.unpack_from('<IBBHQQ', raw, h[4] + i * entsize)
-        if st_shndx == 0xFFFF and ext is not None and i < len(ext):
-            st_shndx = ext[i]
-        nul = strtab.find(b'\x00', st_name)
-        name = strtab[st_name:nul if nul != -1 else len(strtab)].decode('utf-8', errors='replace')
-        syms.append((name, st_shndx, st_value, st_size, st_info & 0xF))
-    return syms
+    return _find_nvidia_ko(explicit, strict_explicit=True, strict_env=False)
 
 
 def main(argv=None) -> None:
@@ -102,7 +50,11 @@ def main(argv=None) -> None:
             raise SystemExit(f'symbol {name!r} is not in .text')
         off = s[2]
         raw = text[off:off + 24]
-        output = subprocess.check_output(['objdump', '-d', '--disassemble=' + name, str(module_path)], text=True)
+        output = subprocess.check_output(
+            ['objdump', '-d', '--disassemble=' + name, str(module_path)],
+            text=True,
+            timeout=60,
+        )
         instructions = [line.strip() for line in output.splitlines() if re.match(r'^\s*[0-9a-f]+:\s', line)][:6]
         is_endbr = raw[:4] == bytes.fromhex('f30f1efa')
         rows.append({

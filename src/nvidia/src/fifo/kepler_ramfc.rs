@@ -3,7 +3,8 @@
 //! The words are those 470.256.02 `_nv020888rm` stores, with the per-field bodies that its FIFO
 //! installers select for GK107, for one GPU with no channel timeouts configured. nouveau
 //! `nvkm/engine/fifo/gk104.c` writes these fields too, and also 0xac = 0x1f and 0xb8 = 0xf8000000,
-//! which no 470 body read so far stores; they are left zero here.
+//! which no 470 body read so far stores; they are left zero here. Copy-engine channels on an
+//! NVS 510 (GK107) ran with them zero.
 //!
 //! This only builds the words. Nothing here allocates memory or touches a register.
 use crate::gpu::legacy_hal::fifo::encode_ramfc_userd_ptr;

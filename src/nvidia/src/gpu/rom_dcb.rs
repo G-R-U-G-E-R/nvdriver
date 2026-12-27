@@ -54,7 +54,7 @@ pub fn inforom_version<E>(
 }
 
 fn put(output: &mut [u8; 60], index: usize, value: u32) {
-    output[index..index + 4].copy_from_slice(&value.to_le_bytes());
+    crate::le::idx::put_u32(output, index, value);
 }
 /// CPU-image subset. The original initial raw version-byte read is unchecked;
 /// an out-of-backing pointer is an explicit safety error here.
@@ -68,7 +68,7 @@ pub fn parse_header(
     if !(0x40..=0x43).contains(&version) {
         return Ok(NvStatus(0x40));
     }
-    output.fill(0);
+    crate::le::idx::zero(output);
     let base_bytes = if version == 0x43 {
         53
     } else {

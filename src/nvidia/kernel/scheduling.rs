@@ -15,21 +15,27 @@ unsafe extern "C" {
 pub struct LinuxScheduling;
 impl host_time::Io for LinuxScheduling {
     fn context(&mut self) -> Result<u32, NvStatus> {
+        // SAFETY: `nv_rs_os_context` queries Linux execution context flags with no pointer arguments.
         Ok(unsafe { nv_rs_os_context() })
     }
     fn busy_ms(&mut self, ms: u32) -> Result<(), NvStatus> {
+        // SAFETY: `nv_rs_os_busy_ms` is a C kernel delay wrapper with no pointer arguments.
         unsafe { nv_rs_os_busy_ms(ms) };
         Ok(())
     }
     fn busy_us(&mut self, us: u32) -> Result<(), NvStatus> {
+        // SAFETY: `nv_rs_os_busy_us` is a C kernel delay wrapper with no pointer arguments.
         unsafe { nv_rs_os_busy_us(us) };
         Ok(())
     }
     fn schedule_tick(&mut self) -> Result<(), NvStatus> {
+        // SAFETY: `nv_rs_os_schedule_tick` is a C kernel yield/schedule wrapper invoked under
+        // `host_time`'s context check with no pointer arguments.
         unsafe { nv_rs_os_schedule_tick() };
         Ok(())
     }
     fn illegal_yield_diagnostic(&mut self) -> Result<(), NvStatus> {
+        // SAFETY: `nv_rs_os_illegal_yield` is a C diagnostic wrapper with no pointer arguments.
         unsafe { nv_rs_os_illegal_yield() };
         Ok(())
     }

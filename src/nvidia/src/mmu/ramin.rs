@@ -107,8 +107,8 @@ impl PdbWords {
         {
             return Err(Error::BufferTooSmall);
         }
-        bytes[hi..hi + 4].copy_from_slice(&self.high.value.to_le_bytes());
-        bytes[lo..lo + 4].copy_from_slice(&self.low.value.to_le_bytes());
+        crate::le::idx::put_u32(bytes, hi, self.high.value);
+        crate::le::idx::put_u32(bytes, lo, self.low.value);
         Ok(())
     }
 }

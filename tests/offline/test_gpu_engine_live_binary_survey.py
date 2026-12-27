@@ -108,7 +108,7 @@ class EngineLiveSurveyTests(unittest.TestCase):
         result = subprocess.run(
             [sys.executable, str(ROOT / "tools/check_gpu_engine_live_binary.py"),
              "SURVEY-ONE", "3827ff", "Load"], cwd=ROOT, env=environment,
-            capture_output=True, text=True, timeout=30)
+            capture_output=True, text=True, check=False, timeout=30)
         self.assertEqual(result.returncode, 1)
         self.assertIn('"worker_result_state": "harness_error"', result.stdout)
         self.assertIn("pinned stock object, Unicorn, Capstone", result.stdout)
@@ -126,7 +126,7 @@ class EngineLiveSurveyTests(unittest.TestCase):
             environment.pop("NV_RS_RM_OBJECT", None)
             result = subprocess.run(
                 [sys.executable, str(ROOT / "tools/check_gpu_engine_live_binary.py"), "--check"],
-                cwd=ROOT, env=environment, capture_output=True, text=True, timeout=30)
+                cwd=ROOT, env=environment, capture_output=True, text=True, check=False, timeout=30)
         self.assertEqual(result.returncode, 2)
         self.assertIn("SKIP (live oracle not checked)", result.stdout)
         self.assertIn("emulator prerequisites unavailable", result.stdout)
@@ -150,7 +150,6 @@ class EngineLiveSurveyTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             source = Path(directory) / "trace"
             original_bytes = b"R 20 30\n"
-            altered_bytes = b"W 20 40\n"
             source.write_bytes(original_bytes)
             snapshot, fd, _digest = survey.transcript_snapshot(source)
             original = Path("original-transcript")
@@ -462,9 +461,9 @@ class EngineLiveSurveyTests(unittest.TestCase):
                 captured = {}
                 process_result = SimpleNamespace(returncode=returncode, stdout=stdout,
                                                   stderr="worker diagnostic")
-                def replace_source_during_worker(*_args, **_kwargs):
+                def replace_source_during_worker(*_args, _result=process_result, **_kwargs):
                     source.write_bytes(altered_bytes)
-                    return process_result
+                    return _result
                 with patch.object(production, "initialize_emulator"), \
                      patch.object(production, "resolve_survey_transcript", return_value=source), \
                      patch.object(production, "R", fake_rm), \
@@ -474,8 +473,8 @@ class EngineLiveSurveyTests(unittest.TestCase):
                      patch.object(subprocess, "run",
                                   side_effect=replace_source_during_worker), \
                      patch.object(production, "write_or_check_json",
-                                  side_effect=lambda _path, report, **_kwargs:
-                                  captured.update(report=report)):
+                                  side_effect=lambda _path, report, _cap=captured, **_kwargs:
+                                  _cap.update(report=report)):
                     with redirect_stdout(io.StringIO()):
                         result = production.survey()
                 row = captured["report"]["callbacks"][0]
@@ -518,7 +517,7 @@ assert check_gpu_engine_live_binary.E is None
         for name in ("NV_RS_RM_OBJECT", "NV_RS_KERNEL_SRC", "NV_RS_ANALYSIS_ROOT"):
             environment.pop(name, None)
         result = subprocess.run([sys.executable, "-c", code], cwd=ROOT,
-                                env=environment, capture_output=True, text=True, timeout=30)
+                                env=environment, capture_output=True, text=True, check=False, timeout=30)
         self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_stop_fields_are_used_for_returned_worker_paths(self) -> None:

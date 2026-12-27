@@ -1,0 +1,2090 @@
+{
+  "schema": 1,
+  "runs": [
+    {
+      "schema": 1,
+      "driver": {
+        "device_name": "NVIDIA GeForce RTX 5070 Ti",
+        "distro": "Nobara Linux",
+        "kernel": "7.0.5-200.redacted.fc43.x86_64",
+        "nvrm_version": "580.178.04",
+        "module_version": "580.178.04",
+        "distro_version": "43",
+        "module": "nvidia",
+        "cuda_driver_api": 13000,
+        "compute_capability": [
+          12,
+          0
+        ],
+        "pci_device_id": "10de:2c05",
+        "vram_bytes": 16608985088,
+        "persistence_mode": "enabled",
+        "gpu_state": "initialized",
+        "nvidia_persistenced": false,
+        "architecture": "blackwell"
+      },
+      "tool": {
+        "version": "3",
+        "git_commit": "f4c393cdcdddebc3d619c0ab22ae19a3ce640b38",
+        "date": "20261226"
+      },
+      "settings": {
+        "repetitions": 10,
+        "timeout_s": 120,
+        "quick": false,
+        "offline": true,
+        "module_cycle": false,
+        "llm": true,
+        "allow_source_build": false,
+        "llm_timeout_s": 3600,
+        "llm_backend": "cuda",
+        "only": [
+          "llm"
+        ],
+        "skip": []
+      },
+      "passed": true,
+      "interrupted": false,
+      "stop": null,
+      "worker_errors": [
+        {
+          "code": "llm_failed",
+          "source": "llm",
+          "operation": "details removed",
+          "case": "llm_cuda"
+        }
+      ],
+      "tests": {
+        "cold": {
+          "status": "SKIP",
+          "seconds": 0.0
+        },
+        "context": {
+          "status": "SKIP",
+          "seconds": 0.0
+        },
+        "multi_context": {
+          "status": "SKIP",
+          "seconds": 0.0
+        },
+        "vram_64_mib": {
+          "status": "SKIP",
+          "seconds": 0.0
+        },
+        "vram_1024_mib": {
+          "status": "SKIP",
+          "seconds": 0.0
+        },
+        "vram_3072_mib": {
+          "status": "SKIP",
+          "seconds": 0.0
+        },
+        "after_free": {
+          "status": "SKIP",
+          "seconds": 0.0
+        },
+        "idle_alloc": {
+          "status": "SKIP",
+          "seconds": 0.0
+        },
+        "contended_alloc": {
+          "status": "SKIP",
+          "seconds": 0.0
+        },
+        "pinned": {
+          "status": "SKIP",
+          "seconds": 0.0
+        },
+        "pageable": {
+          "status": "SKIP",
+          "seconds": 0.0
+        },
+        "d2d": {
+          "status": "SKIP",
+          "seconds": 0.0
+        },
+        "register": {
+          "status": "SKIP",
+          "seconds": 0.0
+        },
+        "mapped_host": {
+          "status": "SKIP",
+          "seconds": 0.0
+        },
+        "bar1": {
+          "status": "SKIP",
+          "seconds": 0.0
+        },
+        "managed": {
+          "status": "SKIP",
+          "seconds": 0.0
+        },
+        "event": {
+          "status": "SKIP",
+          "seconds": 0.0
+        },
+        "launch": {
+          "status": "SKIP",
+          "seconds": 0.0
+        },
+        "smi": {
+          "status": "SKIP",
+          "seconds": 0.0
+        },
+        "vulkan": {
+          "status": "SKIP",
+          "seconds": 0.0
+        },
+        "llm_cuda": {
+          "status": "PARTIAL",
+          "seconds": 13.929
+        },
+        "module": {
+          "status": "SKIP",
+          "seconds": 0.0
+        }
+      },
+      "llm": {
+        "cuda": {
+          "output_sha256": null,
+          "compute_capability": [
+            12,
+            0
+          ],
+          "model": {
+            "sha256": "6a1a2eb6d15622bf3c96857206351ba97e1af16c30d7a74ee38970e434e9407e",
+            "size": 1117320736,
+            "verified": true
+          },
+          "artifacts": {
+            "cuda": {
+              "sha256": "4608f69e25a100abf69f96a44d44cbf5adb0fc35ff8af2608d1a48ca75211772",
+              "size": 241569408,
+              "verified": true
+            },
+            "cudart": {
+              "sha256": "31cce14f8f3aa2f7dc7132718cb456acb3845d3e9771482847c13b0c452c5590",
+              "size": 594379494,
+              "verified": true
+            },
+            "model": {
+              "sha256": "6a1a2eb6d15622bf3c96857206351ba97e1af16c30d7a74ee38970e434e9407e",
+              "size": 1117320736,
+              "verified": true
+            }
+          },
+          "runtime": {
+            "tag": "b13304",
+            "origin": "release",
+            "version": "1"
+          },
+          "page_cache_warmup_done": true,
+          "page_cache_warmup_s": 0.051462096998875495
+        }
+      },
+      "metrics": {
+        "init_us": {
+          "unit": "us",
+          "direction": "lower",
+          "status": "skipped",
+          "requested": 10,
+          "stats": null,
+          "trials": [
+            {
+              "count": 10,
+              "error": {
+                "code": "user_skipped",
+                "source": "probe",
+                "operation": "details removed"
+              }
+            }
+          ]
+        },
+        "init_first_context_us": {
+          "unit": "us",
+          "direction": "lower",
+          "status": "skipped",
+          "requested": 10,
+          "stats": null,
+          "trials": [
+            {
+              "count": 10,
+              "error": {
+                "code": "user_skipped",
+                "source": "probe",
+                "operation": "details removed"
+              }
+            }
+          ]
+        },
+        "warm_context_create_us": {
+          "unit": "us",
+          "direction": "lower",
+          "status": "skipped",
+          "requested": 10,
+          "stats": null,
+          "trials": [
+            {
+              "count": 10,
+              "error": {
+                "code": "user_skipped",
+                "source": "probe",
+                "operation": "details removed"
+              }
+            }
+          ]
+        },
+        "warm_context_destroy_us": {
+          "unit": "us",
+          "direction": "lower",
+          "status": "skipped",
+          "requested": 10,
+          "stats": null,
+          "trials": [
+            {
+              "count": 10,
+              "error": {
+                "code": "user_skipped",
+                "source": "probe",
+                "operation": "details removed"
+              }
+            }
+          ]
+        },
+        "warm_context_cycle_us": {
+          "unit": "us",
+          "direction": "lower",
+          "status": "skipped",
+          "requested": 10,
+          "stats": null,
+          "trials": [
+            {
+              "count": 10,
+              "error": {
+                "code": "user_skipped",
+                "source": "probe",
+                "operation": "details removed"
+              }
+            }
+          ]
+        },
+        "context_2_create_us": {
+          "unit": "us",
+          "direction": "lower",
+          "status": "skipped",
+          "requested": 10,
+          "stats": null,
+          "trials": [
+            {
+              "count": 10,
+              "error": {
+                "code": "user_skipped",
+                "source": "probe",
+                "operation": "details removed"
+              }
+            }
+          ]
+        },
+        "context_3_create_us": {
+          "unit": "us",
+          "direction": "lower",
+          "status": "skipped",
+          "requested": 10,
+          "stats": null,
+          "trials": [
+            {
+              "count": 10,
+              "error": {
+                "code": "user_skipped",
+                "source": "probe",
+                "operation": "details removed"
+              }
+            }
+          ]
+        },
+        "vram_64_mib_alloc_us": {
+          "unit": "us",
+          "direction": "lower",
+          "status": "skipped",
+          "requested": 10,
+          "stats": null,
+          "trials": [
+            {
+              "count": 10,
+              "error": {
+                "code": "user_skipped",
+                "source": "probe",
+                "operation": "details removed"
+              }
+            }
+          ]
+        },
+        "vram_64_mib_first_touch_us": {
+          "unit": "us",
+          "direction": "lower",
+          "status": "skipped",
+          "requested": 10,
+          "stats": null,
+          "trials": [
+            {
+              "count": 10,
+              "error": {
+                "code": "user_skipped",
+                "source": "probe",
+                "operation": "details removed"
+              }
+            }
+          ]
+        },
+        "vram_64_mib_alloc_and_touch_us": {
+          "unit": "us",
+          "direction": "lower",
+          "status": "skipped",
+          "requested": 10,
+          "stats": null,
+          "trials": [
+            {
+              "count": 10,
+              "error": {
+                "code": "user_skipped",
+                "source": "probe",
+                "operation": "details removed"
+              }
+            }
+          ]
+        },
+        "vram_64_mib_free_us": {
+          "unit": "us",
+          "direction": "lower",
+          "status": "skipped",
+          "requested": 10,
+          "stats": null,
+          "trials": [
+            {
+              "count": 10,
+              "error": {
+                "code": "user_skipped",
+                "source": "probe",
+                "operation": "details removed"
+              }
+            }
+          ]
+        },
+        "vram_1024_mib_alloc_us": {
+          "unit": "us",
+          "direction": "lower",
+          "status": "skipped",
+          "requested": 10,
+          "stats": null,
+          "trials": [
+            {
+              "count": 10,
+              "error": {
+                "code": "user_skipped",
+                "source": "probe",
+                "operation": "details removed"
+              }
+            }
+          ]
+        },
+        "vram_1024_mib_first_touch_us": {
+          "unit": "us",
+          "direction": "lower",
+          "status": "skipped",
+          "requested": 10,
+          "stats": null,
+          "trials": [
+            {
+              "count": 10,
+              "error": {
+                "code": "user_skipped",
+                "source": "probe",
+                "operation": "details removed"
+              }
+            }
+          ]
+        },
+        "vram_1024_mib_alloc_and_touch_us": {
+          "unit": "us",
+          "direction": "lower",
+          "status": "skipped",
+          "requested": 10,
+          "stats": null,
+          "trials": [
+            {
+              "count": 10,
+              "error": {
+                "code": "user_skipped",
+                "source": "probe",
+                "operation": "details removed"
+              }
+            }
+          ]
+        },
+        "vram_1024_mib_free_us": {
+          "unit": "us",
+          "direction": "lower",
+          "status": "skipped",
+          "requested": 10,
+          "stats": null,
+          "trials": [
+            {
+              "count": 10,
+              "error": {
+                "code": "user_skipped",
+                "source": "probe",
+                "operation": "details removed"
+              }
+            }
+          ]
+        },
+        "vram_3072_mib_alloc_us": {
+          "unit": "us",
+          "direction": "lower",
+          "status": "skipped",
+          "requested": 10,
+          "stats": null,
+          "trials": [
+            {
+              "count": 10,
+              "error": {
+                "code": "user_skipped",
+                "source": "probe",
+                "operation": "details removed"
+              }
+            }
+          ]
+        },
+        "vram_3072_mib_first_touch_us": {
+          "unit": "us",
+          "direction": "lower",
+          "status": "skipped",
+          "requested": 10,
+          "stats": null,
+          "trials": [
+            {
+              "count": 10,
+              "error": {
+                "code": "user_skipped",
+                "source": "probe",
+                "operation": "details removed"
+              }
+            }
+          ]
+        },
+        "vram_3072_mib_alloc_and_touch_us": {
+          "unit": "us",
+          "direction": "lower",
+          "status": "skipped",
+          "requested": 10,
+          "stats": null,
+          "trials": [
+            {
+              "count": 10,
+              "error": {
+                "code": "user_skipped",
+                "source": "probe",
+                "operation": "details removed"
+              }
+            }
+          ]
+        },
+        "vram_3072_mib_free_us": {
+          "unit": "us",
+          "direction": "lower",
+          "status": "skipped",
+          "requested": 10,
+          "stats": null,
+          "trials": [
+            {
+              "count": 10,
+              "error": {
+                "code": "user_skipped",
+                "source": "probe",
+                "operation": "details removed"
+              }
+            }
+          ]
+        },
+        "context_after_free_us": {
+          "unit": "us",
+          "direction": "lower",
+          "status": "skipped",
+          "requested": 10,
+          "stats": null,
+          "trials": [
+            {
+              "count": 10,
+              "error": {
+                "code": "user_skipped",
+                "source": "probe",
+                "operation": "details removed"
+              }
+            }
+          ]
+        },
+        "small_alloc_idle_us": {
+          "unit": "us",
+          "direction": "lower",
+          "status": "skipped",
+          "requested": 10,
+          "stats": null,
+          "trials": [
+            {
+              "count": 10,
+              "error": {
+                "code": "user_skipped",
+                "source": "probe",
+                "operation": "details removed"
+              }
+            }
+          ]
+        },
+        "small_alloc_contended_us": {
+          "unit": "us",
+          "direction": "lower",
+          "status": "skipped",
+          "requested": 10,
+          "stats": null,
+          "trials": [
+            {
+              "count": 10,
+              "error": {
+                "code": "user_skipped",
+                "source": "probe",
+                "operation": "details removed"
+              }
+            }
+          ]
+        },
+        "pinned_h2d_gbps": {
+          "unit": "GB/s",
+          "direction": "higher",
+          "status": "skipped",
+          "requested": 10,
+          "stats": null,
+          "trials": [
+            {
+              "count": 10,
+              "error": {
+                "code": "user_skipped",
+                "source": "probe",
+                "operation": "details removed"
+              }
+            }
+          ]
+        },
+        "pinned_d2h_gbps": {
+          "unit": "GB/s",
+          "direction": "higher",
+          "status": "skipped",
+          "requested": 10,
+          "stats": null,
+          "trials": [
+            {
+              "count": 10,
+              "error": {
+                "code": "user_skipped",
+                "source": "probe",
+                "operation": "details removed"
+              }
+            }
+          ]
+        },
+        "pageable_h2d_gbps": {
+          "unit": "GB/s",
+          "direction": "higher",
+          "status": "skipped",
+          "requested": 10,
+          "stats": null,
+          "trials": [
+            {
+              "count": 10,
+              "error": {
+                "code": "user_skipped",
+                "source": "probe",
+                "operation": "details removed"
+              }
+            }
+          ]
+        },
+        "pageable_d2h_gbps": {
+          "unit": "GB/s",
+          "direction": "higher",
+          "status": "skipped",
+          "requested": 10,
+          "stats": null,
+          "trials": [
+            {
+              "count": 10,
+              "error": {
+                "code": "user_skipped",
+                "source": "probe",
+                "operation": "details removed"
+              }
+            }
+          ]
+        },
+        "d2d_gbps": {
+          "unit": "GB/s",
+          "direction": "higher",
+          "status": "skipped",
+          "requested": 10,
+          "stats": null,
+          "trials": [
+            {
+              "count": 10,
+              "error": {
+                "code": "user_skipped",
+                "source": "probe",
+                "operation": "details removed"
+              }
+            }
+          ]
+        },
+        "host_register_us": {
+          "unit": "us",
+          "direction": "lower",
+          "status": "skipped",
+          "requested": 10,
+          "stats": null,
+          "trials": [
+            {
+              "count": 10,
+              "error": {
+                "code": "user_skipped",
+                "source": "probe",
+                "operation": "details removed"
+              }
+            }
+          ]
+        },
+        "mapped_host_get_pointer_us": {
+          "unit": "us",
+          "direction": "lower",
+          "status": "skipped",
+          "requested": 10,
+          "stats": null,
+          "trials": [
+            {
+              "count": 10,
+              "error": {
+                "code": "user_skipped",
+                "source": "probe",
+                "operation": "details removed"
+              }
+            }
+          ]
+        },
+        "mapped_host_gpu_read_gbps": {
+          "unit": "GB/s",
+          "direction": "higher",
+          "status": "skipped",
+          "requested": 10,
+          "stats": null,
+          "trials": [
+            {
+              "count": 10,
+              "error": {
+                "code": "user_skipped",
+                "source": "probe",
+                "operation": "details removed"
+              }
+            }
+          ]
+        },
+        "mapped_host_gpu_write_gbps": {
+          "unit": "GB/s",
+          "direction": "higher",
+          "status": "skipped",
+          "requested": 10,
+          "stats": null,
+          "trials": [
+            {
+              "count": 10,
+              "error": {
+                "code": "user_skipped",
+                "source": "probe",
+                "operation": "details removed"
+              }
+            }
+          ]
+        },
+        "bar1_cpu_read_gbps": {
+          "unit": "GB/s",
+          "direction": "higher",
+          "status": "skipped",
+          "requested": 10,
+          "stats": null,
+          "trials": [
+            {
+              "count": 10,
+              "error": {
+                "code": "user_skipped",
+                "source": "probe",
+                "operation": "details removed"
+              }
+            }
+          ]
+        },
+        "bar1_cpu_write_gbps": {
+          "unit": "GB/s",
+          "direction": "higher",
+          "status": "skipped",
+          "requested": 10,
+          "stats": null,
+          "trials": [
+            {
+              "count": 10,
+              "error": {
+                "code": "user_skipped",
+                "source": "probe",
+                "operation": "details removed"
+              }
+            }
+          ]
+        },
+        "managed_gpu_first_touch_pages_per_s": {
+          "unit": "pages/s",
+          "direction": "higher",
+          "status": "skipped",
+          "requested": 10,
+          "stats": null,
+          "trials": [
+            {
+              "count": 10,
+              "error": {
+                "code": "user_skipped",
+                "source": "probe",
+                "operation": "details removed"
+              }
+            }
+          ]
+        },
+        "managed_cpu_readback_us": {
+          "unit": "us",
+          "direction": "lower",
+          "status": "skipped",
+          "requested": 10,
+          "stats": null,
+          "trials": [
+            {
+              "count": 10,
+              "error": {
+                "code": "user_skipped",
+                "source": "probe",
+                "operation": "details removed"
+              }
+            }
+          ]
+        },
+        "empty_stream_event_sync_us": {
+          "unit": "us",
+          "direction": "lower",
+          "status": "skipped",
+          "requested": 10,
+          "stats": null,
+          "trials": [
+            {
+              "count": 10,
+              "error": {
+                "code": "user_skipped",
+                "source": "probe",
+                "operation": "details removed"
+              }
+            }
+          ]
+        },
+        "empty_kernel_submit_us": {
+          "unit": "us",
+          "direction": "lower",
+          "status": "skipped",
+          "requested": 10,
+          "stats": null,
+          "trials": [
+            {
+              "count": 10,
+              "error": {
+                "code": "user_skipped",
+                "source": "probe",
+                "operation": "details removed"
+              }
+            }
+          ]
+        },
+        "empty_kernel_launch_and_sync_us": {
+          "unit": "us",
+          "direction": "lower",
+          "status": "skipped",
+          "requested": 10,
+          "stats": null,
+          "trials": [
+            {
+              "count": 10,
+              "error": {
+                "code": "user_skipped",
+                "source": "probe",
+                "operation": "details removed"
+              }
+            }
+          ]
+        },
+        "smi_wall_us": {
+          "unit": "us",
+          "direction": "lower",
+          "status": "skipped",
+          "requested": 10,
+          "stats": null,
+          "trials": [
+            {
+              "count": 10,
+              "error": {
+                "code": "user_skipped",
+                "source": "probe",
+                "operation": "details removed"
+              }
+            }
+          ]
+        },
+        "vulkan_wall_us": {
+          "unit": "us",
+          "direction": "lower",
+          "status": "skipped",
+          "requested": 10,
+          "stats": null,
+          "trials": [
+            {
+              "count": 10,
+              "error": {
+                "code": "user_skipped",
+                "source": "probe",
+                "operation": "details removed"
+              }
+            }
+          ]
+        },
+        "llm_cuda_pp512_tps": {
+          "unit": "tokens/s",
+          "direction": "higher",
+          "status": "ok",
+          "requested": 10,
+          "stats": {
+            "median": 30181.85,
+            "p95": 30274.4,
+            "min": 26911.8,
+            "max": 30274.4
+          },
+          "trials": [
+            {
+              "value": 26911.8,
+              "bytes": null
+            },
+            {
+              "value": 30170.1,
+              "bytes": null
+            },
+            {
+              "value": 30193.6,
+              "bytes": null
+            },
+            {
+              "value": 30206.0,
+              "bytes": null
+            },
+            {
+              "value": 30274.4,
+              "bytes": null
+            },
+            {
+              "value": 30243.9,
+              "bytes": null
+            },
+            {
+              "value": 30201.6,
+              "bytes": null
+            },
+            {
+              "value": 30164.0,
+              "bytes": null
+            },
+            {
+              "value": 30120.2,
+              "bytes": null
+            },
+            {
+              "value": 29907.9,
+              "bytes": null
+            }
+          ]
+        },
+        "llm_cuda_tg128_tps": {
+          "unit": "tokens/s",
+          "direction": "higher",
+          "status": "ok",
+          "requested": 10,
+          "stats": {
+            "median": 396.201,
+            "p95": 396.517,
+            "min": 395.61,
+            "max": 396.517
+          },
+          "trials": [
+            {
+              "value": 395.61,
+              "bytes": null
+            },
+            {
+              "value": 396.517,
+              "bytes": null
+            },
+            {
+              "value": 396.509,
+              "bytes": null
+            },
+            {
+              "value": 396.452,
+              "bytes": null
+            },
+            {
+              "value": 396.093,
+              "bytes": null
+            },
+            {
+              "value": 396.048,
+              "bytes": null
+            },
+            {
+              "value": 396.218,
+              "bytes": null
+            },
+            {
+              "value": 396.205,
+              "bytes": null
+            },
+            {
+              "value": 396.197,
+              "bytes": null
+            },
+            {
+              "value": 396.076,
+              "bytes": null
+            }
+          ]
+        },
+        "llm_cuda_load_ms": {
+          "unit": "ms",
+          "direction": "lower",
+          "status": "skipped",
+          "requested": 1,
+          "stats": null,
+          "trials": [
+            {
+              "count": 1,
+              "error": {
+                "code": "llm_failed",
+                "source": "llm",
+                "operation": "details removed"
+              }
+            }
+          ]
+        },
+        "llm_cuda_cuda_model_mib": {
+          "unit": "MiB",
+          "direction": "lower",
+          "status": "skipped",
+          "requested": 1,
+          "stats": null,
+          "trials": [
+            {
+              "count": 1,
+              "error": {
+                "code": "llm_failed",
+                "source": "llm",
+                "operation": "details removed"
+              }
+            }
+          ]
+        },
+        "module_unload_us": {
+          "unit": "us",
+          "direction": "lower",
+          "status": "skipped",
+          "requested": 1,
+          "stats": null,
+          "trials": [
+            {
+              "count": 1,
+              "error": {
+                "code": "user_skipped",
+                "source": "probe",
+                "operation": "details removed"
+              }
+            }
+          ]
+        },
+        "module_load_us": {
+          "unit": "us",
+          "direction": "lower",
+          "status": "skipped",
+          "requested": 1,
+          "stats": null,
+          "trials": [
+            {
+              "count": 1,
+              "error": {
+                "code": "user_skipped",
+                "source": "probe",
+                "operation": "details removed"
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "schema": 1,
+      "driver": {
+        "device_name": "NVIDIA GeForce RTX 5070 Ti",
+        "distro": "Nobara Linux",
+        "kernel": "7.0.5-200.redacted.fc43.x86_64",
+        "nvrm_version": "580.178.04",
+        "module_version": "0.4.0",
+        "distro_version": "43",
+        "module": "nvidia_rs",
+        "cuda_driver_api": 13000,
+        "compute_capability": [
+          12,
+          0
+        ],
+        "pci_device_id": "10de:2c05",
+        "vram_bytes": 16606101504,
+        "persistence_mode": "disabled",
+        "gpu_state": "initialized",
+        "nvidia_persistenced": false,
+        "architecture": "blackwell"
+      },
+      "tool": {
+        "version": "3",
+        "git_commit": "f4c393cdcdddebc3d619c0ab22ae19a3ce640b38",
+        "date": "20261226"
+      },
+      "settings": {
+        "repetitions": 10,
+        "timeout_s": 120,
+        "quick": false,
+        "offline": true,
+        "module_cycle": false,
+        "llm": true,
+        "allow_source_build": false,
+        "llm_timeout_s": 3600,
+        "llm_backend": "cuda",
+        "only": [
+          "llm"
+        ],
+        "skip": []
+      },
+      "passed": true,
+      "interrupted": false,
+      "stop": null,
+      "worker_errors": [
+        {
+          "code": "llm_failed",
+          "source": "llm",
+          "operation": "details removed",
+          "case": "llm_cuda"
+        }
+      ],
+      "tests": {
+        "cold": {
+          "status": "SKIP",
+          "seconds": 0.0
+        },
+        "context": {
+          "status": "SKIP",
+          "seconds": 0.0
+        },
+        "multi_context": {
+          "status": "SKIP",
+          "seconds": 0.0
+        },
+        "vram_64_mib": {
+          "status": "SKIP",
+          "seconds": 0.0
+        },
+        "vram_1024_mib": {
+          "status": "SKIP",
+          "seconds": 0.0
+        },
+        "vram_3072_mib": {
+          "status": "SKIP",
+          "seconds": 0.0
+        },
+        "after_free": {
+          "status": "SKIP",
+          "seconds": 0.0
+        },
+        "idle_alloc": {
+          "status": "SKIP",
+          "seconds": 0.0
+        },
+        "contended_alloc": {
+          "status": "SKIP",
+          "seconds": 0.0
+        },
+        "pinned": {
+          "status": "SKIP",
+          "seconds": 0.0
+        },
+        "pageable": {
+          "status": "SKIP",
+          "seconds": 0.0
+        },
+        "d2d": {
+          "status": "SKIP",
+          "seconds": 0.0
+        },
+        "register": {
+          "status": "SKIP",
+          "seconds": 0.0
+        },
+        "mapped_host": {
+          "status": "SKIP",
+          "seconds": 0.0
+        },
+        "bar1": {
+          "status": "SKIP",
+          "seconds": 0.0
+        },
+        "managed": {
+          "status": "SKIP",
+          "seconds": 0.0
+        },
+        "event": {
+          "status": "SKIP",
+          "seconds": 0.0
+        },
+        "launch": {
+          "status": "SKIP",
+          "seconds": 0.0
+        },
+        "smi": {
+          "status": "SKIP",
+          "seconds": 0.0
+        },
+        "vulkan": {
+          "status": "SKIP",
+          "seconds": 0.0
+        },
+        "llm_cuda": {
+          "status": "PARTIAL",
+          "seconds": 6.06
+        },
+        "module": {
+          "status": "SKIP",
+          "seconds": 0.0
+        }
+      },
+      "llm": {
+        "cuda": {
+          "output_sha256": null,
+          "compute_capability": [
+            12,
+            0
+          ],
+          "model": {
+            "sha256": "6a1a2eb6d15622bf3c96857206351ba97e1af16c30d7a74ee38970e434e9407e",
+            "size": 1117320736,
+            "verified": true
+          },
+          "artifacts": {
+            "cuda": {
+              "sha256": "4608f69e25a100abf69f96a44d44cbf5adb0fc35ff8af2608d1a48ca75211772",
+              "size": 241569408,
+              "verified": true
+            },
+            "cudart": {
+              "sha256": "31cce14f8f3aa2f7dc7132718cb456acb3845d3e9771482847c13b0c452c5590",
+              "size": 594379494,
+              "verified": true
+            },
+            "model": {
+              "sha256": "6a1a2eb6d15622bf3c96857206351ba97e1af16c30d7a74ee38970e434e9407e",
+              "size": 1117320736,
+              "verified": true
+            }
+          },
+          "runtime": {
+            "tag": "b13304",
+            "origin": "release",
+            "version": "1"
+          },
+          "page_cache_warmup_done": true,
+          "page_cache_warmup_s": 0.05243824799981667
+        }
+      },
+      "metrics": {
+        "init_us": {
+          "unit": "us",
+          "direction": "lower",
+          "status": "skipped",
+          "requested": 10,
+          "stats": null,
+          "trials": [
+            {
+              "count": 10,
+              "error": {
+                "code": "user_skipped",
+                "source": "probe",
+                "operation": "details removed"
+              }
+            }
+          ]
+        },
+        "init_first_context_us": {
+          "unit": "us",
+          "direction": "lower",
+          "status": "skipped",
+          "requested": 10,
+          "stats": null,
+          "trials": [
+            {
+              "count": 10,
+              "error": {
+                "code": "user_skipped",
+                "source": "probe",
+                "operation": "details removed"
+              }
+            }
+          ]
+        },
+        "warm_context_create_us": {
+          "unit": "us",
+          "direction": "lower",
+          "status": "skipped",
+          "requested": 10,
+          "stats": null,
+          "trials": [
+            {
+              "count": 10,
+              "error": {
+                "code": "user_skipped",
+                "source": "probe",
+                "operation": "details removed"
+              }
+            }
+          ]
+        },
+        "warm_context_destroy_us": {
+          "unit": "us",
+          "direction": "lower",
+          "status": "skipped",
+          "requested": 10,
+          "stats": null,
+          "trials": [
+            {
+              "count": 10,
+              "error": {
+                "code": "user_skipped",
+                "source": "probe",
+                "operation": "details removed"
+              }
+            }
+          ]
+        },
+        "warm_context_cycle_us": {
+          "unit": "us",
+          "direction": "lower",
+          "status": "skipped",
+          "requested": 10,
+          "stats": null,
+          "trials": [
+            {
+              "count": 10,
+              "error": {
+                "code": "user_skipped",
+                "source": "probe",
+                "operation": "details removed"
+              }
+            }
+          ]
+        },
+        "context_2_create_us": {
+          "unit": "us",
+          "direction": "lower",
+          "status": "skipped",
+          "requested": 10,
+          "stats": null,
+          "trials": [
+            {
+              "count": 10,
+              "error": {
+                "code": "user_skipped",
+                "source": "probe",
+                "operation": "details removed"
+              }
+            }
+          ]
+        },
+        "context_3_create_us": {
+          "unit": "us",
+          "direction": "lower",
+          "status": "skipped",
+          "requested": 10,
+          "stats": null,
+          "trials": [
+            {
+              "count": 10,
+              "error": {
+                "code": "user_skipped",
+                "source": "probe",
+                "operation": "details removed"
+              }
+            }
+          ]
+        },
+        "vram_64_mib_alloc_us": {
+          "unit": "us",
+          "direction": "lower",
+          "status": "skipped",
+          "requested": 10,
+          "stats": null,
+          "trials": [
+            {
+              "count": 10,
+              "error": {
+                "code": "user_skipped",
+                "source": "probe",
+                "operation": "details removed"
+              }
+            }
+          ]
+        },
+        "vram_64_mib_first_touch_us": {
+          "unit": "us",
+          "direction": "lower",
+          "status": "skipped",
+          "requested": 10,
+          "stats": null,
+          "trials": [
+            {
+              "count": 10,
+              "error": {
+                "code": "user_skipped",
+                "source": "probe",
+                "operation": "details removed"
+              }
+            }
+          ]
+        },
+        "vram_64_mib_alloc_and_touch_us": {
+          "unit": "us",
+          "direction": "lower",
+          "status": "skipped",
+          "requested": 10,
+          "stats": null,
+          "trials": [
+            {
+              "count": 10,
+              "error": {
+                "code": "user_skipped",
+                "source": "probe",
+                "operation": "details removed"
+              }
+            }
+          ]
+        },
+        "vram_64_mib_free_us": {
+          "unit": "us",
+          "direction": "lower",
+          "status": "skipped",
+          "requested": 10,
+          "stats": null,
+          "trials": [
+            {
+              "count": 10,
+              "error": {
+                "code": "user_skipped",
+                "source": "probe",
+                "operation": "details removed"
+              }
+            }
+          ]
+        },
+        "vram_1024_mib_alloc_us": {
+          "unit": "us",
+          "direction": "lower",
+          "status": "skipped",
+          "requested": 10,
+          "stats": null,
+          "trials": [
+            {
+              "count": 10,
+              "error": {
+                "code": "user_skipped",
+                "source": "probe",
+                "operation": "details removed"
+              }
+            }
+          ]
+        },
+        "vram_1024_mib_first_touch_us": {
+          "unit": "us",
+          "direction": "lower",
+          "status": "skipped",
+          "requested": 10,
+          "stats": null,
+          "trials": [
+            {
+              "count": 10,
+              "error": {
+                "code": "user_skipped",
+                "source": "probe",
+                "operation": "details removed"
+              }
+            }
+          ]
+        },
+        "vram_1024_mib_alloc_and_touch_us": {
+          "unit": "us",
+          "direction": "lower",
+          "status": "skipped",
+          "requested": 10,
+          "stats": null,
+          "trials": [
+            {
+              "count": 10,
+              "error": {
+                "code": "user_skipped",
+                "source": "probe",
+                "operation": "details removed"
+              }
+            }
+          ]
+        },
+        "vram_1024_mib_free_us": {
+          "unit": "us",
+          "direction": "lower",
+          "status": "skipped",
+          "requested": 10,
+          "stats": null,
+          "trials": [
+            {
+              "count": 10,
+              "error": {
+                "code": "user_skipped",
+                "source": "probe",
+                "operation": "details removed"
+              }
+            }
+          ]
+        },
+        "vram_3072_mib_alloc_us": {
+          "unit": "us",
+          "direction": "lower",
+          "status": "skipped",
+          "requested": 10,
+          "stats": null,
+          "trials": [
+            {
+              "count": 10,
+              "error": {
+                "code": "user_skipped",
+                "source": "probe",
+                "operation": "details removed"
+              }
+            }
+          ]
+        },
+        "vram_3072_mib_first_touch_us": {
+          "unit": "us",
+          "direction": "lower",
+          "status": "skipped",
+          "requested": 10,
+          "stats": null,
+          "trials": [
+            {
+              "count": 10,
+              "error": {
+                "code": "user_skipped",
+                "source": "probe",
+                "operation": "details removed"
+              }
+            }
+          ]
+        },
+        "vram_3072_mib_alloc_and_touch_us": {
+          "unit": "us",
+          "direction": "lower",
+          "status": "skipped",
+          "requested": 10,
+          "stats": null,
+          "trials": [
+            {
+              "count": 10,
+              "error": {
+                "code": "user_skipped",
+                "source": "probe",
+                "operation": "details removed"
+              }
+            }
+          ]
+        },
+        "vram_3072_mib_free_us": {
+          "unit": "us",
+          "direction": "lower",
+          "status": "skipped",
+          "requested": 10,
+          "stats": null,
+          "trials": [
+            {
+              "count": 10,
+              "error": {
+                "code": "user_skipped",
+                "source": "probe",
+                "operation": "details removed"
+              }
+            }
+          ]
+        },
+        "context_after_free_us": {
+          "unit": "us",
+          "direction": "lower",
+          "status": "skipped",
+          "requested": 10,
+          "stats": null,
+          "trials": [
+            {
+              "count": 10,
+              "error": {
+                "code": "user_skipped",
+                "source": "probe",
+                "operation": "details removed"
+              }
+            }
+          ]
+        },
+        "small_alloc_idle_us": {
+          "unit": "us",
+          "direction": "lower",
+          "status": "skipped",
+          "requested": 10,
+          "stats": null,
+          "trials": [
+            {
+              "count": 10,
+              "error": {
+                "code": "user_skipped",
+                "source": "probe",
+                "operation": "details removed"
+              }
+            }
+          ]
+        },
+        "small_alloc_contended_us": {
+          "unit": "us",
+          "direction": "lower",
+          "status": "skipped",
+          "requested": 10,
+          "stats": null,
+          "trials": [
+            {
+              "count": 10,
+              "error": {
+                "code": "user_skipped",
+                "source": "probe",
+                "operation": "details removed"
+              }
+            }
+          ]
+        },
+        "pinned_h2d_gbps": {
+          "unit": "GB/s",
+          "direction": "higher",
+          "status": "skipped",
+          "requested": 10,
+          "stats": null,
+          "trials": [
+            {
+              "count": 10,
+              "error": {
+                "code": "user_skipped",
+                "source": "probe",
+                "operation": "details removed"
+              }
+            }
+          ]
+        },
+        "pinned_d2h_gbps": {
+          "unit": "GB/s",
+          "direction": "higher",
+          "status": "skipped",
+          "requested": 10,
+          "stats": null,
+          "trials": [
+            {
+              "count": 10,
+              "error": {
+                "code": "user_skipped",
+                "source": "probe",
+                "operation": "details removed"
+              }
+            }
+          ]
+        },
+        "pageable_h2d_gbps": {
+          "unit": "GB/s",
+          "direction": "higher",
+          "status": "skipped",
+          "requested": 10,
+          "stats": null,
+          "trials": [
+            {
+              "count": 10,
+              "error": {
+                "code": "user_skipped",
+                "source": "probe",
+                "operation": "details removed"
+              }
+            }
+          ]
+        },
+        "pageable_d2h_gbps": {
+          "unit": "GB/s",
+          "direction": "higher",
+          "status": "skipped",
+          "requested": 10,
+          "stats": null,
+          "trials": [
+            {
+              "count": 10,
+              "error": {
+                "code": "user_skipped",
+                "source": "probe",
+                "operation": "details removed"
+              }
+            }
+          ]
+        },
+        "d2d_gbps": {
+          "unit": "GB/s",
+          "direction": "higher",
+          "status": "skipped",
+          "requested": 10,
+          "stats": null,
+          "trials": [
+            {
+              "count": 10,
+              "error": {
+                "code": "user_skipped",
+                "source": "probe",
+                "operation": "details removed"
+              }
+            }
+          ]
+        },
+        "host_register_us": {
+          "unit": "us",
+          "direction": "lower",
+          "status": "skipped",
+          "requested": 10,
+          "stats": null,
+          "trials": [
+            {
+              "count": 10,
+              "error": {
+                "code": "user_skipped",
+                "source": "probe",
+                "operation": "details removed"
+              }
+            }
+          ]
+        },
+        "mapped_host_get_pointer_us": {
+          "unit": "us",
+          "direction": "lower",
+          "status": "skipped",
+          "requested": 10,
+          "stats": null,
+          "trials": [
+            {
+              "count": 10,
+              "error": {
+                "code": "user_skipped",
+                "source": "probe",
+                "operation": "details removed"
+              }
+            }
+          ]
+        },
+        "mapped_host_gpu_read_gbps": {
+          "unit": "GB/s",
+          "direction": "higher",
+          "status": "skipped",
+          "requested": 10,
+          "stats": null,
+          "trials": [
+            {
+              "count": 10,
+              "error": {
+                "code": "user_skipped",
+                "source": "probe",
+                "operation": "details removed"
+              }
+            }
+          ]
+        },
+        "mapped_host_gpu_write_gbps": {
+          "unit": "GB/s",
+          "direction": "higher",
+          "status": "skipped",
+          "requested": 10,
+          "stats": null,
+          "trials": [
+            {
+              "count": 10,
+              "error": {
+                "code": "user_skipped",
+                "source": "probe",
+                "operation": "details removed"
+              }
+            }
+          ]
+        },
+        "bar1_cpu_read_gbps": {
+          "unit": "GB/s",
+          "direction": "higher",
+          "status": "skipped",
+          "requested": 10,
+          "stats": null,
+          "trials": [
+            {
+              "count": 10,
+              "error": {
+                "code": "user_skipped",
+                "source": "probe",
+                "operation": "details removed"
+              }
+            }
+          ]
+        },
+        "bar1_cpu_write_gbps": {
+          "unit": "GB/s",
+          "direction": "higher",
+          "status": "skipped",
+          "requested": 10,
+          "stats": null,
+          "trials": [
+            {
+              "count": 10,
+              "error": {
+                "code": "user_skipped",
+                "source": "probe",
+                "operation": "details removed"
+              }
+            }
+          ]
+        },
+        "managed_gpu_first_touch_pages_per_s": {
+          "unit": "pages/s",
+          "direction": "higher",
+          "status": "skipped",
+          "requested": 10,
+          "stats": null,
+          "trials": [
+            {
+              "count": 10,
+              "error": {
+                "code": "user_skipped",
+                "source": "probe",
+                "operation": "details removed"
+              }
+            }
+          ]
+        },
+        "managed_cpu_readback_us": {
+          "unit": "us",
+          "direction": "lower",
+          "status": "skipped",
+          "requested": 10,
+          "stats": null,
+          "trials": [
+            {
+              "count": 10,
+              "error": {
+                "code": "user_skipped",
+                "source": "probe",
+                "operation": "details removed"
+              }
+            }
+          ]
+        },
+        "empty_stream_event_sync_us": {
+          "unit": "us",
+          "direction": "lower",
+          "status": "skipped",
+          "requested": 10,
+          "stats": null,
+          "trials": [
+            {
+              "count": 10,
+              "error": {
+                "code": "user_skipped",
+                "source": "probe",
+                "operation": "details removed"
+              }
+            }
+          ]
+        },
+        "empty_kernel_submit_us": {
+          "unit": "us",
+          "direction": "lower",
+          "status": "skipped",
+          "requested": 10,
+          "stats": null,
+          "trials": [
+            {
+              "count": 10,
+              "error": {
+                "code": "user_skipped",
+                "source": "probe",
+                "operation": "details removed"
+              }
+            }
+          ]
+        },
+        "empty_kernel_launch_and_sync_us": {
+          "unit": "us",
+          "direction": "lower",
+          "status": "skipped",
+          "requested": 10,
+          "stats": null,
+          "trials": [
+            {
+              "count": 10,
+              "error": {
+                "code": "user_skipped",
+                "source": "probe",
+                "operation": "details removed"
+              }
+            }
+          ]
+        },
+        "smi_wall_us": {
+          "unit": "us",
+          "direction": "lower",
+          "status": "skipped",
+          "requested": 10,
+          "stats": null,
+          "trials": [
+            {
+              "count": 10,
+              "error": {
+                "code": "user_skipped",
+                "source": "probe",
+                "operation": "details removed"
+              }
+            }
+          ]
+        },
+        "vulkan_wall_us": {
+          "unit": "us",
+          "direction": "lower",
+          "status": "skipped",
+          "requested": 10,
+          "stats": null,
+          "trials": [
+            {
+              "count": 10,
+              "error": {
+                "code": "user_skipped",
+                "source": "probe",
+                "operation": "details removed"
+              }
+            }
+          ]
+        },
+        "llm_cuda_pp512_tps": {
+          "unit": "tokens/s",
+          "direction": "higher",
+          "status": "ok",
+          "requested": 10,
+          "stats": {
+            "median": 30181.45,
+            "p95": 30276.4,
+            "min": 26910.6,
+            "max": 30276.4
+          },
+          "trials": [
+            {
+              "value": 26910.6,
+              "bytes": null
+            },
+            {
+              "value": 30194.5,
+              "bytes": null
+            },
+            {
+              "value": 30238.3,
+              "bytes": null
+            },
+            {
+              "value": 30100.9,
+              "bytes": null
+            },
+            {
+              "value": 30136.5,
+              "bytes": null
+            },
+            {
+              "value": 30073.8,
+              "bytes": null
+            },
+            {
+              "value": 30171.9,
+              "bytes": null
+            },
+            {
+              "value": 30191.0,
+              "bytes": null
+            },
+            {
+              "value": 30223.3,
+              "bytes": null
+            },
+            {
+              "value": 30276.4,
+              "bytes": null
+            }
+          ]
+        },
+        "llm_cuda_tg128_tps": {
+          "unit": "tokens/s",
+          "direction": "higher",
+          "status": "ok",
+          "requested": 10,
+          "stats": {
+            "median": 396.23,
+            "p95": 396.338,
+            "min": 395.064,
+            "max": 396.338
+          },
+          "trials": [
+            {
+              "value": 395.064,
+              "bytes": null
+            },
+            {
+              "value": 396.212,
+              "bytes": null
+            },
+            {
+              "value": 396.211,
+              "bytes": null
+            },
+            {
+              "value": 396.29,
+              "bytes": null
+            },
+            {
+              "value": 396.338,
+              "bytes": null
+            },
+            {
+              "value": 396.089,
+              "bytes": null
+            },
+            {
+              "value": 396.293,
+              "bytes": null
+            },
+            {
+              "value": 396.281,
+              "bytes": null
+            },
+            {
+              "value": 396.248,
+              "bytes": null
+            },
+            {
+              "value": 396.202,
+              "bytes": null
+            }
+          ]
+        },
+        "llm_cuda_load_ms": {
+          "unit": "ms",
+          "direction": "lower",
+          "status": "skipped",
+          "requested": 1,
+          "stats": null,
+          "trials": [
+            {
+              "count": 1,
+              "error": {
+                "code": "llm_failed",
+                "source": "llm",
+                "operation": "details removed"
+              }
+            }
+          ]
+        },
+        "llm_cuda_cuda_model_mib": {
+          "unit": "MiB",
+          "direction": "lower",
+          "status": "skipped",
+          "requested": 1,
+          "stats": null,
+          "trials": [
+            {
+              "count": 1,
+              "error": {
+                "code": "llm_failed",
+                "source": "llm",
+                "operation": "details removed"
+              }
+            }
+          ]
+        },
+        "module_unload_us": {
+          "unit": "us",
+          "direction": "lower",
+          "status": "skipped",
+          "requested": 1,
+          "stats": null,
+          "trials": [
+            {
+              "count": 1,
+              "error": {
+                "code": "user_skipped",
+                "source": "probe",
+                "operation": "details removed"
+              }
+            }
+          ]
+        },
+        "module_load_us": {
+          "unit": "us",
+          "direction": "lower",
+          "status": "skipped",
+          "requested": 1,
+          "stats": null,
+          "trials": [
+            {
+              "count": 1,
+              "error": {
+                "code": "user_skipped",
+                "source": "probe",
+                "operation": "details removed"
+              }
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "min_effect_pct": 5,
+  "comparison": {
+    "hardware_mismatch": false,
+    "llm_mismatches": []
+  }
+}

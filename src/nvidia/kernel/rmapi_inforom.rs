@@ -125,6 +125,8 @@ fn copy_gp100_inforom(
         obd,
         obd_valid,
         een_valid,
+        een_on,
+        checksums_ok,
         versions,
         version_count,
     } = source;
@@ -144,6 +146,8 @@ fn copy_gp100_inforom(
     }
     destination.obd_valid = core::hint::black_box(*obd_valid);
     destination.een_valid = core::hint::black_box(*een_valid);
+    destination.een_on = *een_on;
+    destination.checksums_ok = *checksums_ok;
     index = 0;
     while index < MAX_OBJECTS {
         let ObjectVersion {
@@ -162,13 +166,12 @@ fn copy_gp100_inforom(
 }
 
 /// Releases an InfoROM slot whose publication is no longer reachable from GPU facts.
-/// Removal calls this only after the worker has stopped and GPU facts were removed under the
-/// node lock. An activation whose Tesla P40 clock read failed calls it for this registration's
-/// slot when that slot holds no InfoROM record, and one whose GV100 InfoROM read failed after it
-/// dropped the reference. Runs under the node lock.
+/// Removal calls this under the node lock after facts are removed, so no reader can borrow the
+/// slot and any activation writer rechecking facts after private staging exits without writing it.
+/// Failed P40 clock or GV100 InfoROM activations also release an unpopulated/unreferenced slot.
 ///
 /// # Safety
-/// The caller holds the node lock and has unpublished facts and joined the worker if retiring.
+/// Caller holds the node lock and has unpublished the GPU's facts or dropped its references.
 #[cfg(not(nv_rs_edu_guest))]
 pub(super) unsafe fn gp100_inforom_release_slot(gpu_id: u32, slot: usize) {
     // SAFETY: callers hold the node lock, which serializes activation and removal updates to
@@ -188,7 +191,7 @@ pub(super) unsafe fn gp100_inforom_release_slot(gpu_id: u32, slot: usize) {
     }
 }
 
-/// Reads the Tesla P40 VBIOS clock tables into the slot shared with this registration's
+/// Reads the Tesla P40 and P4 or GV100 VBIOS clock tables into the slot shared with this registration's
 /// InfoROM, and publishes them. After a failed read nothing is published, also when an earlier
 /// activation had published the clocks, and the slot is released unless it holds this card's
 /// InfoROM record.
@@ -197,6 +200,8 @@ pub(super) unsafe fn gp100_inforom_release_slot(gpu_id: u32, slot: usize) {
 /// The caller holds the RM API lock and the RMAPI node lock, and `facts` is the live row of
 /// `gpu_id`.
 #[cfg(not(nv_rs_edu_guest))]
+// Keep the clock-table reader's stack out of the runtime activation frame.
+#[inline(never)]
 pub(super) unsafe fn activate_tesla_clocks(
     facts: &mut nv_rs_core::rmapi::gpu::GpuFacts,
     gpu_id: u32,
@@ -204,7 +209,7 @@ pub(super) unsafe fn activate_tesla_clocks(
     try_rd: impl FnMut(u64) -> Option<u32>,
 ) {
     facts.vbios_tesla_clocks = None;
-    if !facts.is_tesla_p40() {
+    if !facts.has_tesla_clocks() && !facts.is_gv100() {
         return;
     }
     let Some(function) = function else {
@@ -264,8 +269,9 @@ pub(super) unsafe fn activate_gp100_inforom(
         let cached_slot = if let Some(slot) = unsafe { gp100_inforom_owned_slot(gpu_id, function) }
         {
             // SAFETY: the node lock protects slot bytes from publication and retirement.
-            let slot_found = unsafe { (&*ptr::addr_of!(GP100_INFOROM))[slot].found };
-            slot_found.then_some(slot)
+            let ir = unsafe { &(*ptr::addr_of!(GP100_INFOROM))[slot] };
+            // After a failed read of `EEN` the InfoROM is read again, but only `EEN` is taken from it.
+            (ir.found && ir.een_on.is_some()).then_some(slot)
         } else {
             None
         };
@@ -319,30 +325,34 @@ pub(super) unsafe fn activate_gp100_inforom(
     let Some(slot) = (unsafe { gp100_inforom_slot(gpu_id, function) }) else {
         return false;
     };
+    facts.gp100_inforom = None;
     // SAFETY: `slot` is now owned by `gpu_id` and the node lock excludes readers during copy.
     let ir = unsafe { &mut (*ptr::addr_of_mut!(GP100_INFOROM))[slot] };
     if !ir.found {
         copy_gp100_inforom(ir, private);
+    } else if ir.een_on.is_none() {
+        (ir.een_valid, ir.een_on) = (private.een_valid, private.een_on);
+        ir.checksums_ok = private.checksums_ok;
     }
     facts.gp100_inforom = Some(&*ir);
     true
 }
 
-/// Retires a removed GPU's InfoROM slot after the runtime worker has joined.
+/// Retires a removed GPU's InfoROM slot after its GPU facts have been unpublished.
+///
+/// Unlike `LIVE_CLOCK_STATE_*` (updated lock-free by workers and therefore released only after
+/// the final owner join in `nv_rs_rmapi_gpu_release_power_slot`), InfoROM readers and writers
+/// check `node.gpus` under the node lock (`activate_gp100_inforom` stages into private scratch
+/// first), so once facts are gone a worker on a missing-minor PCI path cannot reach this slot.
 ///
 /// # Safety
-/// The caller must hold the RM API node lock, have removed the GPU facts, and stopped/joined
-/// the device's runtime worker before calling this function.
+/// Caller holds the RM API node lock and has removed the GPU's facts from the node.
 #[cfg(not(nv_rs_edu_guest))]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_rmapi_gpu_inforom_remove(gpu_id: u32, function: u8) {
-    if gpu_id == 0 {
-        return;
-    }
     // SAFETY: caller holds the node lock, so owner and function tables remain stable.
     if let Some(slot) = unsafe { gp100_inforom_owned_slot(gpu_id, function) } {
-        // SAFETY: facts were unpublished and the runtime worker joined before this entrypoint;
-        // the node lock excludes every control reader while the slot is cleared.
+        // SAFETY: facts were removed under the node lock, excluding readers and activation writers.
         unsafe { gp100_inforom_release_slot(gpu_id, slot) };
     }
 }
@@ -650,6 +660,7 @@ mod gp100_inforom_lifetime_tests {
     };
     use core::{cell::Cell, ptr};
     use nv_rs_core::gpu::gp100_inforom::Gp100InfoRom;
+    use nv_rs_core::rmapi::nvml_ctrl::{read_prom_vbios_tesla_clocks, VbiosTeslaClocks};
 
     std::thread_local! {
         static OBSERVE_NODE: core::cell::Cell<(*mut super::Node, u32)> = const { core::cell::Cell::new((core::ptr::null_mut(), 0)) };
@@ -1217,6 +1228,10 @@ mod gp100_inforom_lifetime_tests {
             le32(&mut rom, 0x208, Self::CLOCKS);
             le32(&mut rom, Self::PERF_TOKEN, Self::PSTATES);
             le32(&mut rom, Self::PERF_TOKEN + 0x38, Self::VPSTATES);
+            // The voltage rail table: one rail.
+            le32(&mut rom, Self::PERF_TOKEN + 0x68, 0xb00);
+            // hygiene-allow: test fixture
+            rom[0xb00..0xb05].copy_from_slice(&[0x10, 5, 11, 1, 0]);
 
             rom[Self::CLOCKS..Self::CLOCKS + 7].copy_from_slice(&[0x10, 7, 9, 9, 2, 0xe8, 3]);
             for (i, usage) in [1u8, 2, 1, 2, 2, 0, 0, 1, 2].into_iter().enumerate() {
@@ -1266,6 +1281,36 @@ mod gp100_inforom_lifetime_tests {
         }
     }
 
+    /// The P40 ignores a graphics delta for P0. Its captured Tesla tables require an unused OC table.
+    #[test]
+    fn p40_graphics_delta_keeps_the_tesla_clock_fallback() {
+        for delta_khz in [-26_000i32, 0, 26_000] {
+            let mut rom = P40_ROM.prom();
+            // The image header and its PCIR, with the device id of a Tesla P40.
+            rom[..2].copy_from_slice(&[0x55, 0xaa]);
+            rom[0x18] = 0x40;
+            rom[0x40..0x44].copy_from_slice(b"PCIR");
+            rom[0x46..0x48].copy_from_slice(&0x1b38u16.to_le_bytes());
+            // Limits of the GPC2CLK domain, and BIT 'P'+0x98 with one delta for it.
+            let gpc = TeslaRom::CLOCKS + 7;
+            rom[gpc + 3..gpc + 5].copy_from_slice(&(-400i16).to_le_bytes());
+            rom[gpc + 5..gpc + 7].copy_from_slice(&2400i16.to_le_bytes());
+            let oc = 0x900;
+            rom[TeslaRom::PERF_TOKEN + 0x98..TeslaRom::PERF_TOKEN + 0x9a]
+                .copy_from_slice(&(oc as u16).to_le_bytes());
+            rom[oc..oc + 7].copy_from_slice(&[0x10, 6, 5, 1, 5, 0, 1]);
+            rom[oc + 7..oc + 11].copy_from_slice(&delta_khz.to_le_bytes());
+            let mut read = p40_reading(&rom);
+            let overlay = nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_factory_oc(|addr| {
+                read(addr).expect("P40 fixture read")
+            });
+            assert!(overlay.is_none(), "{delta_khz}");
+            let mut tables = VbiosTeslaClocks::EMPTY;
+            read_prom_vbios_tesla_clocks(p40_reading(&rom), &mut tables);
+            assert_eq!(tables.read, delta_khz == 0, "{delta_khz}");
+        }
+    }
+
     #[test]
     fn failed_tesla_clock_read_leaves_no_owner() {
         let _pool = lock_test_engine_pool();
@@ -1275,7 +1320,7 @@ mod gp100_inforom_lifetime_tests {
         unsafe {
             let _node_guard = RmapiNodeLockGuard::acquire();
             let facts = (*test_node.node).gpus.facts_mut(gpu_id).unwrap();
-            assert!(facts.is_tesla_p40());
+            assert!(facts.has_tesla_clocks());
             activate_tesla_clocks(facts, gpu_id, Some(0), |_| None);
             assert!(facts.vbios_tesla_clocks.is_none());
             assert!(!(&*ptr::addr_of!(GP100_INFOROM_OWNER)).contains(&gpu_id));

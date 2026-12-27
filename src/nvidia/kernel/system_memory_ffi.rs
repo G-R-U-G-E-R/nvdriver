@@ -67,6 +67,8 @@ unsafe extern "C" {
 /// potentially uninitialized padding. Caller forgets the source afterwards.
 /// An explicit foreign symbol avoids unsupported compiler memcpy GOT lowering.
 unsafe fn transfer_owner(destination: *mut Owner, source: &Owner) {
+    // SAFETY: Caller provides valid, aligned, writable `destination` storage for `Owner`
+    // disjoint from `source` and forgets `source` after copying `size_of::<Owner>()` bytes.
     unsafe {
         nv_rs_copy_owned(
             destination.cast(),
@@ -105,6 +107,9 @@ pub unsafe extern "C" fn nv_rs_sysmem_prepare(
     storage: *mut Owner,
     initialized: *mut u32,
 ) -> i32 {
+    // SAFETY: Caller upholds this FFI entry's `# Safety` contract; pointer non-nullness and
+    // alignment for `config`, `storage`, and `initialized` are validated below before access,
+    // and `mem::forget(preparation)` completes ownership transfer into `storage`.
     unsafe {
         if !valid(config) || !valid(storage) || !valid(initialized) {
             return -22;
@@ -177,6 +182,9 @@ pub unsafe extern "C" fn nv_rs_sysmem_allocate(
     params: *mut u8,
     params_bytes: usize,
 ) -> u32 {
+    // SAFETY: caller upholds this FFI entry's `# Safety` contract (`owner` is initialized and
+    // serialized, and `request`/`params` are disjoint writable kernel buffers of their stated
+    // lengths once validated non-null and exact-sized below).
     unsafe {
         if !valid(owner)
             || request.is_null()
@@ -193,7 +201,7 @@ pub unsafe extern "C" fn nv_rs_sysmem_allocate(
         };
         let params = slice::from_raw_parts_mut(params, params_bytes);
         let status = (*owner).allocate(&mut decoded, params);
-        request[40..44].copy_from_slice(&status.0.to_le_bytes());
+        nv_rs_core::le::idx::put_u32(request, 40, status.0);
         status.0
     }
 }
@@ -201,6 +209,8 @@ pub unsafe extern "C" fn nv_rs_sysmem_allocate(
 /// Pointers are valid independent kernel allocations; owner initialized/locked.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_sysmem_info(owner: *const Owner, output: *mut Info) -> u32 {
+    // SAFETY: Caller upholds this FFI entry's `# Safety` contract (valid independent kernel
+    // allocations, initialized/locked `owner`); non-nullness and alignment are checked below.
     unsafe {
         if !valid(owner) || !valid(output) {
             return NvStatus::INVALID_ARGUMENT.0;
@@ -234,6 +244,8 @@ pub unsafe extern "C" fn nv_rs_sysmem_pin(
     kind: u32,
     pin: *mut PinStorage,
 ) -> u32 {
+    // SAFETY: Caller upholds this FFI entry's `# Safety` contract (disjoint valid `owner` and
+    // uninitialized `pin` storage); non-nullness and alignment are checked below before access.
     unsafe {
         if !valid(owner) || !valid(pin) {
             return NvStatus::INVALID_ARGUMENT.0;
@@ -263,6 +275,9 @@ pub unsafe extern "C" fn nv_rs_sysmem_pin(
 /// Caller supplies live initialized pin storage and serialized live owner.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_sysmem_unpin(owner: *mut Owner, pin: *mut PinStorage) -> u32 {
+    // SAFETY: Caller upholds this FFI entry's `# Safety` contract (GPU quiescence proven,
+    // initialized `pin`, serialized live `owner`); non-nullness, alignment, and owner match
+    // are checked below before unpinning.
     unsafe {
         if !valid(owner) || !valid(pin) {
             return NvStatus::INVALID_ARGUMENT.0;
@@ -291,6 +306,8 @@ pub unsafe extern "C" fn nv_rs_sysmem_sync(
     offset: u64,
     bytes: u64,
 ) -> u32 {
+    // SAFETY: Caller upholds this FFI entry's `# Safety` contract (live serialized `owner`,
+    // proper CPU/device ownership); non-nullness and alignment are checked below.
     unsafe {
         if !valid(owner) {
             return NvStatus::INVALID_ARGUMENT.0;
@@ -308,6 +325,8 @@ pub unsafe extern "C" fn nv_rs_sysmem_sync(
 /// through the final module reference release and function return.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_sysmem_close(owner: *mut Owner) -> u32 {
+    // SAFETY: Caller upholds this FFI entry's `# Safety` contract (initialized serialized
+    // `owner`, active module context through return); non-nullness and alignment are checked below.
     unsafe {
         if !valid(owner) {
             return NvStatus::INVALID_ARGUMENT.0;

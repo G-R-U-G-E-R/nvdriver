@@ -13,6 +13,8 @@ import sys
 
 from test_bar_resources import function
 
+TOOL_TIMEOUT = 60
+
 
 def main():
     root = Path(__file__).resolve().parents[1]
@@ -36,7 +38,7 @@ def main():
     receipt = {"inputs": {str(p.relative_to(root)): hashlib.sha256(p.read_bytes()).hexdigest()
                           for p in inputs},
                "extracted_sha256": hashlib.sha256(generated.encode()).hexdigest(),
-               "compiler_version": subprocess.check_output([cc, "--version"], text=True),
+               "compiler_version": subprocess.check_output([cc, "--version"], text=True, timeout=TOOL_TIMEOUT),
                "cases": [], "scope": __doc__}
     result = 0
     for enabled in (1, 0):
@@ -44,7 +46,7 @@ def main():
         cmd = [cc, "-std=c11", "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter",
                "-DCONFIG_CRYPTO_HASH=" + str(enabled), "-MMD", "-MF", str(executable) + ".d",
                "-I" + str(out), str(fixture), "-o", str(executable)]
-        build = subprocess.run(cmd, capture_output=True, text=True)
+        build = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=TOOL_TIMEOUT)
         case = {"crypto_hash_reachable": bool(enabled), "build_command": cmd,
                 "build": {"exit_code": build.returncode, "stdout": build.stdout, "stderr": build.stderr}}
         receipt["cases"].append(case)
@@ -54,7 +56,7 @@ def main():
         if result == 0:
             case["binary_sha256"] = hashlib.sha256(executable.read_bytes()).hexdigest()
             case["dependency_sha256"] = hashlib.sha256(Path(str(executable) + ".d").read_bytes()).hexdigest()
-            run = subprocess.run([str(executable)], capture_output=True, text=True)
+            run = subprocess.run([str(executable)], capture_output=True, text=True, check=False, timeout=TOOL_TIMEOUT)
             case["run_command"] = [str(executable)]
             case["run"] = {"exit_code": run.returncode, "stdout": run.stdout, "stderr": run.stderr}
             print(run.stdout, end="")

@@ -52,12 +52,6 @@ const NOTE_ROM_SOURCE: u32 = 0x4449_0005;
 
 const DMA_BUF_BYTES: usize = 0x8000;
 
-fn pmu_cpuctl_is_halted(read: Result<u32, i32>) -> bool {
-    read.is_ok_and(|word| {
-        word != u32::MAX && word >> 20 != 0xbad && word & flcn::CPUCTL_HALTED != 0
-    })
-}
-
 fn finish_gv100_devinit_dma(
     guard: &mut LockedGpuRegisters,
     dma: LinuxDma,
@@ -70,7 +64,7 @@ fn finish_gv100_devinit_dma(
     if !dma_addresses_published {
         return release_gv100_devinit_dma(dma, code_backing, code_map, data_backing, data_map);
     }
-    let halted = pmu_cpuctl_is_halted(guard.read(acr_load::PMU_BASE + flcn::CPUCTL));
+    let halted = guard.read(acr_load::PMU_BASE + flcn::CPUCTL).is_ok_and(flcn::cpuctl_is_halted);
     if !halted {
         let pci = guard.pci_token();
         guard.retain_devinit_dma(dma);
@@ -141,9 +135,7 @@ impl HeapBuf {
         let p = unsafe { nv_rs_clock_store_alloc(len) } as *mut u8;
         let ptr = NonNull::new(p)?;
         let mut buf = Self { ptr, len };
-        for b in buf.as_mut_slice().iter_mut() {
-            *b = core::hint::black_box(0);
-        }
+        nv_rs_core::le::idx::zero(buf.as_mut_slice());
         Some(buf)
     }
     pub(crate) fn as_mut_slice(&mut self) -> &mut [u8] {
@@ -160,8 +152,8 @@ impl Drop for HeapBuf {
     }
 }
 
-struct DevinitIo<'a, R = LockedGpuRegisters> {
-    guard: &'a mut R,
+pub(crate) struct DevinitIo<'a, R = LockedGpuRegisters> {
+    pub(crate) guard: &'a mut R,
 }
 
 impl<R: RegisterIo> RegisterIo for DevinitIo<'_, R> {
@@ -172,6 +164,13 @@ impl<R: RegisterIo> RegisterIo for DevinitIo<'_, R> {
         self.guard
             .write32(offset, value)
             .map_err(|_| NvStatus(0xffff))
+    }
+}
+
+impl<R: RegisterIo> nv_rs_core::gpu::gr_level::FuseDiagnostics for DevinitIo<'_, R> {
+    // stock divergence SD-3368: DevinitIo has no Notes sink; omit stock's `_nv029045rm` JTAG assertion log.
+    fn jtag_asserted(&mut self) -> Result<(), NvStatus> {
+        Ok(())
     }
 }
 
@@ -386,7 +385,7 @@ impl<R: RegisterIo> acr_unload::Services for DevinitIo<'_, R> {
     }
 }
 
-fn gp104_devinit_inputs() -> acr_unload::Inputs {
+pub(crate) fn gp104_devinit_inputs() -> acr_unload::Inputs {
     acr_unload::Inputs {
         acr: acr_unload::AcrBytes::GV100,
         gpu: GpuFlags {
@@ -499,7 +498,7 @@ pub(crate) fn cold_post_if_needed(
             unsafe { nv_rs_bringup_note(pci, NOTE_STATUS, 0x8000_0007) };
             return setup_exit(retrying_unconfirmed);
         };
-        chunk.copy_from_slice(&w.to_le_bytes());
+        nv_rs_core::le::idx::put_u32(chunk, 0, w);
     }
 
     let img = match vbios_devinit::parse_devinit_from_rom(rom_buf.as_slice()) {
@@ -660,6 +659,7 @@ pub(crate) fn cold_post_if_needed(
         word_f60: acr_unload::NO_IMAGE,
         dma_addresses_published: false,
         stop_confirmed: false,
+        descriptor_written: false,
     };
     let ws = unsafe { &mut *(ws_buf.ptr.as_ptr() as *mut Workspace) };
     let mut io = DevinitIo {
@@ -743,6 +743,60 @@ fn stage_devinit_dma(
         return Err(error);
     }
     Ok((backing, mapping))
+}
+
+/// The ROM's PreOS image (app 1) in a DMA context of its own, so that keeping it does not keep
+/// the context of the ACR level.
+pub(crate) struct StagedPreos {
+    dma: LinuxDma,
+    pub(crate) descriptor: [u8; 0x54],
+}
+
+impl StagedPreos {
+    /// Reads the image from the PROM and builds what the launcher wants. The PMU has to be
+    /// stopped: a PROM read halts a running one. Err: an errno, -2 for a ROM without the image.
+    #[inline(never)]
+    pub(crate) fn read(guard: &mut LockedGpuRegisters) -> Result<Self, i32> {
+        let first = guard.read(rom::PROM_BASE)?;
+        let rom = read_prom_image(first, &mut |at| guard.read(at), &mut HeapBuf::alloc)?;
+        let image = vbios_devinit::parse_preos_from_rom(rom.as_slice())
+            .map_err(|_| -22)?
+            .ok_or(-2)?;
+        // Not shared with `gp104_cold_post`: after a failure there the GPU may have to keep the
+        // context (`retain_devinit_dma`); a failure here always frees it.
+        let mut code = HeapBuf::alloc(DMA_BUF_BYTES).ok_or(-12)?;
+        let mut data = HeapBuf::alloc(DMA_BUF_BYTES).ok_or(-12)?;
+        let (code, data) = (code.as_mut_slice(), data.as_mut_slice());
+        let packed = vbios_devinit::pack_devinit_buffers(rom.as_slice(), &image, code, data)
+            .map_err(|_| -22)?;
+        let code = code.get(..packed.code_buf_size as usize).ok_or(-22)?;
+        let data = data.get(..packed.data_buf_size as usize).ok_or(-22)?;
+        // SAFETY: the lease behind `guard` is live, and its register lock is held.
+        let dma = unsafe { LinuxDma::from_owned_pci(guard.pci_token(), 32) };
+        let mut dma = dma.map_err(|error| error.0)?;
+        let staged = stage_devinit_dma(&mut dma, code)
+            .and_then(|code| Ok((code.1.address, stage_devinit_dma(&mut dma, data)?.1.address)));
+        let mut staging = Self { dma, descriptor: [0; 0x54] };
+        match staged {
+            Ok((code, data)) => {
+                staging.descriptor = vbios_devinit::build_preos_desc(&packed, image.entry, code, data);
+                Ok(staging)
+            }
+            Err(error) => {
+                // SAFETY: no address of this context was given to the device.
+                unsafe { staging.release() };
+                Err(error.0)
+            }
+        }
+    }
+
+    /// Frees the buffers. Dropping `self` instead keeps and reports them.
+    /// # Safety
+    /// The PMU never got their addresses, or can no longer use them.
+    pub(crate) unsafe fn release(mut self) {
+        // SAFETY: passed on to the caller; nothing else is in this context.
+        let _ = unsafe { self.dma.force_close() };
+    }
 }
 
 /// Minimal timer `Io` over the locked registers, for the legacy cold-post PTIMER seed only.
@@ -859,7 +913,7 @@ fn run_gp104_devinit(
         &inputs,
         descriptor,
     );
-    let halted = pmu_cpuctl_is_halted(io.guard.read(acr_load::PMU_BASE + flcn::CPUCTL));
+    let halted = io.guard.read(acr_load::PMU_BASE + flcn::CPUCTL).is_ok_and(flcn::cpuctl_is_halted);
     let status = result.as_ref().map_or(0x8000_00ff, |status| status.0);
     unsafe { nv_rs_bringup_note(pci, NOTE_STATUS, status) };
     if !halted {
@@ -1090,6 +1144,37 @@ fn capture_gp104_prom(guard: &mut LockedGpuRegisters) -> Result<CapturedRom, i32
     Ok(rom)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Gp104FramebufferFacts {
+    pub(crate) ram_type: u32,
+    pub(crate) geometry: nv_rs_core::gpu::gp104_framebuffer::Gp104FramebufferGeometry,
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn gp104_framebuffer_facts_with<
+    R: RegisterIo + nv_rs_core::gpu::gr_level::FuseDiagnostics,
+>(
+    rom: &[u8],
+    io: &mut R,
+) -> Result<Gp104FramebufferFacts, i32> {
+    let ram_type = nv_rs_core::gpu::rom_bit::gp104_ram_type(rom, io).map_err(|_| -5)?;
+    let geometry =
+        nv_rs_core::gpu::gp104_framebuffer::Gp104FramebufferGeometry::read(io, ram_type)
+            .map_err(|_| -5)?;
+    Ok(Gp104FramebufferFacts { ram_type, geometry })
+}
+
+/// Reads GP104 VBIOS RAM type and physical framebuffer geometry while the PMU is stopped.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+pub(crate) fn gp104_framebuffer_facts(
+    guard: &mut LockedGpuRegisters,
+) -> Result<Gp104FramebufferFacts, i32> {
+    let prom = capture_gp104_prom(guard)?;
+    let mut io = DevinitIo { guard };
+    gp104_framebuffer_facts_with(prom.as_slice(), &mut io)
+}
+
 /// The discrete GP104 first-open Devinit path verified on Tesla P4.
 #[inline(never)]
 fn gp104_cold_post(
@@ -1130,39 +1215,44 @@ fn gp104_cold_post(
         .as_slice()
         .get(..packed.data_buf_size as usize)
         .ok_or(-22)?;
-    let mut dma = unsafe { LinuxDma::from_owned_pci(pci, 32) }.map_err(|error| error.0)?;
-    let mut code_dma = None;
-    let mut data_dma = None;
-    let result = (|| {
-        code_dma = Some(stage_devinit_dma(&mut dma, code_bytes).map_err(|error| error.0)?);
-        data_dma = Some(stage_devinit_dma(&mut dma, data_bytes).map_err(|error| error.0)?);
-        let descriptor = vbios_devinit::build_pmu_bl_desc(
-            &packed,
-            code_dma.as_ref().ok_or(-5)?.1.address,
-            data_dma.as_ref().ok_or(-5)?.1.address,
-        );
-        run_gp104_devinit(
-            guard,
-            &pack,
-            workspace,
-            scratch.as_mut_slice(),
-            &descriptor,
-            chip,
-        )
-    })();
-    if guard.devinit_progress().get() != DevinitProgress::DmaRetained {
-        for (backing, mapping) in [data_dma, code_dma].into_iter().flatten() {
-            if dma.unmap(&backing, &mapping).is_ok() {
-                let _ = dma.release(&backing);
+    let track_recovery = matches!(chip, PascalDevinitChip::Gp104 | PascalDevinitChip::Gp106);
+    match guard.with_gp104_cold_post_dma(track_recovery, |guard, dma| {
+        let mut code_dma = None;
+        let mut data_dma = None;
+        let result = (|| {
+            code_dma = Some(stage_devinit_dma(dma, code_bytes).map_err(|error| error.0)?);
+            data_dma = Some(stage_devinit_dma(dma, data_bytes).map_err(|error| error.0)?);
+            let descriptor = vbios_devinit::build_pmu_bl_desc(
+                &packed,
+                code_dma.as_ref().ok_or(-5)?.1.address,
+                data_dma.as_ref().ok_or(-5)?.1.address,
+            );
+            run_gp104_devinit(
+                guard,
+                &pack,
+                workspace,
+                scratch.as_mut_slice(),
+                &descriptor,
+                chip,
+            )
+        })();
+        if guard.devinit_progress().get() != DevinitProgress::DmaRetained {
+            for (backing, mapping) in [data_dma, code_dma].into_iter().flatten() {
+                if dma.unmap(&backing, &mapping).is_ok() {
+                    let _ = dma.release(&backing);
+                }
             }
         }
-        if dma.close_in_place().is_ok() {
-            return result;
+        result
+    }) {
+        crate::gpu::ColdPostDmaExit::Completed(result) => result,
+        crate::gpu::ColdPostDmaExit::Precondition(err) => Err(err),
+        crate::gpu::ColdPostDmaExit::Retained => {
+            // SAFETY: `pci` is a live PCI token owned by `guard`; `nv_rs_bringup_note` copies immediate diagnostic words.
+            unsafe { nv_rs_bringup_note(pci, NOTE_STAGE, 0x8000_0003) };
+            Err(-5)
         }
     }
-    guard.retain_devinit_dma(dma);
-    unsafe { nv_rs_bringup_note(pci, NOTE_STAGE, 0x8000_0003) };
-    Err(-5)
 }
 
 #[cfg(test)]
@@ -1912,14 +2002,13 @@ pub(crate) fn gp104_runtime_vram(
     allow_unverified: bool,
     firmware: &Result<LoadedPack, crate::firmware_pack::Error>,
 ) -> Result<Option<u64>, i32> {
-    const TESLA_P4: u16 = 0x1bb3;
     const GTX_1070: u16 = 0x1b81;
     // Quadro P400 (GP107GL): never POSTed by the system BIOS when it is not the boot display.
     const QUADRO_P400: u16 = 0x1cb3;
     if vbios_devinit::is_gtx_1080(device) {
         return Ok(None);
     }
-    let verified_device = matches!(device, TESLA_P4 | GTX_1070 | QUADRO_P400);
+    let verified_device = PascalDevinitChip::is_verified_device(device);
     if !allow_unverified && !verified_device {
         return Ok(None);
     }
@@ -1942,7 +2031,7 @@ pub(crate) fn gp104_runtime_vram(
         return Err(-5);
     }
     if !vbios_devinit::cold_post_admitted(device, chip, allow_unverified) {
-        // #545 reports cold GP102 and GTX 1080 legacy-path failures; #545/#1580 own those boards.
+        // #545 reports cold GTX 1080 legacy-path failures; unverified boards require opt-in.
         return Ok(None);
     }
     if progress == DevinitProgress::DmaRetained {
@@ -1982,6 +2071,10 @@ pub(crate) fn gp104_runtime_vram(
         let prom = capture_gp104_prom(guard)?;
         gp104_cold_post(guard, firmware, &prom, chip)?;
     } else {
+        // The POST marker is already complete: refresh the baseline even when
+        // the earlier cold POST failed in bus completion and this call only
+        // reconciles the bus. Existing recovery records keep their own flag.
+        guard.record_gp104_devinit_posted(true);
         reconcile_gp104_bus(guard)?;
     }
     vbios_devinit::gp104_posted_vram_bytes(guard)
@@ -1996,11 +2089,10 @@ mod tests {
 
     #[test]
     fn pmu_cpuctl_halt_requires_valid_read_and_halted_bit() {
-        assert!(pmu_cpuctl_is_halted(Ok(flcn::CPUCTL_HALTED)));
-        assert!(!pmu_cpuctl_is_halted(Ok(0)));
-        assert!(!pmu_cpuctl_is_halted(Err(-5)));
-        assert!(!pmu_cpuctl_is_halted(Ok(u32::MAX)));
-        assert!(!pmu_cpuctl_is_halted(Ok(0xbad0_0000 | flcn::CPUCTL_HALTED)));
+        assert!(flcn::cpuctl_is_halted(flcn::CPUCTL_HALTED));
+        assert!(!flcn::cpuctl_is_halted(0));
+        assert!(!flcn::cpuctl_is_halted(u32::MAX));
+        assert!(!flcn::cpuctl_is_halted(0xbad0_0000 | flcn::CPUCTL_HALTED));
     }
 
     struct Registers(BTreeMap<u32, u32>);
@@ -2070,6 +2162,53 @@ mod tests {
             flcn::Io::timeout_check(&mut io, &mut deadline, 0),
             Ok(flcn::TIMEOUT)
         );
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn gp104_framebuffer_facts_decodes_p4_and_fails_closed_on_pri_fault() {
+        let mut rom = [0u8; 32];
+        nv_rs_core::le::idx::copy(
+            &mut rom[0x10..0x1b],
+            &[0xff, 0xb8, b'B', b'I', b'T', 0, 0, 0, 12, 6, 0],
+        );
+        rom[0x1b] = rom[0x10..0x1b]
+            .iter()
+            .fold(0u8, |acc, &b| acc.wrapping_add(b))
+            .wrapping_neg();
+        let mut registers = Registers(BTreeMap::from([
+            (0x009a_0590, 0x0000_0004), // GDDR5 FBPA_FBIO_BROADCAST fallback
+            (0x0002_243c, 4),           // max_fbios
+            (0x0013_73a0, 8),           // JTAG_REGISTER
+            (0x0002_1c14, 0),           // disabled_fbios
+            (0x0002_1c00, 0),           // half_fbios
+            (0x0012_0074, 4),           // fbp_count
+            (0x0002_1d38, 0),           // disabled_fbps
+            (0x0002_2438, 4),           // max_fbps
+            (0x0012_006c, 8),           // LTC_COUNT
+            (0x0014_0480, 0x201c_0062), // 2 slices/LTC
+            (0x0014_058c, 0x0002_0080), // 128 KiB * 2 * 8 = 2 MiB L2
+        ]));
+        let mut io = DevinitIo {
+            guard: &mut registers,
+        };
+        assert_eq!(gp104_framebuffer_facts_with(&[], &mut io), Err(-5));
+        let facts = gp104_framebuffer_facts_with(&rom, &mut io).expect("Tesla P4 geometry");
+        assert_eq!(facts.ram_type, 8);
+        assert_eq!(facts.geometry.bus_width_bits, 256);
+        assert_eq!(facts.geometry.fbp_count, 4);
+        assert_eq!(facts.geometry.fbp_mask, 0xf);
+        assert_eq!(facts.geometry.l2_bytes, 2 * 1024 * 1024);
+        assert_eq!(facts.geometry.ltc_count, 8);
+        assert_eq!(facts.geometry.lts_count, 16);
+
+        // JTAG asserted (0x1373a0 bit 3 clear) invokes `DevinitIo::jtag_asserted` and still decodes (SD-3368).
+        io.guard.0.insert(0x0013_73a0, 0);
+        assert_eq!(gp104_framebuffer_facts_with(&rom, &mut io), Ok(facts));
+
+        // PRI fault on a geometry register fails closed with -5.
+        io.guard.0.insert(0x0012_006c, 0xbad0_1234);
+        assert_eq!(gp104_framebuffer_facts_with(&rom, &mut io), Err(-5));
     }
 }
 

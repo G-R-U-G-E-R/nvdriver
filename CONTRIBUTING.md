@@ -10,6 +10,36 @@ Thank you for contributing to `nvdriver` (`nvidia_rs.ko`)! This guide outlines o
 4. **Keep C Minimal & Stateless:** New tables, refcounting, and lifecycle state machines belong in `#![no_std]` Rust (`src/nvidia/src/` and `src/nvidia/kernel/`). Keep C in `kernel-open/` limited to thin Linux kernel header wrappers (see #142).
 5. **Keep Evidence Categories Separate:** In commit messages, PR descriptions, and comments, distinguish static analysis/emulation (`[A]`/`[D]`/`[E]`), observed stock behavior (`[T]`/`[O]`), software QEMU EDU guest tests, and live physical silicon runs. Never claim physical-silicon verification that was not actually run.
 
+## Future-generation GPU architecture
+
+Start with [hardware onboarding](docs/COMPOSABLE_HARDWARE_ONBOARDING.md),
+the [integration plan](docs/GENERATION_INTEGRATION_PLAN.md) and the
+[generated contributor map](docs/GENERATION_CONTRIBUTOR_MAP.md).
+
+Extend shared selectors and versioned capability contracts instead of copying
+a generation's entire implementation. Identify the exact device, firmware and
+resource dependencies; implement only the verified deltas. Record unknowns
+explicitly, preserve older-device regressions and do not enable a new device
+without the [qualification evidence](docs/COMPOSABLE_HARDWARE_QUALIFICATION.md).
+
+When changing a mapped source, review its linked guidance. Check the map;
+regenerate it only when the domain definitions or guidance change:
+
+```sh
+python3 tools/generate_generation_guide.py
+python3 tools/generate_generation_guide.py --check
+```
+
+The structural check detects missing or unmapped paths within the declared
+composable-hardware namespaces, not changes to file contents or stale explanations. The PR author
+must describe the architectural impact and update the human-authored guides
+where behavior or onboarding changes; otherwise explain why no guide change
+is required. Maintainers should route review to the relevant domain role in
+the map; these roles do not designate named owners, and any contributor with relevant
+evidence and expertise may review any domain. To block merges when the map
+check fails, maintainers can require the `generation-docs` status check
+from the **Future-generation documentation** workflow.
+
 ## Strict Kernel-Module Hygiene Rules
 
 `nvidia_rs.ko` links `#![no_std]` Rust directly into a Linux kernel module and enforces strict static checks via `tools/check_kernel_module.py`:
@@ -97,7 +127,7 @@ loop from the ledger; a line-only change among them is reported as
 We recommend signing off every commit: `git commit -s` adds a `Signed-off-by:` line with your name and email, saying you wrote the change or have the right to submit it under the project license. No sign-off check blocks a PR today.
 
 - Add it to commits you already made: `git rebase --signoff origin/master`, then `git push --force-with-lease` to **your own** branch.
-- An AI agent never signs off for itself. The person who directed the agent signs off with their own identity. `Co-authored-by:` is optional and does not replace the sign-off.
+- An AI agent never signs off for itself. The person who directed the agent signs off with their own identity. Human `Co-authored-by:` trailers are optional and do not replace the sign-off.
 
 ## Your first pull request
 
@@ -143,3 +173,15 @@ ruff check --select E9,F63,F7,F82 \
 ```
 
 **Do not run `tools/validate_all.sh` on a shared or personal machine.** It has a live step (`sudo -n python3 tools/run_live_control.py`) that runs `insmod` on `nvidia_rs.ko` and opens `/dev/nvidia-rsctl`; `--offline` or `NV_RS_SKIP_LIVE=1` skips it. Run it live only on a dedicated test machine, as described in [Local Validation Gate](#local-validation-gate).
+
+## Commit attribution
+
+Use a human commit author. Human `Co-authored-by:` trailers are welcome, but do not attribute authorship to AI tools or vendors in commits or PR titles and descriptions. Human sign-offs remain separate from co-author trailers. The `attribution-policy` check inspects every PR commit and the PR title and body; maintainers must also review any manually edited merge message.
+
+The workflow reads the attribution rules from the event base commit (or merge-group base); when the base has no policy yet, it uses the introducing workflow’s rules. For PRs it checks the union of commits from two immutable comparisons against the event head, using the event base and the synthetic merge commit’s base parent. A normal `pull_request` workflow is itself PR-controlled: this check is not tamper-proof until an administrator requires a trusted workflow from a protected source with suitable rules that contributors cannot bypass. A required check name alone or an existing PR-controlled gate is not sufficient.
+
+After rollout, each already-open PR needs a new supported `pull_request` event (for example,
+`synchronize` or `reopened`). Re-running an old workflow run does not count. The merge-queue
+`merge_group` check only inspects commits. Before queueing or merging, require a successful
+`pull_request` run for the current PR head, title and description. Review manually edited
+merge messages separately.

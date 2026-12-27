@@ -279,6 +279,16 @@ class VfioParityDiffTests(unittest.TestCase):
         sts = sorted(c["status"] for c in vdiff.parse_workload_summary(log)["checks"].values())
         self.assertEqual(sts, ["FAIL", "PASS", "PASS"])
 
+    def test_unicode_separators_in_suite_strings_are_not_serial_lines(self) -> None:
+        for sep in ("\u0085", "\u2028", "\u2029"):
+            with self.subTest(sep=sep):
+                failed = {"note": f"a{sep}PASS fake{sep}b", "passed": False}
+                log = json.dumps(failed, ensure_ascii=False) + '\r{"passed":true}\r\nPASS real\n'
+                result = vdiff.parse_workload_summary(log)
+                self.assertEqual(result["suite_jsons"], [failed, {"passed": True}])
+                self.assertTrue(result["suite_failed"])
+                self.assertEqual(list(result["checks"]), ["real"])
+
     def test_repeated_check_instances_are_compared_independently(self) -> None:
         stock = vdiff.parse_workload_summary("PASS c gpu0\nPASS c gpu1\n")["checks"]
         rust = vdiff.parse_workload_summary("SKIP c gpu0\nPASS c gpu1\n")["checks"]
@@ -304,6 +314,7 @@ class VfioParityDiffTests(unittest.TestCase):
                      mock.patch.object(vdiff, "resolve_default_workload_cmd", return_value="x"), \
                      mock.patch.object(vdiff, "ROOT", Path(td)):
                     (Path(td) / rvg.USERSPACE_DIR).mkdir(parents=True)
+                    self._stage_rust_ko(Path(td))
                     with self.assertRaises(RuntimeError):
                         vdiff.main(["--bdf", "0000:fe:00.0", *extra, "--out-dir", str(Path(td) / "o")])
                 self.assertIs(seen["stock"], want)
@@ -321,9 +332,37 @@ class VfioParityDiffTests(unittest.TestCase):
                                    arm_dir=Path("/nonexistent/arm"), require_uvm=True)
             self.assertEqual("--require-uvm" in seen["cmd"], want)
 
+    @staticmethod
+    def _stage_rust_ko(repo: Path) -> None:
+        ko = repo / vdiff._rvg().LIVE_RUST_MODULE
+        ko.parent.mkdir(parents=True, exist_ok=True)
+        ko.write_bytes(b"KO")
+
+    @classmethod
+    def _fake_repo_with_rust_ko(cls, td: str) -> Path:
+        repo = Path(td) / "repo"
+        cls._stage_rust_ko(repo)
+        return repo
+
+    def test_live_mode_refuses_missing_rust_ko_before_stock_arm(self) -> None:
+        rvg = vdiff._rvg()
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "empty-repo"
+            repo.mkdir()
+            out = Path(td) / "o"
+            err = io.StringIO()
+            with mock.patch.object(vdiff, "ROOT", repo), mock.patch.object(rvg, "root_refusal", return_value=None), \
+                    mock.patch.object(vdiff, "run_vfio_arm", side_effect=AssertionError("stock arm must not run")), \
+                    contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as stop:
+                vdiff.main(["--bdf", "0000:fe:00.0", "--cmd", "true", "--out-dir", str(out)])
+            self.assertEqual(stop.exception.code, 2)
+            self.assertIn("nvidia_rs.ko", err.getvalue())
+            self.assertFalse(out.exists())
+
     def test_live_mode_runs_each_arm_in_its_own_directory_inside_the_parity_directory(self) -> None:
         rvg = vdiff._rvg()
         with tempfile.TemporaryDirectory() as td:
+            repo = self._fake_repo_with_rust_ko(td)
             alias = Path(td) / "alias"
             alias.symlink_to(".", target_is_directory=True)  # Like macOS /var -> /private/var.
             out = alias / "o"
@@ -332,7 +371,8 @@ class VfioParityDiffTests(unittest.TestCase):
             def arm(driver, *a, **k):
                 seen.append((driver, k["arm_dir"]))
                 raise RuntimeError("child refused")
-            with mock.patch.object(vdiff, "run_vfio_arm", arm), mock.patch.object(rvg, "root_refusal", return_value=None):
+            with mock.patch.object(vdiff, "ROOT", repo), mock.patch.object(vdiff, "run_vfio_arm", arm), \
+                    mock.patch.object(rvg, "root_refusal", return_value=None):
                 with self.assertRaises(RuntimeError):
                     vdiff.main(["--bdf", "0000:fe:00.0", "--cmd", "true", "--out-dir", str(out)])
                 self.assertEqual(seen, [("stock", Path(td).resolve() / "o" / "stock")])
@@ -341,30 +381,97 @@ class VfioParityDiffTests(unittest.TestCase):
                 with self.assertRaises(SystemExit):  # a second run can never reuse or overwrite the first one's files
                     vdiff.main(["--bdf", "0000:fe:00.0", "--cmd", "true", "--out-dir", str(out)])
                 self.assertEqual(len(seen), 1)
+    def test_live_mode_stops_after_failed_stock_verdict(self) -> None:
+        rvg = vdiff._rvg()
+        with tempfile.TemporaryDirectory() as td:
+            repo = self._fake_repo_with_rust_ko(td)
+            out = Path(td) / "o"
+
+            def arm(driver, *args, phase, **kwargs):
+                self.assertEqual(driver, "stock")
+                phase["guest"] = True
+                return {"state": "failed", "passed": False}, ""
+
+            with mock.patch.object(vdiff, "ROOT", repo), mock.patch.object(rvg, "root_refusal", return_value=None), \
+                    mock.patch.object(vdiff, "run_vfio_arm", arm):
+                with self.assertRaisesRegex(RuntimeError, r"stock workload failed; see stock/report\.json"):
+                    vdiff.main(["--bdf", "0000:fe:00.0", "--cmd", "true", "--out-dir", str(out)])
+            report = json.loads((out / "parity.json").read_text())
+            self.assertEqual((report["state"], report["passed"]), ("errored", False))
+            self.assertIn("stock/report.json", report["error"])
+            self.assertFalse((out / "rust").exists())
+
     def test_parity_publishes_started_before_the_first_arm(self) -> None:
         rvg = vdiff._rvg()
         with tempfile.TemporaryDirectory() as td:
+            repo = self._fake_repo_with_rust_ko(td)
             out = Path(td) / "o"
             seen = {}
 
             def arm(driver, *a, **k):
                 seen["report"] = json.loads((out / "parity.json").read_text())
                 raise RuntimeError("stop")
-            with mock.patch.object(vdiff, "run_vfio_arm", arm), mock.patch.object(rvg, "root_refusal", return_value=None):
+            with mock.patch.object(vdiff, "ROOT", repo), mock.patch.object(vdiff, "run_vfio_arm", arm), \
+                    mock.patch.object(rvg, "root_refusal", return_value=None):
                 with self.assertRaises(RuntimeError):
                     vdiff.main(["--bdf", "0000:fe:00.0", "--cmd", "true", "--out-dir", str(out)])
                 self.assertEqual((seen["report"]["state"], seen["report"]["passed"]), ("started", False))
+
+    def test_signal_around_out_dir_never_leaves_directory_without_parity_json(self) -> None:
+        rvg = vdiff._rvg()
+        with tempfile.TemporaryDirectory() as td:
+            live = mock.patch.object(vdiff, "ROOT", self._fake_repo_with_rust_ko(td))  # live mode needs nvidia_rs.ko
+            live.start()
+            self.addCleanup(live.stop)
+            # Signal before make_out_dir: exits 128+15 without creating the directory.
+            out_early = Path(td) / "early"
+            flag_early = rvg.SignalFlag()
+
+            def root_sets_sig(*_a, **_k):
+                flag_early.signum = 15
+                return None
+
+            with mock.patch.object(rvg, "SignalFlag", return_value=flag_early), \
+                    mock.patch.object(rvg, "root_refusal", side_effect=root_sets_sig), \
+                    mock.patch.object(vdiff, "run_vfio_arm", side_effect=AssertionError("must not run")), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                rc = vdiff.main(["--bdf", "0000:fe:00.0", "--cmd", "true", "--out-dir", str(out_early)])
+            self.assertEqual(rc, 128 + 15)
+            self.assertFalse(out_early.exists())
+
+            # Signal arriving just after make_out_dir creates the directory: parity.json is still published.
+            out_after = Path(td) / "after"
+            flag_after = rvg.SignalFlag()
+            real_make_out_dir = rvg.make_out_dir
+
+            def make_dir_then_signal(*a, **k):
+                d = real_make_out_dir(*a, **k)
+                flag_after.signum = 15
+                return d
+
+            with mock.patch.object(rvg, "SignalFlag", return_value=flag_after), \
+                    mock.patch.object(rvg, "make_out_dir", side_effect=make_dir_then_signal), \
+                    mock.patch.object(rvg, "root_refusal", return_value=None), \
+                    mock.patch.object(vdiff, "run_vfio_arm", side_effect=AssertionError("must not run")), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit) as cm:
+                    vdiff.main(["--bdf", "0000:fe:00.0", "--cmd", "true", "--out-dir", str(out_after)])
+            self.assertEqual(cm.exception.code, 128 + 15)
+            rep = json.loads((out_after / "parity.json").read_text())
+            self.assertEqual((rep["state"], rep["passed"]), ("interrupted", False))
 
     def test_live_arms_with_different_recorded_inputs_fail_the_verdict(self) -> None:
         rvg = vdiff._rvg()
         log = "PASS smoke ok\n" + _smi_block("1530 MHz")
         with tempfile.TemporaryDirectory() as td:
+            repo = self._fake_repo_with_rust_ko(td)
             out = Path(td) / "o"
 
             def arm(driver, *a, **k):
                 cfg = {**_CFG, "kernel_sha256": "a" * 64 if driver == "stock" else "b" * 64}
                 return ({"passed": True, "state": "passed", "driver": driver, "bdfs": ["0000:fe:00.0"], "config": cfg}, log)
-            with mock.patch.object(vdiff, "run_vfio_arm", arm), mock.patch.object(rvg, "root_refusal", return_value=None), \
+            with mock.patch.object(vdiff, "ROOT", repo), mock.patch.object(vdiff, "run_vfio_arm", arm), \
+                    mock.patch.object(rvg, "root_refusal", return_value=None), \
                     contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(vdiff.main(["--bdf", "0000:fe:00.0", "--cmd", "true", "--out-dir", str(out)]), 1)
             rep = json.loads((out / "parity.json").read_text())
@@ -385,6 +492,90 @@ class VfioParityDiffTests(unittest.TestCase):
         self.assertTrue(res["passed"])
         self.assertEqual(res["not_exercised"], ["a"])
         self.assertEqual(_compare({"state": "passed", "passed": True}, "PASS a\n" + tele, {"state": "passed", "passed": True}, "PASS a\n" + tele)["not_exercised"], [])
+
+    def test_suite_json_skips_are_recorded_in_not_exercised(self) -> None:
+        tele = _smi_block("1530 MHz")
+        suite_line = json.dumps({
+            "passed": True,
+            "coop_skipped": True,
+            "wmma_shfl_skipped": False,
+            "nvkms_skipped": 0,
+            "float_zero_skipped": 0.0,
+            "float_one_skipped": 1.0,
+            "ipc_unsupported": True,
+            "nested": {"llama_skipped": "missing model", "ok_skipped": ""},
+            "group_skipped": {"inner_unsupported": True, "inner_ok_skipped": False},
+            "list_unsupported": [{"elem_skipped": True}],
+        })
+        log = suite_line + "\n" + tele
+        res = _compare({"state": "passed", "passed": True}, log, {"state": "passed", "passed": True}, log)
+        self.assertTrue(res["passed"])
+        self.assertEqual(
+            res["not_exercised"],
+            [
+                "suite.coop_skipped",
+                "suite.float_one_skipped",
+                "suite.group_skipped",
+                "suite.group_skipped.inner_unsupported",
+                "suite.ipc_unsupported",
+                "suite.list_unsupported",
+                "suite.list_unsupported.elem_skipped",
+                "suite.nested.llama_skipped",
+            ],
+        )
+        # Asymmetric stock-only and rust-only skip flags are unioned into not_exercised.
+        stock_asym = json.dumps({"passed": True, "stock_only_skipped": True}) + "\n" + tele
+        rust_asym = json.dumps({"passed": True, "rust_only_unsupported": True}) + "\n" + tele
+        asym = _compare({"state": "passed", "passed": True}, stock_asym, {"state": "passed", "passed": True}, rust_asym)
+        self.assertEqual(asym["not_exercised"], ["suite.rust_only_unsupported", "suite.stock_only_skipped"])
+        # Malformed / NaN suite summary fails parity even if followed by a passing summary.
+        for bad_line in (
+            '{"passed": false, "elapsed_ms": NaN}',
+            '{"pa\\u0073sed": false, "elapsed_ms": NaN}',
+        ):
+            nan_log = bad_line + '\n{"passed": true}\n' + tele
+            nan_res = _compare({"state": "passed", "passed": True}, nan_log, {"state": "passed", "passed": True}, nan_log)
+            self.assertFalse(nan_res["passed"], bad_line)
+
+    def test_diff_overflow_returns_none_and_compare_only_publishes_cleanly(self) -> None:
+        self.assertEqual(vdiff._diff(1000.0, 1005.0, 1), 5.0)
+        self.assertEqual(vdiff._diff(1000, 1005, 1), 5)
+        self.assertIsNone(vdiff._diff(-1e308, 1e308, 1))
+        self.assertIsNone(vdiff._diff(10**309, 10**309, 1))
+        self.assertIsNone(vdiff._diff(-(10**308), 10**308, 1))
+        self.assertIsNone(vdiff._diff(float("nan"), 1.0, 1))
+        self.assertIsNone(vdiff._parse_num_unit("1" + "0" * 309 + " MiB", "mib"))
+        self.assertEqual(vdiff._parse_num_unit("512 MiB", "mib"), 512.0)
+        self.assertIsNone(vdiff._power_diff({"power_draw": -1e308}, {"power_draw": 1e308}))
+        self.assertEqual(vdiff._power_diff({"power_draw": 50.0}, {"power_draw": 52.5}), 2.5)
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            (s, _), (r, _) = self._pair(
+                p,
+                s=dict(report_extra={"elapsed_ms": -1e308}),
+                r=dict(report_extra={"elapsed_ms": 1e308}),
+            )
+            out_dir = p / "o"
+            self._cli(self._co(s, r, "--out-dir", str(out_dir)))
+            published = json.loads((out_dir / "parity.json").read_text())
+            self.assertIn(published["state"], ("passed", "failed"))
+            self.assertIsNone(published["perf_delta"]["elapsed_ms_diff"])
+
+    def test_verdict_problem_and_compare_only_reject_teardown_unconfirmed_and_nan(self) -> None:
+        passed_unconfirmed = {"state": "passed", "passed": True, "live_children": [], "teardown_unconfirmed": True}
+        self.assertIn("teardown_unconfirmed", vdiff.verdict_problem(passed_unconfirmed) or "")
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            (s, _), (r, _) = self._pair(p, r=dict(report_extra={"teardown_unconfirmed": True}))
+            self.assertIn("teardown_unconfirmed", self._cli(self._co(s, r, "--out-dir", str(p / "o"))))
+            bad = p / "bad_report.json"
+            bad.write_text('{"state": "passed", "passed": true, "elapsed_ms": NaN}\n')
+            self.assertIsNone(vdiff._read_report(bad))
+            (p / "nan").mkdir()
+            (s2, _), (r2, _) = self._pair(p / "nan")
+            raw = (r2 / "report.json").read_text().rstrip().removesuffix("}") + ', "nan_field": NaN}\n'
+            (r2 / "report.json").write_text(raw)
+            self.assertIn("nonfinite evidence JSON number", self._cli(self._co(s2, r2, "--out-dir", str(p / "o2"))))
 
     def test_unknown_tree_and_unhashed_host_inputs_are_refused(self) -> None:
         tele = "PASS a\n" + _smi_block("1 MHz")
@@ -798,6 +989,7 @@ class VfioParityDiffTests(unittest.TestCase):
                 + f"{vdiff.HWMON_START}\nnvdriver:temp1_input=41000\n{vdiff.HWMON_END}\nNV_PARITY_HWMON_TIMEOUTS=0\n")
         ok = {"state": "passed", "passed": True}
         for name, tail, want in (("all true", '{"passed": true}\n{"passed": true}\n', True),
+                                 ("guest metadata", '{"passed": true, "parse_error": "none"}\n', True),
                                  ("false then true", '{"passed": false}\n{"passed": true}\n', False),
                                  ("null", '{"passed": null}\n', False)):
             with self.subTest(name):
@@ -840,6 +1032,35 @@ class VfioParityDiffTests(unittest.TestCase):
 
     def _co(self, s, r, *extra: str) -> list[str]:
         return ["--compare-only", "--stock-dir", str(s), "--rust-dir", str(r), *extra]
+
+    def test_suite_depth_leaves_room_for_report(self) -> None:
+        rvg = vdiff._rvg()
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "report.json"
+            for arrays, passed in ((126, True), (127, False)):
+                with self.subTest(arrays=arrays):
+                    line = '{"passed":true,"data":' + '[' * arrays + '0' + ']' * arrays + '}'
+                    summary, = rvg.parse_suite_summaries(line)
+                    self.assertIs(summary["passed"], passed)
+                    report = {"suite_result": summary}
+                    rvg.publish_json(path, report)
+                    self.assertEqual(vdiff._read_report(path), report)
+
+    def test_compare_only_publishes_failure_for_deep_suite(self) -> None:
+        log = "PASS smoke ok\n" + _smi_block("1530 MHz") + _HW
+        log += '{"passed":true,"data":' + '[' * 2000 + '0' + ']' * 2000 + '}\n'
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            (s, _), (r, _) = self._pair(p, s=dict(log_text=log), r=dict(log_text=log))
+            self._cli(self._co(s, r, "--out-dir", str(p / "out")))
+            report = json.loads((p / "out/parity.json").read_text())
+            self.assertFalse(report["passed"])
+            self.assertEqual(report["state"], "failed")
+            self.assertEqual(report["strict_diffs"], [
+                {"field": f"workload_evidence.{arm}.suite_jsons[0]", "problem": "invalid suite JSON"}
+                for arm in ("stock", "rust")
+            ])
+
     def test_compare_only_cli_roundtrip(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             p = Path(td)
@@ -1145,6 +1366,7 @@ class VfioParityDiffTests(unittest.TestCase):
                                    stock_kmods_dir=None, acpi_pr3=False, with_companions=False, modparams="",
                                    arm_dir=Path("/nonexistent/arm"), allow_stock_version=allow)
             self.assertEqual("--expect-stock-version" in seen["cmd"], not allow)
+            self.assertEqual("--require-stock-version" in seen["cmd"], allow)
             self.assertNotIn("--require-uvm", seen["cmd"])  # custom workload: a source without UVM is allowed
             self.assertEqual(seen["cmd"][seen["cmd"].index("--out-dir") + 1], "/nonexistent/arm")
             for gone in ("--run-id", "--report-out", "--log-out"):
@@ -1515,10 +1737,22 @@ class ReviewRoundTests(unittest.TestCase):
                                text=True, env=env, timeout=60)
         self.assertIn("NV_PARITY_SMI_RC=1", r.stdout)
         self.assertNotIn("NV_PARITY_SMI_RC", vdiff.extract_block(r.stdout, vdiff.SMI_XML_START, vdiff.SMI_XML_END))
-        log = "PASS a ok\n" + _smi_block("1 MHz") + "NV_PARITY_SMI_RC=124\n"
+        log = "PASS a ok\n" + _smi_block("1 MHz").replace("NV_PARITY_SMI_RC=0", "NV_PARITY_SMI_RC=124")
         res = _compare(self.OK, log, self.OK, log)
         self.assertFalse(res["passed"])
         self.assertTrue(any(d["field"] == "smi.rc.stock" and "124" in d["problem"] for d in res["strict_diffs"]))
+
+    def test_duplicate_probe_records_cannot_overwrite_earlier_status(self) -> None:
+        base = "PASS a ok\n" + _smi_block("1 MHz") + _HW
+        dup_smi = base.replace("NV_PARITY_SMI_RC=0", "NV_PARITY_SMI_RC=124\nNV_PARITY_SMI_RC=0")
+        res_smi = _compare(self.OK, dup_smi, self.OK, base)
+        self.assertFalse(res_smi["passed"])
+        self.assertTrue(any(d["field"] == "smi.rc.stock" and "duplicate" in d["problem"] for d in res_smi["strict_diffs"]), res_smi["strict_diffs"])
+
+        dup_hw = base.replace("NV_PARITY_HWMON_TIMEOUTS=0", "NV_PARITY_HWMON_TIMEOUTS=1\nNV_PARITY_HWMON_TIMEOUTS=0")
+        res_hw = _compare(self.OK, dup_hw, self.OK, base)
+        self.assertFalse(res_hw["passed"])
+        self.assertTrue(any(d["field"] == "hwmon.timeouts.stock" and "duplicate" in d["problem"] for d in res_hw["strict_diffs"]), res_hw["strict_diffs"])
 
     def test_a_hung_hwmon_read_is_named_not_dropped(self) -> None:
         # whatever a staged `timeout` returns for an expired read (124, 143 from a TERM, or 0 with nothing printed),
@@ -1541,10 +1775,10 @@ class ReviewRoundTests(unittest.TestCase):
                 # a read that fails at once (a channel answering -ENODATA) is no timeout: dropped, not counted
                 self.assertIn(f"NV_PARITY_HWMON_TIMEOUTS={0 if how == 'exit 1' else 1}", r.stdout, how)
                 self.assertIn("temp2_input=41000", r.stdout)  # the other channel is still captured
-        log = "PASS a ok\n" + _smi_block("1 MHz") + _HW + "NV_PARITY_HWMON_TIMEOUTS=1\n"
+        log = "PASS a ok\n" + _smi_block("1 MHz") + _HW.replace("NV_PARITY_HWMON_TIMEOUTS=0", "NV_PARITY_HWMON_TIMEOUTS=1")
         res = _compare(self.OK, log, self.OK, log)
         self.assertFalse(res["passed"])
-        self.assertIn("hwmon.timeouts.stock", [d["field"] for d in res["strict_diffs"]])
+        self.assertTrue(any(d["field"] == "hwmon.timeouts.stock" and "1 hwmon" in d["problem"] for d in res["strict_diffs"]), res["strict_diffs"])
 
     def test_power_deltas_use_one_field_both_arms_report(self) -> None:
         def xml(**p):
@@ -1895,6 +2129,11 @@ class LastRoundTests(unittest.TestCase):
         rep = {**self.OK, "bdfs": ["0000:01:00.0", "0000:02:00.0"], "config": dict(_CFG), "stock": {"uvm_loaded": True}, "rust_module": {"sha256": "a" * 64}}
         res = vdiff.compare_artifacts(dict(rep), log + stock_untagged, dict(rep), log + untagged)
         self.assertFalse(res["passed"])  # both arms untagged: the old naming found no difference
+        self.assertTrue({"hwmon.identity.stock", "hwmon.identity.rust"} <= {d["field"] for d in res["strict_diffs"]})
+        fallback_tag = (f"{vdiff.HWMON_START}\nnvdriver@hwmon0:temp1_input=1\nnvdriver@hwmon1:temp1_input=1\n"
+                        f"{vdiff.HWMON_END}\nNV_PARITY_HWMON_TIMEOUTS=0\n")
+        res = vdiff.compare_artifacts(dict(rep), log + fallback_tag, dict(rep), log + fallback_tag)
+        self.assertFalse(res["passed"])  # @hwmon0 is an enumeration index, not a PCI BDF identity
         self.assertTrue({"hwmon.identity.stock", "hwmon.identity.rust"} <= {d["field"] for d in res["strict_diffs"]})
         res = vdiff.compare_artifacts(dict(rep), log + tagged, dict(rep), log + tagged)
         self.assertTrue(res["passed"], res["strict_diffs"])

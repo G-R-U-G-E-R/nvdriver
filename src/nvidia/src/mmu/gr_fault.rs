@@ -32,21 +32,21 @@ pub struct History {
 }
 impl History {
     pub fn from_bytes(bytes: &[u8; 80]) -> Result<Self, NvStatus> {
-        let head = u32::from_le_bytes(bytes[72..76].try_into().unwrap());
-        let tail = u32::from_le_bytes(bytes[76..80].try_into().unwrap());
+        let head = crate::le::idx::u32(bytes, 72);
+        let tail = crate::le::idx::u32(bytes, 76);
         if head >= 4 || tail >= 4 || bytes[0] > 1 {
             return Err(NvStatus::INVALID_ARGUMENT);
         }
         let mut entries = [Entry::default(); 4];
         for (i, e) in entries.iter_mut().enumerate() {
             let at = 8 + i * 16;
-            e.address = u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
-            e.fault_type = u32::from_le_bytes(bytes[at + 8..at + 12].try_into().unwrap());
-            e.access_type = u32::from_le_bytes(bytes[at + 12..at + 16].try_into().unwrap());
+            e.address = crate::le::idx::u64(bytes, at);
+            e.fault_type = crate::le::idx::u32(bytes, at + 8);
+            e.access_type = crate::le::idx::u32(bytes, at + 12);
         }
         Ok(Self {
             valid: bytes[0] != 0,
-            info: u32::from_le_bytes(bytes[4..8].try_into().unwrap()),
+            info: crate::le::idx::u32(bytes, 4),
             entries,
             head: head as u8,
             tail: tail as u8,
@@ -55,15 +55,15 @@ impl History {
     pub fn to_bytes(&self) -> [u8; 80] {
         let mut out = [0; 80];
         out[0] = u8::from(self.valid);
-        out[4..8].copy_from_slice(&self.info.to_le_bytes());
+        crate::le::idx::put_u32(&mut out, 4, self.info);
         for (i, e) in self.entries.iter().enumerate() {
             let at = 8 + i * 16;
-            out[at..at + 8].copy_from_slice(&e.address.to_le_bytes());
-            out[at + 8..at + 12].copy_from_slice(&e.fault_type.to_le_bytes());
-            out[at + 12..at + 16].copy_from_slice(&e.access_type.to_le_bytes());
+            crate::le::idx::put_u64(&mut out, at, e.address);
+            crate::le::idx::put_u32(&mut out, at + 8, e.fault_type);
+            crate::le::idx::put_u32(&mut out, at + 12, e.access_type);
         }
-        out[72..76].copy_from_slice(&u32::from(self.head).to_le_bytes());
-        out[76..80].copy_from_slice(&u32::from(self.tail).to_le_bytes());
+        crate::le::idx::put_u32(&mut out, 72, u32::from(self.head));
+        crate::le::idx::put_u32(&mut out, 76, u32::from(self.tail));
         out
     }
     /// Exact _nv041138 mutation, after actual unicast lookup succeeds. Safe state

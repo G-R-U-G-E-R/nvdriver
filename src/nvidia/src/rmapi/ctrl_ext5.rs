@@ -13,7 +13,8 @@ use nv_rs_abi::NvStatus;
 
 /// `_nv022217rm` (4 B): GV100 REA-verified [T1_UNICORN] (`st0=0x56`, `stA=0x56`).
 pub const CMD_DEV_GPU_028D: u32 = 0x0080_028d;
-/// `_nv022199rm` -> `_nv022200rm` (4 B): GV100 REA-verified [T4_GV100_HAL] (`st0=0x0`, `stA=0x0`).
+/// `_nv022199rm` -> `_nv022200rm` (4 B): `NV0080_CTRL_CMD_GPU_GET_BRAND_CAPS`. A Maxwell, a Pascal or a GV100 answers
+/// `GpuFacts::brand_caps` before the control comes here.
 pub const CMD_DEV_GPU_0294: u32 = 0x0080_0294;
 /// `_nv022218rm` (8 B): GV100 REA-verified [T5_GV100_UNSUP] (`st0=0x56`, `stA=0x56`).
 pub const CMD_DEV_GPU_0297: u32 = 0x0080_0297;
@@ -39,7 +40,7 @@ pub const CMD_DEV_DMA_1805: u32 = 0x0080_1805;
 pub const CMD_DEV_DMA_1813: u32 = 0x0080_1813;
 /// `_nv022170rm` (8 B): GV100 REA-verified [T5_GV100_UNSUP] (`st0=0x56`, `stA=0x56`).
 pub const CMD_DEV_DMA_1814: u32 = 0x0080_1814;
-/// `_nv022246rm` -> `_nv022247rm` (12 B): GV100 REA-verified [T4_GV100_HAL] (`st0=0x56`, `stA=0x56`).
+/// `_nv022246rm` -> `_nv022247rm` (12 B). GV100 answers it (`rmapi::gpu`), other GPUs refuse it here.
 pub const CMD_DEV_GR1B_1B02: u32 = 0x0080_1b02;
 /// `_nv022146rm` -> `_nv022147rm` (12 B): GV100 REA-verified [T4_GV100_HAL] (`st0=0x56`, `stA=0x56`).
 pub const CMD_DEV_BSP_1C02: u32 = 0x0080_1c02;
@@ -702,7 +703,8 @@ fn dev_fifo_1714(params: &mut [u8]) -> NvStatus {
     }
 }
 
-/// `0x20800134` (`_nv057899rm`): `u32@0 == 0xffffffff` -> `INVALID_ARGUMENT`, else `NOT_SUPPORTED`.
+/// `0x20800134` (`_nv057899rm`): `u32@0 == 0xffffffff` -> `INVALID_ARGUMENT`, else `NOT_SUPPORTED`. Stock sets
+/// the ECC mode here (stock divergence SD-150).
 #[inline(never)]
 fn gpu_0134(params: &mut [u8]) -> NvStatus {
     if params.len() < 4 {

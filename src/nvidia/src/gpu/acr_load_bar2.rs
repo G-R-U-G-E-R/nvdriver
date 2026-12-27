@@ -215,6 +215,11 @@ impl<'a, I: Io> Bar2Services<'a, I> {
         self.io.write_combine_flush();
         self.flush_read()
     }
+    fn copy_u64(&mut self, at: u32, value: u64) -> Result<(), NvStatus> {
+        let mut bytes = [0u8; 8];
+        crate::le::idx::put_u64(&mut bytes, 0, value);
+        self.io.bar2_copy_to(at, &bytes)
+    }
     /// Entries of the mapping, one write-combine flush, the flush read and
     /// the BAR-space invalidate.
     fn entries(&mut self, offset: u32, address: Option<u64>, bytes: u64) -> Result<(), NvStatus> {
@@ -227,7 +232,7 @@ impl<'a, I: Io> Bar2Services<'a, I> {
                 .plan
                 .entry_offset(u64::from(offset) + page * PAGE)
                 .map_err(status)?;
-            self.io.bar2_copy_to(at, &entry.to_le_bytes())?;
+            self.copy_u64(at, entry)?;
         }
         self.io.write_combine_flush();
         self.flush_read()?;
@@ -484,7 +489,7 @@ impl<I: Io> acr_load::Services for Bar2Services<'_, I> {
         let at = self.mapped(descriptor, offset, bytes.len())?;
         for (index, word) in bytes.as_chunks::<4>().0.iter().enumerate() {
             self.io
-                .bar2_write32(at + 4 * index as u32, u32::from_le_bytes(*word))?;
+                .bar2_write32(at + 4 * index as u32, crate::le::idx::u32(word, 0))?;
         }
         Ok(())
     }
@@ -593,16 +598,14 @@ impl<I: Io> acr_load::Services for Bar2Services<'_, I> {
                 .mapped
                 .ok_or(NvStatus::INVALID_ARGUMENT)?;
             let at = parent + entry_offset(level - 1, va);
-            let pointer = bar2_setup::directory_pointer(child).to_le_bytes();
+            let pointer = bar2_setup::directory_pointer(child);
             if level == LEVELS {
                 // A dual entry: no big-page table, then the 4 KiB page table.
                 let mut entry = [0u8; 16];
-                for (destination, source) in entry[8..].iter_mut().zip(pointer) {
-                    *destination = core::hint::black_box(source);
-                }
+                acr_load::put_u64(&mut entry, 8, pointer);
                 self.io.bar2_copy_to(at, &entry)?;
             } else {
-                self.io.bar2_copy_to(at, &pointer)?;
+                self.copy_u64(at, pointer)?;
             }
             self.unmap_kept()?;
         }
@@ -612,10 +615,7 @@ impl<I: Io> acr_load::Services for Bar2Services<'_, I> {
             .ok_or(NvStatus::INVALID_ARGUMENT)?;
         for page in 0..pages {
             let entry = bar2_setup::page_entry(address + page * PAGE).map_err(status)?;
-            self.io.bar2_copy_to(
-                table + entry_offset(LEVELS, va + page * PAGE),
-                &entry.to_le_bytes(),
-            )?;
+            self.copy_u64(table + entry_offset(LEVELS, va + page * PAGE), entry)?;
         }
         self.unmap_kept()?;
         self.flush_read()?;

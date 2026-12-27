@@ -14,6 +14,8 @@ import re
 import subprocess
 import sys
 
+TOOL_TIMEOUT = 60
+
 
 def function(text, name):
     match = re.search(r"^(?:static )?int " + re.escape(name) + r"\([^;]*?\)\n\{", text, re.M)
@@ -56,15 +58,33 @@ def main():
         "actual_methods": names + ["nv_rs_pci_bar_index"],
         "extracted_sha256": hashlib.sha256(generated.encode()).hexdigest(),
         "scope": __doc__}
-    version = subprocess.run([cmd[0], "--version"], capture_output=True, text=True, check=True)
+    version = subprocess.run(
+        [cmd[0], "--version"],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=TOOL_TIMEOUT,
+    )
     receipt["compiler_version"] = version.stdout
-    build = subprocess.run(cmd, capture_output=True, text=True)
+    build = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=TOOL_TIMEOUT,
+    )
     receipt["build"] = {"exit_code": build.returncode, "stdout": build.stdout, "stderr": build.stderr}
     result = build
     if build.returncode == 0:
         run_cmd = [str(out / "fixture")]
         receipt["commands"].append(run_cmd)
-        result = subprocess.run(run_cmd, capture_output=True, text=True)
+        result = subprocess.run(
+            run_cmd,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=TOOL_TIMEOUT,
+        )
         receipt["run"] = {"exit_code": result.returncode, "stdout": result.stdout, "stderr": result.stderr}
     receipt["passed"] = result.returncode == 0
     (out / "result.json").write_text(json.dumps(receipt, indent=2) + "\n")

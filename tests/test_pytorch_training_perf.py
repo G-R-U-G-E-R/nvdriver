@@ -288,8 +288,8 @@ def check_ddp():
             )
             calls = []
 
-            def count_hook(state, bucket):
-                calls.append(bucket.index())
+            def count_hook(state, bucket, _calls=calls):
+                _calls.append(bucket.index())
                 return allreduce_hook(state, bucket)
 
             model.register_comm_hook(dist.group.WORLD, count_hook)

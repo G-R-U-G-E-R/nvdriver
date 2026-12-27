@@ -158,7 +158,7 @@ pub fn normalize_prefix(data: &mut [u8]) -> Result<Normalized, SafetyError> {
         }
         data.copy_within(base.., 0);
         bytes -= base;
-        data[bytes..].fill(0);
+        crate::le::idx::zero(&mut data[bytes..]);
     }
     let status = if is_image_signature(word(data, 0)?.into()) {
         NvStatus::OK

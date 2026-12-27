@@ -141,11 +141,15 @@ impl<D: Dependencies> Domain4<D> {
             .close()
             .map_err(Error::Executed)?;
         if let Some(mut dependencies) = self.dependencies.take() {
+            // SAFETY: `dependencies.close()` succeeded above and `Option::take()` moved ownership
+            // exclusively to this local, so dropping it once cannot alias or double-drop.
             unsafe {
                 ManuallyDrop::drop(&mut dependencies);
             }
         }
         if let Some(mut gpu) = self.gpu.take() {
+            // SAFETY: `dependencies` has already been closed and dropped above, and `Option::take()`
+            // moved `gpu` exclusively to this local, so dropping it once cannot alias or double-drop.
             unsafe {
                 ManuallyDrop::drop(&mut gpu);
             }

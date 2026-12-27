@@ -116,6 +116,11 @@ pub const CPUCTL_STARTCPU: u32 = 2;
 pub const CPUCTL_HALTED: u32 = 0x10;
 pub const CPUCTL_ALIAS_EN: u32 = 0x40;
 
+/// A readable CPUCTL word that confirms the Falcon is halted.
+pub fn cpuctl_is_halted(word: u32) -> bool {
+    !super::bar0_poll::is_pri_fault_word(word) && word & CPUCTL_HALTED != 0
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Error {
     /// A provider could not execute.
@@ -664,15 +669,13 @@ fn dmem<S: Io>(
     wr(io, falcon, DMEMC, destination & 0xfffc | 0x0100_0000)?;
     let (words, rest) = source.as_chunks::<4>();
     for word in words {
-        wr(io, falcon, DMEMD, u32::from_le_bytes(*word))?;
+        wr(io, falcon, DMEMD, crate::le::idx::u32(word, 0))?;
     }
     if !rest.is_empty() {
-        let mut last = rd(io, falcon, DMEMD)?.to_le_bytes();
-        // Bytewise: a kernel build cannot call the compiler's copy routine.
-        for (destination, source) in last.iter_mut().zip(rest) {
-            *destination = core::hint::black_box(*source);
-        }
-        wr(io, falcon, DMEMD, u32::from_le_bytes(last))?;
+        let mut last = [0u8; 4];
+        crate::le::idx::put_u32(&mut last, 0, rd(io, falcon, DMEMD)?);
+        crate::le::idx::copy(&mut last[..rest.len()], rest);
+        wr(io, falcon, DMEMD, crate::le::idx::u32(&last, 0))?;
     }
     Ok(NvStatus::OK)
 }
@@ -827,14 +830,14 @@ pub(super) fn small<const N: usize>(
     }
     decode(record, buffer, bytes, workspace)?;
     let mut field = [0u8; N];
-    field.copy_from_slice(&buffer[..N]);
+    crate::le::idx::copy(&mut field, &buffer[..N]);
     Ok(field)
 }
 
 pub(super) fn words<const N: usize, const W: usize>(bytes: [u8; N]) -> [u32; W] {
     let mut out = [0u32; W];
     for (word, chunk) in out.iter_mut().zip(bytes.as_chunks::<4>().0) {
-        *word = u32::from_le_bytes(*chunk);
+        *word = crate::le::idx::u32(chunk, 0);
     }
     out
 }
@@ -958,10 +961,7 @@ pub(super) fn prepare_tagged<'a>(
     let [patch_location] = words(small::<4>(&record(tags.location)?, workspace, buffer)?);
     let [patch_index] = words(small::<4>(&record(tags.index)?, workspace, buffer)?);
     let signature_bytes = record(tags.debug)?.header.decoded_size;
-    // Bytewise: a kernel build cannot call the compiler's fill routine.
-    for byte in signature_area.iter_mut() {
-        *byte = core::hint::black_box(0);
-    }
+    crate::le::idx::zero(signature_area);
     let (debug_signature, production_signature) = signature_area.split_at_mut(MAX_SIGNATURE_BYTES);
     for (area, tag) in [&mut *debug_signature, &mut *production_signature]
         .into_iter()

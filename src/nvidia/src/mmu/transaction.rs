@@ -89,10 +89,10 @@ impl<const N: usize> MappingTransaction<N> {
         publisher
             .prepare_update()
             .map_err(TransactionError::Backend)?;
-        self.plan[..plan.len()].copy_from_slice(plan);
+        super::copy_slice(&mut self.plan[..plan.len()], plan);
         self.count = plan.len();
         self.page = page;
-        self.changed.fill(false);
+        super::fill_slice(&mut self.changed, false);
         for (i, p) in plan.iter().enumerate() {
             match writer.replace(p.va, p.old, p.new) {
                 Ok(()) => self.changed[i] = true,
@@ -114,7 +114,7 @@ impl<const N: usize> MappingTransaction<N> {
             .and_then(|()| publisher.invalidate(plan[0].va, bytes, page))
             .and_then(|()| publisher.wait_complete())
             .map_err(TransactionError::Backend)?;
-        self.changed.fill(false);
+        super::fill_slice(&mut self.changed, false);
         self.count = 0;
         self.state = State::Ready;
         Ok(())

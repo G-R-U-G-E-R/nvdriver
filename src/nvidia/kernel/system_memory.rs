@@ -59,6 +59,8 @@ impl<G: GpuLifetime> KernelSystemMemory<G> {
         mut policy: Policy,
         constraints: Constraints,
     ) -> Result<Self, PrepareFailure<G>> {
+        // SAFETY: Caller upholds the `# Safety` contract above (`pci` is a live owned PCI token
+        // retained across `LinuxDma::from_owned_pci`), and null/zero arguments are rejected below.
         unsafe {
             // Never accept a caller's assertion that hardware is ready.
             policy.ready = false;
@@ -141,19 +143,11 @@ impl<G: GpuLifetime> KernelSystemMemory<G> {
             if !policy.ready {
                 return Err(NvStatus(0x40));
             }
-            // Explicit copied-buffer transfer avoids LLVM's external GOT
-            // memcpy lowering, which Linux modules cannot relocate safely.
             let mut params = Params([0; 128]);
-            for (i, byte) in params.0.iter_mut().enumerate() {
-                *byte = unsafe { core::ptr::read_volatile(bytes.as_ptr().add(i)) };
-            }
+            nv_rs_core::le::idx::copy(&mut params.0, bytes);
             let pool = self.pool.as_mut().ok_or(NvStatus(0x40))?;
             let result = pool.allocate(self.root, self.parent, self.object, &mut params, policy);
-            for (destination, source) in bytes.iter_mut().zip(params.0.iter()) {
-                unsafe {
-                    core::ptr::write_volatile(destination, *source);
-                }
-            }
+            nv_rs_core::le::idx::copy(bytes, &params.0);
             // Retained failed DMA handles remain in the owned pool. close()
             // drains them even if allocation failed before descriptor publish.
             result.map(|_| ()).map_err(|failure| failure.status)
@@ -233,7 +227,8 @@ impl<G: GpuLifetime> KernelSystemMemory<G> {
         }
         self.gpu.close()?;
         self.closed = true;
-        // All resources are gone; never access gpu again once closed is true.
+        // SAFETY: All DMA resources and `self.gpu.close()` succeeded above, and `self.closed` is
+        // set to `true` so `self.gpu` will never be accessed or dropped again.
         unsafe {
             ManuallyDrop::drop(&mut self.gpu);
         }

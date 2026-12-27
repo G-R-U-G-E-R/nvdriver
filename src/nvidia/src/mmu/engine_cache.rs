@@ -1,6 +1,6 @@
-//! Owned CPU engine cache built from a validated GV100 topology snapshot.
+//! Owned CPU engine cache built from a validated GV100/GP104 topology snapshot.
 //! Publication means immutable software records, never GPU/channel readiness.
-use super::engine_discovery::{self, EngineRecord, Topology};
+use super::engine_discovery::{self, EngineRecord, Profile, Topology};
 use crate::gpu::{registers::RegisterIo, timeout::GpuId, RuntimeVariant};
 use core::{
     num::NonZeroU32,
@@ -62,6 +62,14 @@ impl<'a> Published<'a> {
         self.records.len() - 1
     }
 }
+
+const fn profile_tag(profile: Profile) -> u8 {
+    match profile {
+        Profile::Gv100 => 1,
+        Profile::Gp104 => 2,
+    }
+}
+
 /// Caller supplies storage for this fixed-capacity owner, preferably directly in
 /// its allocated GPU object. No second allocator or raw consumer pointer exists.
 /// Safe borrowed publication prevents clear/rebuild while a consumer holds a view.
@@ -73,6 +81,8 @@ impl<'a> Published<'a> {
 pub struct EngineCache<const N: usize> {
     owner: Owner,
     state: State,
+    /// Zero when unpublished so the all-zero bit pattern stays valid `Empty`.
+    published_profile: u8,
     records: [EngineRecord; N],
     count: usize,
     software_source: Option<NonZeroU32>,
@@ -89,6 +99,7 @@ impl<const N: usize> EngineCache<N> {
         Ok(Self {
             owner: Owner { identity, gpu },
             state: State::Empty,
+            published_profile: 0,
             records: [EngineRecord::EMPTY; N],
             count: 0,
             software_source: None,
@@ -101,7 +112,11 @@ impl<const N: usize> EngineCache<N> {
         if N == 0 {
             return Err(Error::Capacity);
         }
-        if self.state != State::Empty || self.count != 0 || self.software_source.is_some() {
+        if self.state != State::Empty
+            || self.published_profile != 0
+            || self.count != 0
+            || self.software_source.is_some()
+        {
             return Err(Error::State);
         }
         let identity = NEXT_OWNER
@@ -133,6 +148,38 @@ impl<const N: usize> EngineCache<N> {
         variant: RuntimeVariant,
         scratch: &mut Topology,
     ) -> Result<(), BuildFailure> {
+        self.discover_for(owner, io, variant, Profile::Gv100, scratch)
+    }
+
+    /// Checks whether the cache is already published for `profile` (`Ok(true)`),
+    /// empty and ready to build (`Ok(false)`), or in a conflicting state/profile (`Err`).
+    fn check_build_entry(&self, profile: Profile) -> Result<bool, BuildFailure> {
+        let state_err = || BuildFailure {
+            error: Error::State,
+            retained_records: self.count,
+        };
+        match self.state {
+            State::Published => {
+                if self.published_profile == profile_tag(profile) {
+                    Ok(true)
+                } else {
+                    Err(state_err())
+                }
+            }
+            State::Empty => Ok(false),
+            _ => Err(state_err()),
+        }
+    }
+
+    /// Run lazy discovery using the requested chip `profile` (`GV100` or `GP104`).
+    pub fn discover_for(
+        &mut self,
+        owner: Owner,
+        io: &mut impl RegisterIo,
+        variant: RuntimeVariant,
+        profile: Profile,
+        scratch: &mut Topology,
+    ) -> Result<(), BuildFailure> {
         let error = |error| BuildFailure {
             error,
             retained_records: self.count,
@@ -141,35 +188,45 @@ impl<const N: usize> EngineCache<N> {
         if variant != RuntimeVariant::PfMonolithic {
             return Err(error(Error::Discovery(engine_discovery::Error::Runtime)));
         }
-        match self.state {
-            State::Published => return Ok(()),
-            State::Empty => (),
-            _ => return Err(error(Error::State)),
+        if self.check_build_entry(profile)? {
+            return Ok(());
         }
         scratch
-            .read_into(io, variant)
+            .read_into_for(io, variant, profile)
             .map_err(|e| error(Error::Discovery(e)))?;
-        self.construct(owner, scratch)
+        self.construct_for(owner, scratch, profile)
     }
 
     /// Idempotent when published, like the original non-NULL cache fast path.
     /// Failed staging stays owned and hidden from consumers until discarded.
     pub fn construct(&mut self, owner: Owner, topology: &Topology) -> Result<(), BuildFailure> {
+        self.construct_for(owner, topology, Profile::Gv100)
+    }
+
+    /// Build immutable records from `topology` using the requested chip `profile`.
+    /// A `GP104` snapshot carries no fault ID base, so a nonzero one (read with the
+    /// `GV100` reader) is rejected with `Error::State` before anything is staged.
+    pub fn construct_for(
+        &mut self,
+        owner: Owner,
+        topology: &Topology,
+        profile: Profile,
+    ) -> Result<(), BuildFailure> {
         let error = |error, count| BuildFailure {
             error,
             retained_records: count,
         };
         self.verify(owner).map_err(|e| error(e, self.count))?;
-        if self.state == State::Published {
-            return Ok(());
-        }
-        if self.state != State::Empty {
+        if matches!(profile, Profile::Gp104) && topology.fault_id_base != 0 {
             return Err(error(Error::State, self.count));
+        }
+        if self.check_build_entry(profile)? {
+            return Ok(());
         }
         self.state = State::Building;
         let built = (|| -> Result<(), Error> {
             let mut highest = None;
-            let mut engines = topology.engines();
+            let mut engines = topology.engines_for(profile);
             for engine in engines.by_ref() {
                 let engine = engine.map_err(Error::Discovery)?;
                 if self.count + 1 >= N {
@@ -198,6 +255,7 @@ impl<const N: usize> EngineCache<N> {
         })();
         match built {
             Ok(()) => {
+                self.published_profile = profile_tag(profile);
                 self.state = State::Published;
                 Ok(())
             }
@@ -244,9 +302,10 @@ impl<const N: usize> EngineCache<N> {
         Ok(())
     }
     fn erase(&mut self) {
-        self.records.fill(EngineRecord::EMPTY);
+        super::fill_slice(&mut self.records, EngineRecord::EMPTY);
         self.count = 0;
         self.software_source = None;
+        self.published_profile = 0;
         self.state = State::Empty;
     }
 }
@@ -555,6 +614,191 @@ mod tests {
         assert_eq!(
             strict.construct(owner, &topology).unwrap_err().error,
             Error::Discovery(engine_discovery::Error::UnknownEngine)
+        );
+    }
+
+    fn gp104_test_topology(fault_id_base: u8) -> Topology {
+        let mut device_words = [0; 64];
+        device_words[..6].copy_from_slice(&[
+            0x8000_003e | (2 << 21) | (1 << 9) | (2 << 15),
+            0x8000_0003,
+            5 | (0x10 << 3),
+            0x8000_003e | (2 << 26) | (3 << 21) | (7 << 9) | (8 << 15),
+            0x8000_0003 | (19 << 2),
+            5 | (2 << 26) | (0x20 << 3),
+        ]);
+        let mut runlist_masks = [0; 16];
+        runlist_masks[0] = (1 << 2) | (1 << 3);
+        runlist_masks[1] = 1 << 3;
+        Topology {
+            pbdma_count: 2,
+            fault_id_base,
+            runlist_masks,
+            device_words,
+            skip_unknown_devices: false,
+        }
+    }
+
+    fn expected_hardware_records(topology: &Topology, profile: Profile) -> Vec<[u8; 100]> {
+        let mut records: Vec<EngineRecord> = topology
+            .engines_for(profile)
+            .map(|r| EngineRecord::from_hardware(r.unwrap()))
+            .collect();
+        engine_discovery::normalize_copy_pbdmas(&mut records).unwrap();
+        records.iter().map(|r| r.to_bytes()).collect()
+    }
+
+    fn published_record_bytes<const CAP: usize>(
+        cache: &EngineCache<CAP>,
+        owner: Owner,
+        limit: Option<usize>,
+    ) -> Vec<[u8; 100]> {
+        let view = cache.published(owner).unwrap();
+        let records = view.records();
+        let take = limit.unwrap_or(records.len());
+        records.iter().take(take).map(|r| r.to_bytes()).collect()
+    }
+
+    #[test]
+    fn construct_for_gp104_uses_profile_specific_engine_decoding() {
+        let topology = gp104_test_topology(0);
+        let expected = expected_hardware_records(&topology, Profile::Gp104);
+        let gv100 = expected_hardware_records(&topology, Profile::Gv100);
+        assert_eq!(expected.len(), 2);
+        assert_ne!(expected, gv100);
+
+        let mut cache = EngineCache::<8>::new(GpuId(9)).unwrap();
+        let owner = cache.owner();
+        assert_eq!(
+            cache.construct_for(owner, &gp104_test_topology(7), Profile::Gp104),
+            Err(BuildFailure {
+                error: Error::State,
+                retained_records: 0,
+            })
+        );
+        cache
+            .construct_for(owner, &topology, Profile::Gp104)
+            .unwrap();
+        assert_eq!(
+            published_record_bytes(&cache, owner, Some(expected.len())),
+            expected
+        );
+        // Once published, a GP104 snapshot with a nonzero fault_id_base is still rejected.
+        assert_eq!(
+            cache.construct_for(owner, &gp104_test_topology(7), Profile::Gp104),
+            Err(BuildFailure {
+                error: Error::State,
+                retained_records: expected.len() + 1,
+            })
+        );
+        assert_eq!(
+            published_record_bytes(&cache, owner, Some(expected.len())),
+            expected
+        );
+    }
+
+    #[test]
+    fn discover_for_gp104_uses_gp104_profile_and_zero_fault_id_base() {
+        let mut io = DiscoveryRegisters {
+            topology: gp104_test_topology(7),
+            reads: 0,
+            fail: false,
+        };
+        let mut scratch = Topology {
+            pbdma_count: 0,
+            fault_id_base: 0x55,
+            runlist_masks: [0; 16],
+            device_words: [0; 64],
+            skip_unknown_devices: false,
+        };
+        let mut cache = EngineCache::<8>::new(GpuId(10)).unwrap();
+        let owner = cache.owner();
+        cache
+            .discover_for(
+                owner,
+                &mut io,
+                RuntimeVariant::PfMonolithic,
+                Profile::Gp104,
+                &mut scratch,
+            )
+            .unwrap();
+        assert_eq!(scratch.fault_id_base, 0);
+        let expected = expected_hardware_records(&gp104_test_topology(0), Profile::Gp104);
+        assert_eq!(
+            published_record_bytes(&cache, owner, Some(expected.len())),
+            expected
+        );
+    }
+
+    #[test]
+    fn published_cache_rejects_mismatched_profile_and_stays_idempotent_for_same_profile() {
+        let topo = gp104_test_topology(0);
+        let mut cache = EngineCache::<8>::new(GpuId(11)).unwrap();
+        let owner = cache.owner();
+        cache.construct_for(owner, &topo, Profile::Gp104).unwrap();
+        let before = published_record_bytes(&cache, owner, None);
+        let mut io = DiscoveryRegisters {
+            topology: gp104_test_topology(7),
+            reads: 0,
+            fail: false,
+        };
+        let mut scratch = Topology {
+            pbdma_count: 0,
+            fault_id_base: 0,
+            runlist_masks: [0; 16],
+            device_words: [0; 64],
+            skip_unknown_devices: false,
+        };
+
+        // Matching profile stays idempotent with zero MMIO reads.
+        assert_eq!(cache.construct_for(owner, &topo, Profile::Gp104), Ok(()));
+        assert_eq!(
+            cache.discover_for(
+                owner,
+                &mut io,
+                RuntimeVariant::PfMonolithic,
+                Profile::Gp104,
+                &mut scratch,
+            ),
+            Ok(())
+        );
+        assert_eq!(io.reads, 0);
+
+        // Mismatched profile fails closed with Error::State and preserves published records.
+        let retained = before.len();
+        assert_eq!(
+            cache.construct_for(owner, &topo, Profile::Gv100),
+            Err(BuildFailure {
+                error: Error::State,
+                retained_records: retained,
+            })
+        );
+        assert_eq!(
+            cache.discover_for(
+                owner,
+                &mut io,
+                RuntimeVariant::PfMonolithic,
+                Profile::Gv100,
+                &mut scratch,
+            ),
+            Err(BuildFailure {
+                error: Error::State,
+                retained_records: retained,
+            })
+        );
+        assert_eq!(io.reads, 0);
+        assert_eq!(published_record_bytes(&cache, owner, None), before);
+
+        // clear() resets published_profile so the other profile can be built cleanly.
+        cache.clear(owner).unwrap();
+        assert_eq!(cache.published_profile, 0);
+        assert_eq!(cache.construct_for(owner, &topo, Profile::Gv100), Ok(()));
+        assert_eq!(
+            cache.construct_for(owner, &topo, Profile::Gp104),
+            Err(BuildFailure {
+                error: Error::State,
+                retained_records: retained,
+            })
         );
     }
 }

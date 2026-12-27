@@ -5,6 +5,11 @@ import subprocess
 import tempfile
 import unittest
 
+if __package__:
+    from .cc_helper import cc_cmd, run_probe
+else:
+    from cc_helper import cc_cmd, run_probe
+
 ROOT = Path(__file__).resolve().parents[2] / "kernel-open/nvidia-modeset"
 MOCK = r'''
 #include <assert.h>
@@ -45,7 +50,7 @@ static int closes;
 /* the real one takes both locks */
 static void kms_close_device(struct nv_rs_kms_device *d) { (void)d; assert(!nv_rs_kms_lock && !nv_rs_modeset_owner_lock); closes++; }
 static bool nv_rs_modeset_get_device_info(struct nv_rs_modeset_file *f, u32 h, void *a, void *b, void *c,
-					  struct nv_rs_kms_device **out)
+	struct nv_rs_kms_device **out)
 {
 	(void)a; (void)b; (void)c;
 	if (h != 1 || freed) return false;
@@ -143,9 +148,9 @@ class IdleBaseChannelTests(unittest.TestCase):
         handler = code[start:end]
         with tempfile.TemporaryDirectory() as tmp:
             probe = Path(tmp) / 'probe'
-            subprocess.run(['cc', '-std=c11', '-Wall', '-Werror', '-x', 'c', '-', '-o', str(probe)],
+            subprocess.run([*cc_cmd(), '-std=c11', '-Wall', '-Werror', '-x', 'c', '-', '-o', str(probe)],
                            input='\n'.join((MOCK, handler, CASES)), text=True, check=True)
-            subprocess.run([probe], cwd=tmp, check=True)
+            run_probe(probe, 'idle_base_channel', cwd=tmp)
 
 
 if __name__ == '__main__':

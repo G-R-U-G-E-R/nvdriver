@@ -15,6 +15,7 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 MIB = 1 << 20
+SUBPROCESS_TIMEOUT = 60
 
 
 class StrideSweepTests(unittest.TestCase):
@@ -25,9 +26,10 @@ class StrideSweepTests(unittest.TestCase):
         cls.tool = cls.dir / "cuda-stride-sweep"
         cls.fake = cls.dir / "libcuda-fake.so"
         subprocess.run(["cc", "-O2", "-Wall", "-Wextra", "-Werror", str(ROOT / "tools/cuda_stride_sweep.c"),
-                        "-ldl", "-lm", "-o", str(cls.tool)], check=True)
+                        "-ldl", "-lm", "-o", str(cls.tool)], check=True, timeout=SUBPROCESS_TIMEOUT)
         subprocess.run(["cc", "-O2", "-Wall", "-Wextra", "-shared", "-fPIC",
-                        str(Path(__file__).with_name("cuda_stride_sweep_fake.c")), "-o", str(cls.fake)], check=True)
+                        str(Path(__file__).with_name("cuda_stride_sweep_fake.c")), "-o", str(cls.fake)],
+                       check=True, timeout=SUBPROCESS_TIMEOUT)
 
     @classmethod
     def tearDownClass(cls):
@@ -43,7 +45,10 @@ class StrideSweepTests(unittest.TestCase):
         if "FAKE_VIRTUAL_MS_STEP" in clean:
             clean["LD_PRELOAD"] = str(self.fake)     # the fake's clock_gettime replaces the tool's
         kwargs.setdefault("stdout", subprocess.PIPE)
-        return subprocess.run(command, stderr=subprocess.PIPE, text=True, timeout=timeout, env=clean, **kwargs)
+        check = kwargs.pop("check", False)
+        return subprocess.run(
+            command, stderr=subprocess.PIPE, text=True, check=check, timeout=timeout, env=clean, **kwargs
+        )
 
     @staticmethod
     def parse(text):
@@ -137,7 +142,7 @@ class StrideSweepTests(unittest.TestCase):
         for name in ("cuda_stride_sweep.c", "cuda_ptx_target.h"):
             shutil.copy(ROOT / "tools" / name, checkout / "tools" / name)
         for command in commands:
-            subprocess.run(command.split(), cwd=checkout, check=True)
+            subprocess.run(command.split(), cwd=checkout, check=True, timeout=SUBPROCESS_TIMEOUT)
         self.assertTrue(os.access(checkout / "target/hardware-hello/cuda-stride-sweep", os.X_OK))
 
     def test_legacy_section_does_not_claim_the_report_method(self):
@@ -295,7 +300,8 @@ class StrideSweepTests(unittest.TestCase):
         path = self.dir / "launch.csv"
         path.write_text(done.stdout)
         compare = subprocess.run(["python3", str(ROOT / "tools/compare_stride_sweeps.py"), str(path), str(path)],
-                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                 check=False, timeout=SUBPROCESS_TIMEOUT)
         self.assertNotEqual(compare.returncode, 0)
         self.assertIn("no sweep rows", compare.stderr)
 
@@ -460,7 +466,8 @@ class StrideSweepTests(unittest.TestCase):
         path = self.dir / "pattern.csv"
         path.write_text(done.stdout)
         compare = subprocess.run(["python3", str(ROOT / "tools/compare_stride_sweeps.py"), str(path), str(path)],
-                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                 check=False, timeout=SUBPROCESS_TIMEOUT)
         self.assertNotEqual(compare.returncode, 0)
         self.assertIn("no sweep rows", compare.stderr)
 
@@ -574,6 +581,44 @@ class StrideSweepTests(unittest.TestCase):
         trace.unlink(missing_ok=True)
         done = self.run_tool(*args, env=dict(env or {}, FAKE_TRACE=str(trace)), **kwargs)
         return done, trace.read_text().splitlines()
+
+    def test_library_closes_once_after_device_cleanup(self):
+        wrapper = self.dir / "wrap-dlclose.c"
+        tool = self.dir / "cuda-stride-sweep-wrapped"
+        missing = self.dir / "libcuda-missing.so"
+        wrapper.write_text(r"""
+#undef dlclose
+#include <dlfcn.h>
+#include <stdio.h>
+#include <stdlib.h>
+int trace_dlclose(void *handle)
+{
+    FILE *f = fopen(getenv("FAKE_TRACE"), "a");
+    if (!f)
+        abort();
+    fputs("dlclose\n", f);
+    fclose(f);
+    return dlclose(handle);
+}
+""")
+        subprocess.run(["cc", "-Wall", "-Wextra", "-Werror", "-Ddlclose=trace_dlclose",
+                        str(ROOT / "tools/cuda_stride_sweep.c"), str(wrapper), "-ldl", "-lm", "-o", str(tool)],
+                       check=True, timeout=60)
+        subprocess.run(["cc", "-shared", "-fPIC", "-DcuInit=missing_cuInit",
+                        str(Path(__file__).with_name("cuda_stride_sweep_fake.c")), "-o", str(missing)],
+                       check=True, timeout=60)
+        cases = (
+            ("success", self.SMALL, {}, self.fake, 0, self.ACQUIRE + self.RELEASE),
+            ("fatal launch", self.SMALL, {"FAKE_FAIL_READ_AT": "3"}, self.fake, 1, self.ACQUIRE + self.RELEASE),
+            ("missing symbol", self.SMALL, {}, missing, 1, []),
+            ("CSV open", self.SMALL + ("--csv", str(self.dir / "missing-dir/out.csv")), {}, self.fake, 1, []),
+        )
+        for label, args, env, library, code, events in cases:
+            with self.subTest(label=label), mock.patch.object(self, "tool", tool), \
+                    mock.patch.object(self, "fake", library):
+                result, trace = self.traced(*args, env=env)
+                self.assertEqual(result.returncode, code, result.stderr)
+                self.assertEqual(trace, events + ["dlclose"])
 
     def test_successful_run_releases_in_the_same_order_as_before(self):
         done, trace = self.traced(*self.SMALL)

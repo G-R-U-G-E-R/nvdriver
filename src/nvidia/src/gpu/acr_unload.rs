@@ -103,6 +103,8 @@ const RESET_ALLOWED: u32 = 0x3c4;
 const DMA_WORDS: u32 = 0x10_ae00;
 const REG_10AE24: u32 = 0x10_ae24;
 const REG_1221FC: u32 = 0x12_21fc;
+/// Bit 24 is set before the PreOS image starts; its meaning is not known.
+const REG_137650: u32 = 0x13_7650;
 const BOOT0: u32 = 0;
 
 /// Services of other objects beyond those of the Load step. The PMU class
@@ -125,7 +127,7 @@ pub trait Services: acr_load::Services + acr_wpr_region::Services {
 /// The bytes of the PMU Falcon object the chain reads or keeps.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PmuFalcon {
-    /// Saved, cleared for the run and restored.
+    /// The launcher runs with these two clear and leaves the caller's as they were.
     pub byte_3a7: bool,
     pub byte_3aa: bool,
     /// Set: no idle wait.
@@ -150,6 +152,8 @@ pub struct PmuState {
     pub dma_addresses_published: bool,
     /// This ACR image observed a reset and halted after launch.
     pub stop_confirmed: bool,
+    /// Set right before writing the DMA boot descriptor into PMU DMEM.
+    pub descriptor_written: bool,
 }
 
 /// OBJACR bytes.
@@ -620,7 +624,7 @@ pub fn launch_hs<S: Services>(
     descriptor: &[u8; 0x54],
 ) -> Result<NvStatus, Error> {
     launch(
-        io, pack, workspace, scratch, state, pmu_state, inputs, descriptor, IMAGE_TYPE,
+        io, pack, workspace, scratch, state, pmu_state, inputs, descriptor, IMAGE_TYPE, true,
     )
 }
 
@@ -634,6 +638,34 @@ pub fn loader_scratch_bytes(pack: &Pack<'_>) -> Result<usize, Error> {
     bytes
         .checked_add(flcn::SMALL_RECORD_BYTES)
         .ok_or(Error::Buffer)
+}
+
+/// Unpack, decode, and bounds-check the PMU generic bootloader used by `launch_hs`.
+pub fn validate_loader<'a>(
+    pack: &Pack<'_>,
+    workspace: &mut Workspace,
+    scratch: &'a mut [u8],
+    max_imem_words: u32,
+) -> Result<Result<(&'a [u8], u32, u32), NvStatus>, Error> {
+    let header = pack.descriptor(LOADER_HEADER).ok_or(Error::Layout)?;
+    let code = pack.descriptor(LOADER_CODE).ok_or(Error::Layout)?;
+    let code_bytes = code.header.decoded_size as usize;
+    let (code_area, rest) = scratch
+        .split_at_mut_checked(code_bytes)
+        .ok_or(Error::Buffer)?;
+    let small = rest
+        .get_mut(..flcn::SMALL_RECORD_BYTES)
+        .ok_or(Error::Buffer)?;
+    let words: [u32; 4] = flcn::words(flcn::small::<16>(&header, workspace, small)?);
+    flcn::decode(&code, code_area, code_bytes, workspace)?;
+    let (entry, bytes) = (words[0], words[3]);
+    if bytes & 0xff != 0 {
+        return Ok(Err(NvStatus(0x40)));
+    }
+    if bytes as usize > code_bytes || bytes >> 2 > max_imem_words {
+        return Err(Error::Buffer);
+    }
+    Ok(Ok((code_area, entry, bytes)))
 }
 
 /// _nv000286rm on a cold GP104 with both Devinit mappings present. The local
@@ -715,6 +747,7 @@ where
         &Inputs,
         &[u8; 0x54],
         u32,
+        bool,
     ) -> Result<NvStatus, Error>,
 {
     // `_nv000286rm` ignores the return from its PMU+310 callback and proceeds
@@ -731,14 +764,58 @@ where
         inputs,
         descriptor,
         super::vbios_devinit::PMU_IMAGE_TYPE_DEVINIT,
+        true,
     )?;
     let posted = super::vbios_devinit::is_gpu_posted(io);
     pmu_state.word_f60 = NO_IMAGE;
     Ok(if posted? { status } else { acr_load::GENERIC })
 }
 
-/// PMU+2e0, _nv052043rm(gpu, pmu, descriptor, 4, 1, 1, 0, 1, image_type, 0, 0).
-/// `scratch` holds the boot loader code and one small record.
+/// The register work of PMU PostUnload `_nv052515rm` (PMU+3a8) on a GV100: it starts the ROM's PreOS image, which then
+/// runs the fan, and leaves it running. `None`: a GPU flag makes stock leave the PMU alone (a1ab84-a1abdd). The caller
+/// must refuse other chips, GPU+90e and GPU+4de4's high byte, and wait for bit 8 of `MAILBOX0`: `OK` is only the start.
+/// `descriptor`: `build_preos_desc`. The image may read both buffers after the return.
+#[allow(clippy::too_many_arguments)]
+pub fn gv100_start_preos<S: Services>(
+    io: &mut S,
+    pack: &Pack<'_>,
+    workspace: &mut Workspace,
+    scratch: &mut [u8],
+    state: &mut PmuFalcon,
+    pmu_state: &mut PmuState,
+    inputs: &Inputs,
+    descriptor: &[u8; 0x54],
+) -> Result<Option<NvStatus>, Error> {
+    if inputs.gpu_69e4 == 1 || inputs.gpu_4de4 || !inputs.gpu.byte_915 || inputs.gpu.byte_918 {
+        return Ok(None);
+    }
+    // PMU+2d8, _nv052266rm: also forgets the word PMU+2d0 saved.
+    let falcon = pmu();
+    pmu_state.saved_mailbox = None;
+    let value = flcn::rd(io, &falcon, flcn::MAILBOX0)?;
+    flcn::wr(io, &falcon, flcn::MAILBOX0, value & !0x300)?;
+    // Slot +50 of the object at Pmgr+2d8, _nv049479rm on a GV100.
+    let value = io.read32(REG_137650)?;
+    io.write32(REG_137650, value | 1 << 24)?;
+    io.delay_us(10)?;
+    launch(
+        io,
+        pack,
+        workspace,
+        scratch,
+        state,
+        pmu_state,
+        inputs,
+        descriptor,
+        super::vbios_devinit::PMU_IMAGE_TYPE_PREOS,
+        false,
+    )
+    .map(Some)
+}
+
+/// PMU+2e0, _nv052043rm(gpu, pmu, descriptor, 4, 1, 1, 0, wait, image_type, 0, 0).
+/// `scratch` holds the boot loader code and one small record. Without `wait_for_halt`
+/// (argument 8, a1b5bb) it returns after the start and leaves IRQSCLR alone.
 #[allow(clippy::too_many_arguments)]
 fn launch<S: Services>(
     io: &mut S,
@@ -750,8 +827,10 @@ fn launch<S: Services>(
     inputs: &Inputs,
     descriptor: &[u8; 0x54],
     image_type: u32,
+    wait_for_halt: bool,
 ) -> Result<NvStatus, Error> {
     pmu_state.dma_addresses_published = false;
+    pmu_state.descriptor_written = false;
     let falcon = pmu();
     if !inputs.mc_present {
         return Ok(NvStatus::NOT_SUPPORTED);
@@ -764,27 +843,18 @@ fn launch<S: Services>(
         pmu_state.saved_mailbox = Some(flcn::rd(io, &falcon, flcn::MAILBOX0)?);
     }
     // The records the constructor part _nv051982rm unpacked.
-    let header = pack.descriptor(LOADER_HEADER).ok_or(Error::Layout)?;
-    let code = pack.descriptor(LOADER_CODE).ok_or(Error::Layout)?;
-    let code_bytes = code.header.decoded_size as usize;
-    let (code_area, rest) = scratch
-        .split_at_mut_checked(code_bytes)
-        .ok_or(Error::Buffer)?;
-    let small = rest
-        .get_mut(..flcn::SMALL_RECORD_BYTES)
-        .ok_or(Error::Buffer)?;
-    let words: [u32; 4] = flcn::words(flcn::small::<16>(&header, workspace, small)?);
-    flcn::decode(&code, code_area, code_bytes, workspace)?;
-    let (entry, bytes) = (words[0], words[3]);
-    if bytes & 0xff != 0 {
-        return Ok(NvStatus(0x40));
-    }
-    if bytes as usize > code_bytes || bytes >> 2 > inputs.max_imem_words {
-        return Err(Error::Buffer);
-    }
-    let saved = (state.byte_3a7, state.byte_3aa);
-    state.byte_3a7 = false;
-    state.byte_3aa = false;
+    let (code_area, entry, bytes) =
+        match validate_loader(pack, workspace, scratch, inputs.max_imem_words)? {
+            Ok(parsed) => parsed,
+            Err(status) => return Ok(status),
+        };
+    // Stock clears both for the run (a1b27c, a1b28d) and restores them on every exit after that
+    // (a1b5d6-a1b5e4). A copy does the same, also when a register access fails.
+    let state = &PmuFalcon {
+        byte_3a7: false,
+        byte_3aa: false,
+        ..*state
+    };
     acr_load::mc_gate(io, inputs.gpu_997)?;
     // Keep the launcher status and MMIO order. Use the observations for teardown.
     let hold = reset(io, &falcon, state, inputs, false)?;
@@ -803,6 +873,7 @@ fn launch<S: Services>(
     // Set first: a transfer that fails part-way may have sent an address.
     pmu_state.dma_addresses_published = true;
     // The status of the descriptor transfer is only logged.
+    pmu_state.descriptor_written = true;
     acr_load::dmem(io, &falcon, 0, descriptor)?;
     let hardware = flcn::rd(io, &falcon, HWCFG)?;
     flcn::imem(
@@ -826,14 +897,16 @@ fn launch<S: Services>(
     flcn::wr(io, &falcon, flcn::CPUCTL, value | flcn::CPUCTL_STARTCPU)?;
     pmu_state.byte_42f = true;
     pmu_state.word_f60 = image_type;
-    let (status, stopped) = wait_acr_stop(io, &falcon, hold, release)?;
+    let (status, stopped) = if wait_for_halt {
+        wait_acr_stop(io, &falcon, hold, release)?
+    } else {
+        (NvStatus::OK, false)
+    };
     pmu_state.stop_confirmed = stopped;
-    if status == NvStatus::OK {
+    if wait_for_halt && status == NvStatus::OK {
         flcn::wr(io, &falcon, IRQSCLR, 0x10)?;
         pmu_state.byte_42f = false;
     }
-    state.byte_3a7 = saved.0;
-    state.byte_3aa = saved.1;
     Ok(status)
 }
 
@@ -981,6 +1054,7 @@ fn unlock<S: Services>(
             inputs,
             &descriptor,
             IMAGE_TYPE,
+            true,
         )?;
         if status != NvStatus::OK {
             break 'run status;

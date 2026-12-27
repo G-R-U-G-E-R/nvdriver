@@ -654,7 +654,6 @@ struct DeviceSlot {
     session_handle: u64,
     gpu_index: usize,
     retiring: bool,
-    owns_page_fault_intr: bool,
     prefetch_faults_enabled: bool,
 }
 
@@ -1020,6 +1019,7 @@ struct RetainedChannelSlot {
     owner: BridgeOwner,
     stopped: bool,
     bound_resources: u32,
+    work_submit_token: u32,
 }
 
 #[allow(dead_code)]
@@ -1211,7 +1211,15 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
             handle,
             UvmPlatformInfo {
                 ats_supported: u8::from(self.ats_supported),
+                #[cfg(nv_rs_uvm_abi_620)]
+                non_ats_device_present: u8::from(
+                    !self.ats_supported && self.gpus.iter().any(Option::is_some),
+                ),
                 conf_computing_enabled: u8::from(self.conf_computing_enabled),
+                #[cfg(nv_rs_uvm_abi_620)]
+                tdisp_enabled: 0,
+                #[cfg(nv_rs_uvm_abi_620)]
+                cdmm_enabled: 0,
             },
         ))
     }
@@ -1305,7 +1313,6 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
                     session_handle: session,
                     gpu_index,
                     retiring: false,
-                    owns_page_fault_intr: false,
                     prefetch_faults_enabled: false,
                 });
                 return Ok(handle);
@@ -1426,6 +1433,8 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
             gpu_conf_compute_caps: UvmGpuConfComputeCaps {
                 b_conf_computing_enabled: u8::from(self.conf_computing_enabled),
                 b_key_rotation_enabled: 0,
+                #[cfg(nv_rs_uvm_abi_620)]
+                bmsai_enabled: 0,
             },
             sysmem_link: UvmLinkType::Pcie as u32,
             sysmem_link_rate_mbps: 16_000,
@@ -1442,6 +1451,10 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
             cdmm_enabled: 0,
             nvl_direct_connect: 0,
             nvl_direct_connect_memory_window_start: 0,
+            #[cfg(nv_rs_uvm_abi_620)]
+            gpu_arch_is_zero_fb: u8::from(g.is_zero_fb()),
+            #[cfg(nv_rs_uvm_abi_620)]
+            fla_window_for_cpu_mem_node: Default::default(),
         })
     }
 
@@ -1528,15 +1541,14 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
         })
     }
 
-    /// `nvUvmInterfaceOwnPageFaultIntr` (`nv_uvm_interface.c:832-846`).
-    pub fn own_page_fault_intr(&mut self, device: u64, own: bool) -> NvStatus {
-        for d in self.devices.iter_mut().flatten() {
-            if d.handle == device {
-                d.owns_page_fault_intr = own;
-                return NvStatus::OK;
-            }
-        }
-        NV_ERR_INVALID_OBJECT_HANDLE
+    /// `nvUvmInterfaceOwnPageFaultIntr` (`nv_uvm_interface.c:832-846`). Returns the device's GPU id, whose ring
+    /// the caller hands over (`kgmmuChangeReplayableFaultOwnership_GV100` acts per GPU and keeps the owner there,
+    /// in `uvmSharedIntrRmOwnsMask`, not per device).
+    pub fn own_page_fault_intr(&self, device: u64) -> Result<u32, NvStatus> {
+        Ok(self
+            .device_gpu(device)
+            .map_err(|_| NV_ERR_INVALID_OBJECT_HANDLE)?
+            .gpu_id)
     }
 
     /// `nvUvmInterfaceGetP2PCaps` (`nv_uvm_interface.c:379-398`).
@@ -1780,12 +1792,34 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
         vidmem_aperture: bool,
         pasid: u32,
     ) -> Result<u64, NvStatus> {
+        self.set_page_directory_after(
+            va_space,
+            phys_address,
+            num_entries,
+            vidmem_aperture,
+            pasid,
+            || Ok(()),
+        )
+    }
+
+    /// Publishes the page directory only after `confirm` succeeds so a failed
+    /// hardware-owner update leaves the previously published root intact.
+    pub fn set_page_directory_after(
+        &mut self,
+        va_space: u64,
+        phys_address: u64,
+        num_entries: u32,
+        vidmem_aperture: bool,
+        pasid: u32,
+        confirm: impl FnOnce() -> Result<(), NvStatus>,
+    ) -> Result<u64, NvStatus> {
         if num_entries == 0 || (phys_address & 0xfff) != 0 {
             return Err(NvStatus::INVALID_ARGUMENT);
         }
         self.check_address_space_active(va_space)?;
         for slot in self.address_spaces.iter_mut().flatten() {
             if slot.handle == va_space {
+                confirm()?;
                 slot.last_vidmem_pde3 = slot.vidmem_recovery_pde3();
                 slot.page_dir = Some(UvmPageDirectoryRoot {
                     phys: phys_address,
@@ -2909,6 +2943,7 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
                     owner,
                     stopped: false,
                     bound_resources: 0,
+                    work_submit_token: 0,
                 });
                 return Ok(handle);
             }
@@ -2943,6 +2978,35 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
         free_first(&mut self.retained_channels, |c| {
             c.handle == retained_channel
         })
+    }
+
+    /// Work-submission metadata for a retained channel: the BAR0 base of the
+    /// channel's VA space and a pointer to the token cell owned by the
+    /// retained-channel slot, seeded with the work-submit token RM returns
+    /// for the channel (published by the caller).
+    /// The cell stays valid until `release_channel` clears the slot.
+    pub fn retained_channel_submission(
+        &mut self,
+        retained_channel: u64,
+        token: u32,
+    ) -> Option<(u64, *mut u32)> {
+        let va_space = self
+            .retained_channels
+            .iter()
+            .flatten()
+            .find(|c| c.handle == retained_channel)
+            .map(|c| c.va_space_handle)?;
+        let bar0 = self
+            .vas_hw_info(va_space)
+            .map(|(_, bar0, _, _)| bar0 as u64)
+            .unwrap_or(0);
+        for slot in self.retained_channels.iter_mut().flatten() {
+            if slot.handle == retained_channel {
+                slot.work_submit_token = token;
+                return Some((bar0, &mut slot.work_submit_token as *mut u32));
+            }
+        }
+        None
     }
 
     /// `nvUvmInterfacePagingChannelsMap` (`nv_uvm_interface.c:1529-1550`).
@@ -3878,9 +3942,7 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
         if status != NvStatus::OK {
             return status;
         }
-        for (o, &i) in output.iter_mut().zip(input.iter()) {
-            *o = core::hint::black_box(i);
-        }
+        crate::le::idx::copy(output, input);
         NvStatus::OK
     }
 
@@ -3897,9 +3959,7 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
         {
             return NV_ERR_INVALID_OBJECT_HANDLE;
         }
-        for (o, &i) in output.iter_mut().zip(input.iter()) {
-            *o = core::hint::black_box(i);
-        }
+        crate::le::idx::copy(output, input);
         NvStatus::OK
     }
 
@@ -3913,9 +3973,7 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
         {
             return NV_ERR_INVALID_OBJECT_HANDLE;
         }
-        for b in auth_tag.iter_mut() {
-            *b = core::hint::black_box(0);
-        }
+        crate::le::idx::zero(auth_tag);
         NvStatus::OK
     }
 
@@ -4266,6 +4324,39 @@ mod tests {
 
     use super::*;
     use crate::gpu::multi_gpu::{arch_nvlink_uvm_type, nvlink_line_rate_mbps};
+
+    #[test]
+    fn retained_channel_submission_exposes_seeded_token_cell() {
+        let mut reg = UvmInterfaceRegistry::new(false, false);
+        let uuid = [0x43; 16];
+        reg.add_probed_gpu(UvmGpuDescriptor::tesla_v100_32gb(uuid))
+            .unwrap();
+        let (session, _) = reg.session_create().unwrap();
+        let device = reg.device_create(session, &uuid).unwrap();
+        let (vas, _) = reg.address_space_create(device, 0, 1 << 49, false).unwrap();
+        let rch = reg
+            .retain_channel(vas, 0xc1d0_0001, 0xaaaa_0001, BridgeOwner::default())
+            .unwrap();
+        let expect_bar0 = reg
+            .vas_hw_info(vas)
+            .map(|(_, bar0, _, _)| bar0 as u64)
+            .unwrap_or(0);
+        let cell = |reg: &UvmInterfaceRegistry| {
+            reg.retained_channels
+                .iter()
+                .flatten()
+                .find(|c| c.handle == rch)
+                .map(|c| c.work_submit_token)
+        };
+        let (bar0, token) = reg.retained_channel_submission(rch, 0x4000_0007).unwrap();
+        assert_eq!(bar0, expect_bar0);
+        assert_eq!(cell(&reg), Some(0x4000_0007));
+        // A later submission re-seeds the same cell.
+        let (_, token2) = reg.retained_channel_submission(rch, 0x4000_0009).unwrap();
+        assert_eq!(token2, token);
+        assert_eq!(cell(&reg), Some(0x4000_0009));
+        assert!(reg.retained_channel_submission(0x9999, 1).is_none());
+    }
 
     #[test]
     fn duped_memory_rechecks_user_handles_and_returns_its_pin() {
@@ -4716,8 +4807,10 @@ mod tests {
         assert_eq!(reg.register_uvm_callbacks(0xfeed_face), NV_ERR_IN_USE);
         assert!(reg.uvm_callbacks_registered());
 
-        reg.add_probed_gpu(UvmGpuDescriptor::tesla_v100_32gb(uuid0))
-            .unwrap();
+        // a GPU id of its own, so the ownership check below sees the registered GPU's
+        let mut desc0 = UvmGpuDescriptor::tesla_v100_32gb(uuid0);
+        desc0.gpu_id = 7;
+        reg.add_probed_gpu(desc0).unwrap();
         reg.add_probed_gpu(UvmGpuDescriptor::tesla_v100_32gb(uuid1))
             .unwrap();
 
@@ -4737,6 +4830,8 @@ mod tests {
         let (sess, pinfo) = reg.session_create().unwrap();
         assert_eq!(pinfo.ats_supported, 0);
         assert_eq!(pinfo.conf_computing_enabled, 0);
+        #[cfg(nv_rs_uvm_abi_620)]
+        assert_eq!(pinfo.non_ats_device_present, 1);
         let d0 = reg.device_create(sess, &uuid0).unwrap();
         let d1 = reg.device_create(sess, &uuid1).unwrap();
 
@@ -4764,7 +4859,11 @@ mod tests {
             reg.get_nvlink_info(d0).unwrap().b_nvlink_recovery_enabled,
             0
         );
-        assert_eq!(reg.own_page_fault_intr(d0, true), NvStatus::OK);
+        assert_eq!(reg.own_page_fault_intr(d0), Ok(7));
+        assert_eq!(
+            reg.own_page_fault_intr(0x5555),
+            Err(NV_ERR_INVALID_OBJECT_HANDLE)
+        );
 
         // P2P NVLink2 caps between two V100s.
         let link = PeerLink {
@@ -4789,6 +4888,54 @@ mod tests {
         assert_eq!(
             reg.set_page_directory(vas, 0x10_0000, 512, true, 0),
             Ok(0x10_0000)
+        );
+        // Validation errors reject before invoking the hardware confirmation closure.
+        let mut called = false;
+        assert_eq!(
+            reg.set_page_directory_after(vas, 0x20_0001, 256, false, 1, || {
+                called = true;
+                Ok(())
+            }),
+            Err(NvStatus::INVALID_ARGUMENT)
+        );
+        assert!(!called);
+        assert_eq!(
+            reg.set_page_directory_after(vas + 99, 0x20_0000, 256, false, 1, || {
+                called = true;
+                Ok(())
+            }),
+            Err(NV_ERR_INVALID_OBJECT_HANDLE)
+        );
+        assert!(!called);
+
+        // A failed hardware confirmation leaves the published root and recovery PDE3 intact.
+        let timeout = crate::rmapi::status::TIMEOUT;
+        assert_eq!(
+            reg.set_page_directory_after(vas, 0x20_0000, 256, false, 1, || Err(timeout)),
+            Err(timeout)
+        );
+        let slot = reg
+            .address_spaces
+            .iter()
+            .flatten()
+            .find(|s| s.handle == vas)
+            .unwrap();
+        assert_eq!(
+            (
+                slot.page_dir,
+                slot.last_vidmem_pde3,
+                slot.page_dir_entries,
+                slot.page_dir_pasid,
+            ),
+            (
+                Some(UvmPageDirectoryRoot {
+                    phys: 0x10_0000,
+                    vidmem: true,
+                }),
+                0,
+                512,
+                0,
+            )
         );
         assert_eq!(reg.unset_page_directory(vas), NvStatus::OK);
 
@@ -5722,6 +5869,8 @@ mod tests {
             (0xc36f, 0xc3b5, 0xc3c0)
         );
         assert_eq!((info.gpc_count, info.tpc_count), (1, 4));
+        #[cfg(nv_rs_uvm_abi_620)]
+        assert_eq!(info.gpu_arch_is_zero_fb, 1);
 
         // Zero FB: queryFbInfo leaves every field zeroed, never "size - 1" wrapping.
         let fb = reg.get_fb_info(dev).unwrap();
