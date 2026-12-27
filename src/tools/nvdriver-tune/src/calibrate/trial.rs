@@ -4,7 +4,7 @@
 use super::*;
 use std::fs;
 use std::io::Write;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 
 // Test the wire contract against the real no_std state machine without
 // linking the driver into the installed tuner.
@@ -153,23 +153,14 @@ pub fn probe_worker(args: Vec<String>) -> io::Result<f32> {
     }
 }
 
-fn child_probe(g: &DiscoveredGpu, status: u64) -> io::Result<f32> {
+fn child_probe(session: &mut Session<'_>, status: u64) -> io::Result<f32> {
+    let g = session.gpu;
     let mut child = Command::new("/proc/self/exe")
         .args(["__sxm2_probe", &g.id, &g.bdf, &status.to_string()])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .spawn()?;
-    let start = Instant::now();
-    while child.try_wait()?.is_none() {
-        if start.elapsed() >= Duration::from_secs(10) {
-            let _ = child.kill();
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "CUDA probe timed out; stop GPU operations",
-            ));
-        }
-        thread::sleep(Duration::from_millis(25));
-    }
+    session.await_exit(&mut child, Duration::from_secs(10), Child::try_wait)?;
     let output = child.wait_with_output()?;
     if !output.status.success() {
         return Err(io::Error::other("HBM worker failed"));
@@ -203,6 +194,51 @@ impl Drop for Session<'_> {
 }
 
 impl Session<'_> {
+    /// Once the probe owns device handles, even ABORT must wait for reaping.
+    /// A signal delivery alone is not proof that the worker has exited.
+    fn await_exit(
+        &mut self,
+        child: &mut Child,
+        timeout: Duration,
+        mut poll: impl FnMut(&mut Child) -> io::Result<Option<ExitStatus>>,
+    ) -> io::Result<()> {
+        let armed = std::mem::take(&mut self.armed);
+        let start = Instant::now();
+        let error = loop {
+            match poll(child) {
+                Ok(Some(_)) => {
+                    self.armed = armed;
+                    return Ok(());
+                }
+                Err(e) => break e,
+                Ok(None) if start.elapsed() >= timeout => {
+                    break io::Error::new(io::ErrorKind::TimedOut, "CUDA probe timed out");
+                }
+                Ok(None) => thread::sleep(Duration::from_millis(25)),
+            }
+        };
+        // A failed kill can race a normal exit. In either case only a
+        // positive wait result lets Drop cancel the pending step.
+        let kill_error = child.kill().err();
+        let cleanup = Instant::now();
+        loop {
+            if let Ok(Some(_)) = poll(child) {
+                self.armed = armed;
+                return Err(error);
+            }
+            if cleanup.elapsed() >= Duration::from_secs(1) {
+                return Err(io::Error::new(
+                    error.kind(),
+                    format!(
+                        "{error}; CUDA worker {} exit unconfirmed (kill error: {kill_error:?}); no ABORT sent; stop GPU operations and check driver recovery",
+                        child.id()
+                    ),
+                ));
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+    }
+
     fn exchange(&mut self, b: &mut LinuxBackend, previous: u16, next: u16) -> io::Result<u64> {
         let commit = previous == next;
         let from = word(
@@ -354,6 +390,54 @@ pub fn calibrate(
     calibrate_with_probe(b, store, path, target, force, child_probe)
 }
 
+fn confirmed_error(g: &DiscoveredGpu, ndiv: u16, error: io::Error) -> io::Error {
+    io::Error::new(
+        error.kind(),
+        format!(
+            "{}: driver confirmed HBM NDIV {ndiv} (DONE); no factory restore requested; check live clocks and profile before reuse: {error}",
+            g.bdf
+        ),
+    )
+}
+
+fn check_boundary(
+    b: &mut LinuxBackend,
+    list: &[String],
+    cards: &[(DiscoveredGpu, u64, u16)],
+    completed: usize,
+    live: bool,
+) -> io::Result<()> {
+    let mut validate = || -> io::Result<()> {
+        if selectors(b)? != list {
+            return Err(io::Error::other("trial selection changed"));
+        }
+        for (j, (g, token, limit)) in cards.iter().enumerate() {
+            let (phase, n) = if j < completed {
+                (DONE, *limit)
+            } else {
+                (READY, 65)
+            };
+            if selected(b, &g.id)? != *g || read(&endpoint(b, g)?)? != word(*token, phase, n) {
+                return Err(io::Error::other(format!(
+                    "{}: identity or HBM session changed",
+                    g.bdf
+                )));
+            }
+            if live {
+                quiet(b, g, n)?;
+            }
+        }
+        Ok(())
+    };
+    validate().map_err(|error| {
+        cards
+            .iter()
+            .take(completed)
+            .rev()
+            .fold(error, |e, (g, _, n)| confirmed_error(g, *n, e))
+    })
+}
+
 // The CLI holds the session and profile locks over the whole batch. Pin
 // every identity and nonce before the first probe; stop if an earlier GPU
 // has since rolled back or a later one changed or disappeared.
@@ -362,7 +446,7 @@ fn batch(
     store: &mut ProfileStore,
     path: Option<&Path>,
     force: bool,
-    mut probe: impl FnMut(&DiscoveredGpu, u64) -> io::Result<f32>,
+    mut probe: impl FnMut(&mut Session<'_>, u64) -> io::Result<f32>,
 ) -> io::Result<()> {
     let list = selectors(b)?;
     let mut cards = Vec::new();
@@ -384,31 +468,14 @@ fn batch(
         b.ensure_kmsg()?;
     }
     for i in 0..=cards.len() {
-        if selectors(b)? != list {
-            return Err(io::Error::other("trial selection changed"));
-        }
-        for (j, (g, token, limit)) in cards.iter().enumerate() {
-            let (phase, n) = if j < i && path.is_some() {
-                (DONE, *limit)
-            } else {
-                (READY, 65)
-            };
-            if selected(b, &g.id)? != *g || read(&endpoint(b, g)?)? != word(*token, phase, n) {
-                return Err(io::Error::other(format!(
-                    "{}: identity or HBM session changed",
-                    g.bdf
-                )));
-            }
-            if path.is_some() {
-                quiet(b, g, n)?;
-            }
-        }
+        let live = path.is_some();
+        check_boundary(b, &list, &cards, if live { i } else { 0 }, live)?;
         if let Some((g, token, _)) = cards.get(i) {
-            calibrate_with_probe(b, store, path, &g.id, force, |live, status| {
-                if live != g || status & !0xffff != *token {
+            calibrate_with_probe(b, store, path, &g.id, force, |session, status| {
+                if session.gpu != g || status & !0xffff != *token {
                     return Err(io::Error::other("GPU replaced before probe"));
                 }
-                probe(live, status)
+                probe(session, status)
             })
             .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", g.bdf)))?;
         }
@@ -422,7 +489,7 @@ fn calibrate_with_probe(
     path: Option<&Path>,
     target: &str,
     force: bool,
-    mut probe: impl FnMut(&DiscoveredGpu, u64) -> io::Result<f32>,
+    mut probe: impl FnMut(&mut Session<'_>, u64) -> io::Result<f32>,
 ) -> io::Result<()> {
     let g = selected(b, target)?;
     let points = candidates(&g, store, force)?;
@@ -458,7 +525,7 @@ fn calibrate_with_probe(
         } else {
             session.exchange(b, previous, n)?
         };
-        let bw = probe(&g, status)?;
+        let bw = probe(&mut session, status)?;
         quiet(b, &g, n)?;
         if read(&session.path)? != status || !bw.is_finite() || bw <= 0.0 {
             return Err(io::Error::other("unconfirmed HBM result"));
@@ -469,13 +536,7 @@ fn calibrate_with_probe(
         Ok(bw)
     })
     .map_err(|error| match session.confirmed {
-        Some(ndiv) => io::Error::new(
-            error.kind(),
-            format!(
-                "{}: driver confirmed HBM NDIV {ndiv} (DONE); no factory restore requested; check live clocks and profile before reuse: {error}",
-                g.bdf
-            ),
-        ),
+        Some(ndiv) => confirmed_error(&g, ndiv, error),
         None => error,
     })
 }
@@ -531,6 +592,85 @@ mod tests {
             fs::write(hw.join(file), value).unwrap();
         }
         hw
+    }
+
+    #[test]
+    fn sxm2_child_errors_reap_before_cancel_or_leave_expiry_to_the_driver() {
+        let g = card(0x1db1);
+        let path = std::env::temp_dir().join(format!("sxm2-exit-{}", sys::current_pid()));
+        let token = 1 << 16;
+        for (fail_poll, uncertain) in [(false, false), (true, false), (true, true)] {
+            fs::write(&path, format!("{}\n", word(token, PROBE, 70))).unwrap();
+            let mut session = Session {
+                path: path.clone(),
+                token,
+                armed: true,
+                confirmed: None,
+                gpu: &g,
+            };
+            // A real, blocked process with no GPU access. The parent keeps
+            // stdin open until the wait path has requested termination.
+            let mut child = Command::new("/bin/sh")
+                .args(["-c", "read line"])
+                .stdin(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut first = true;
+            let error = session
+                .await_exit(&mut child, Duration::ZERO, |child| {
+                    if uncertain || (fail_poll && std::mem::take(&mut first)) {
+                        Err(io::Error::other("injected wait error"))
+                    } else {
+                        child.try_wait()
+                    }
+                })
+                .unwrap_err();
+            assert_eq!(error.to_string().contains("exit unconfirmed"), uncertain);
+            if !uncertain {
+                assert!(child.try_wait().unwrap().is_some());
+            }
+            drop(session);
+            child.wait().unwrap();
+            let expected = if uncertain { PROBE } else { ABORT };
+            assert_eq!(read(&path).unwrap(), word(token, expected, 70));
+        }
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn sxm2_completed_cards_are_identified_on_every_boundary_failure() {
+        let dir = std::env::temp_dir().join(format!("sxm2-boundary-{}", sys::current_pid()));
+        let (mut b, _tx) = backend(&dir);
+        let list = ["0000:01:00.0".to_owned(), "0000:02:00.0".to_owned()];
+        let hw = add_card(&b, &list[0], 0x1db1, 0);
+        let other = add_card(&b, &list[1], 0x1db5, 1);
+        fs::write(b.params_dir.join("gv100_hbm_trial_bdf"), list.join(",")).unwrap();
+        let cards = [
+            (selected(&b, &list[0]).unwrap(), 1 << 16, 74),
+            (selected(&b, &list[1]).unwrap(), 2 << 16, 82),
+        ];
+        let file = hw.join("sxm2_hbm_trial");
+        fs::write(&file, word(1 << 16, DONE, 74).to_string()).unwrap();
+        fs::write(hw.join("mem_clock_mhz"), "999").unwrap();
+        fs::write(
+            other.join("sxm2_hbm_trial"),
+            word(2 << 16, READY, 65).to_string(),
+        )
+        .unwrap();
+        check_boundary(&mut b, &list, &cards, 1, true).unwrap();
+        for fault in 0..3 {
+            match fault {
+                0 => fs::write(hw.join("temp1_input"), "70000").unwrap(),
+                1 => fs::remove_file(&file).unwrap(),
+                _ => fs::remove_file(b.sys_pci_root.join(&list[0]).join("driver")).unwrap(),
+            }
+            let err = check_boundary(&mut b, &list, &cards, 1, true).unwrap_err();
+            let text = err.to_string();
+            assert!(text.contains("0000:01:00.0: driver confirmed HBM NDIV 74 (DONE)"));
+            assert!(text.contains("no factory restore requested"));
+            assert!(!text.contains("NDIV 82"));
+        }
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -599,8 +739,8 @@ mod tests {
                     assert!(!slot.pending());
                 }
             });
-            batch(&mut b, &mut store, Some(&path), false, |g, status| {
-                seen.push((g.bdf.clone(), status as u8));
+            batch(&mut b, &mut store, Some(&path), false, |session, status| {
+                seen.push((session.gpu.bdf.clone(), status as u8));
                 Ok(800.0)
             })
             .unwrap();
@@ -703,8 +843,8 @@ mod tests {
                     Some(&state),
                     bdf,
                     false,
-                    |card, status| {
-                        assert_eq!(card, &g);
+                    |session, status| {
+                        assert_eq!(session.gpu, &g);
                         assert_eq!(status, slot.status());
                         let n = u16::from(status as u8);
                         seen.push(n);

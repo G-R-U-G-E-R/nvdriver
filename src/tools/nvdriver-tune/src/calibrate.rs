@@ -458,6 +458,24 @@ fn settle_probe_util(mut sample: impl FnMut() -> Option<u32>, mut pause: impl Fn
 }
 
 impl LinuxBackend {
+    fn sm_probe_fault(
+        &mut self,
+        bdf: &str,
+        multi: bool,
+        rail: bool,
+        confirmed: bool,
+    ) -> Option<ProbeOutcome> {
+        // A capped or not-yet-observed Rail rung is not a failed rung.
+        // Retain every matching Xid for recovery against the prior profile.
+        let (reason, sm) =
+            self.check_gpu_fault(bdf, ClockDomain::Gpc, multi, rail && !confirmed)?;
+        Some(if rail && (!sm || !confirmed) {
+            ProbeOutcome::SetupError { reason }
+        } else {
+            ProbeOutcome::Failed { reason }
+        })
+    }
+
     fn run_probe_domain(
         &mut self,
         gpu: &DiscoveredGpu,
@@ -512,7 +530,6 @@ impl LinuxBackend {
             None
         };
         let is_busy = || probe_busy_guard(&proc_root, &sys_pci, gpu, my_pid, mode, initial_hbm);
-        let mut memory_fault = false;
         let outcome = match domain {
             ClockDomain::Hbm => bench::run_hbm_probe(
                 &bdf,
@@ -533,22 +550,11 @@ impl LinuxBackend {
                 gpu.family.gpc_ndiv_to_mhz(ndiv),
                 if rail { 1.0 } else { GPC_CLOCK_TOL_MHZ },
                 is_busy,
-                || {
-                    self.check_gpu_fault(&bdf, ClockDomain::Gpc, multi_gv100, false)
-                        .map(|(reason, sm)| {
-                            memory_fault |= rail && !sm;
-                            reason
-                        })
-                },
+                |confirmed| self.sm_probe_fault(&bdf, multi_gv100, rail, confirmed),
                 || read_hwmon_sample(&clk_sys_pci, &clk_bdf).gpc_clock_mhz,
             ),
             ClockDomain::None => ProbeOutcome::Unavailable,
         };
-        if memory_fault {
-            return ProbeOutcome::SetupError {
-                reason: "HBM fault during GPC probe; kernel owns rollback".into(),
-            };
-        }
         if rail
             && matches!(
                 (&domain, &outcome),
@@ -4926,6 +4932,28 @@ mod tests {
             late_probe_fault(ProbeOutcome::Passed { metric: 1.0 }, "Xid".into(), true),
             ProbeOutcome::Failed { .. }
         ));
+    }
+
+    #[test]
+    fn early_sm_fault_stays_queued_only_without_rail_confirmation() {
+        let bdf = "0000:03:00.0";
+        for (rail, confirmed) in [(true, false), (true, true), (false, false)] {
+            let mut backend = LinuxBackend::new(true);
+            backend.kmsg = None;
+            let event = rail_event(bdf, FaultKind::SmFault { xid: 13 });
+            backend.pending_kmsg.push_back(event);
+            let outcome = backend.sm_probe_fault(bdf, true, rail, confirmed).unwrap();
+            if rail && !confirmed {
+                assert!(matches!(outcome, ProbeOutcome::SetupError { .. }));
+                assert_eq!(
+                    backend.pull_raw_kmsg(),
+                    [rail_event(bdf, FaultKind::UnconfirmedSm { xid: 13 })]
+                );
+            } else {
+                assert!(matches!(outcome, ProbeOutcome::Failed { .. }));
+                assert!(backend.pull_raw_kmsg().is_empty());
+            }
+        }
     }
 
     #[test]

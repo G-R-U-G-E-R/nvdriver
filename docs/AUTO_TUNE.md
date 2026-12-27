@@ -141,7 +141,11 @@ An earlier successful result at 74 alone does **not** blacklist 78. Check the
 dry run before recalibrating. Use matching driver and tuner builds.
 
 Each step runs the regular CUDA HBM streaming verifier in a fresh process
-which must exit before the next request. The Rail governor remains active.
+which must exit before the next request. On timeout or a wait error the
+parent requests termination and waits up to one more second for exit. If
+exit cannot be confirmed it sends no further command, including ABORT.
+The driver lease still expires. Stop GPU operations and verify recovery.
+The Rail governor remains active.
 The tuner confirms the last step of a successful run. A failed trial stops
 the batch; it does not automatically confirm the preceding step. Short
 probes cannot rule out corrected ECC errors under longer workloads.
@@ -163,7 +167,8 @@ returns failure, with the confirmed divider and a warning that no factory
 restore was requested. The card can remain at that divider even with an
 unfinished testing marker on disk. Check the live clock, ECC, kernel log and
 profile before reuse. Do not retry COMMIT or delete a recovery marker. A batch
-failure does not cancel earlier confirmed selections.
+failure does not cancel earlier confirmed selections. If validation between
+cards fails, the error lists the earlier confirmations and their dividers.
 
 The profile keeps the last passed NDIV and bandwidth and a durable marker for
 an interrupted candidate. `--force` never clears that marker or a blacklist.
