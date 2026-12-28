@@ -60,6 +60,20 @@ class HbmFailedFanStartTests(unittest.TestCase):
         helpers += [source[source.index("pub(crate) fn hbm_sched_pause_mask("):
                            source.index("/// Hands every running channel group", start)]]
         helpers += clock_model()
+        # Exercise the actual PCI retention table and its verified-reset
+        # decision together with the RM guards. No hardware reset is issued.
+        pci = (ROOT / "src/nvidia/kernel/gpu.rs").read_text(encoding="utf-8")
+        helpers += ["#[derive(Clone, Copy)]\n" + item(pci, "pub(crate) struct PendingPmuVoltRestore {"),
+                    pci[pci.index("#[derive(Clone, Copy)]\npub(crate) struct Sxm2Checkpoint"):pci.index("fn real_gv100_module_get(")],
+                    pci[pci.index("struct Gv100RetentionGuard;"):pci.index("unsafe fn read_or_cached_gv100_silicon_uuid(")]]
+        helpers += [item(pci, marker) for marker in (
+            "fn retire_waiting_after_late_uuid_if_verified_reset(",
+            "fn retire_waiting_gv100_recovery_after_verified_reset_with_hooks(",
+            "fn reserve_gv100_recovery_payload_with_hooks(",
+            "fn handoff_gv100_recovery_payload_at_removal_with_hooks(",
+            "fn with_sxm2_recovery<",
+            "pub(crate) fn fixture_waiting_gv100_recovery(",
+        )]
         bringup = BRINGUP_RS.read_text(encoding="utf-8")
         rail = BRINGUP_RS.with_name("gv100_rail.rs").read_text(encoding="utf-8")
         helpers += [item(bringup, "pub(crate) fn restore_hbm_pfifo_sched("),

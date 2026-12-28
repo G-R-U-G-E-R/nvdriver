@@ -1,6 +1,7 @@
 #![allow(dead_code)] // The production slot contains more state than these cases need.
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::cell::UnsafeCell;
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use nv_rs_abi::NvStatus;
 use nv_rs_core::fifo::load::SCHEDULING_DISABLE;
 use nv_rs_core::gpu::{hbm_clock::{self, *}, pmu_pmgr, registers::RegisterIo};
@@ -147,6 +148,63 @@ fn permit_and_mailbox_follow_the_die_but_not_its_old_pci_slot() {
     replacement.close();
     reset_hbm_instability_slot(a);
     reset_hbm_instability_slot(b);
+}
+
+#[test]
+fn only_a_verified_reset_of_the_checkpoint_die_retires_its_hbm_guards() {
+    use nv_rs_core::gpu::gv100_sxm2::trial::Lease;
+    static PUTS: AtomicU32 = AtomicU32::new(0);
+    fn put() { PUTS.fetch_add(1, Ordering::Relaxed); }
+    let (a, b) = (3000, 3001);
+    let uuid = [7; 16];
+    let mut other = uuid;
+    other[15] = 8;
+    let chip = nv_rs_core::gpu::gv100_p0_boost::BOOT0_GV100;
+    assert!(reserve_gv100_recovery_payload_with_hooks(uuid, chip, 40, || true, put).0);
+    assert!(reserve_hbm_instability_slot(a) && reserve_hbm_instability_slot(b));
+    let boot = sxm2_boot(a, &uuid).unwrap();
+    sxm2_boot(b, &other).unwrap();
+    let mem = Sxm2Memory::survey(&mut MockGv100::new(65), boot, &Sxm2Precharge::for_start(true).unwrap()).unwrap();
+    let base = mem.factory().unwrap().0;
+    let trial = Lease::open(trial_slot(a).unwrap(), 9 << 16).unwrap();
+    trial.retain_recovery(70);
+    assert!(sxm2_factory_guard(a, 0, base));
+    set_hbm_clock_unknown(a, true);
+    set_hbm_sched_pause_mask(a, 7);
+    set_hbm_sched_guard_mask(a, 0x1fff);
+    with_sxm2_recovery(40, |_, slot| {
+        *slot = Some(Sxm2Checkpoint { gpu: a, saved: mem.recovery(70, true).unwrap(), retire: retire_sxm2_guards });
+    }).unwrap();
+    let retire = |verified, id, generation| retire_waiting_after_late_uuid_if_verified_reset(
+        verified, false, Some(id), chip, generation, put,
+    );
+    assert!(!retire(true, uuid, 41)); // Active owner.
+    handoff_gv100_recovery_payload_at_removal_with_hooks(40, None, None, None, put);
+    reset_hbm_instability_slot(a);
+    assert!(!retire(false, uuid, 41));
+    assert!(!retire(true, other, 41));
+    assert!(!retire(true, uuid, 40)); // A stale reset latch from the same probe.
+    assert!(!retire_sxm2_guards(a, &other, base));
+    assert!(!retire_sxm2_guards(a, &uuid, base ^ 1));
+    assert!(hold_sched_for_fault(a));
+    assert!(!retire(true, uuid, 41));
+    assert!(clear_sched_fault_hold(a));
+    assert!(fixture_waiting_gv100_recovery(uuid) && hbm_clock_unknown(a));
+    assert!(sxm2_factory_guard(a, base, base));
+    assert_eq!(hbm_sched_held_mask(a), 0x1fff);
+    assert_eq!(PUTS.load(Ordering::Relaxed), 0);
+    assert!(retire(true, uuid, 41));
+    assert!(!retire(true, uuid, 41));
+    assert_eq!(PUTS.load(Ordering::Relaxed), 1);
+    assert!(!fixture_waiting_gv100_recovery(uuid) && !has_hbm_instability_slot(a));
+    assert!(reserve_hbm_instability_slot(a));
+    assert!(sxm2_boot(a, &uuid).unwrap().spent());
+    assert!(sxm2_factory_guard(a, 0, 0) && !hbm_clock_unknown(a));
+    assert_eq!(hbm_sched_held_mask(a), 0);
+    assert!(trial_slot(a).unwrap().pending()); // Still owes boot PERF.
+    trial_slot(a).unwrap().close();
+    assert!(!sxm2_boot(b, &other).unwrap().spent());
+    for gpu in [a, b] { reset_hbm_instability_slot(gpu); }
 }
 
 #[test]

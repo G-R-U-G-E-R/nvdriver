@@ -838,13 +838,13 @@ fn idle_count(regs: &mut impl RegisterIo, index: u32) -> Option<u32> {
     (!is_bad_read(raw)).then_some(raw & PMU_IDLE_COUNT_MASK)
 }
 
-/// SD-134: measure a separate short window without resetting the shared FB sample.
+/// stock divergence SD-134: measure a short window without resetting the shared FB sample.
 /// Under exclusive RM admission and a verified suspension of all runlists,
 /// borrow the stock GV100 FB-only slot for one guarded PLL transaction.
 #[must_use]
 pub(super) struct Sxm2IdleWindow(u32);
 
-/// A slot is reserved by the same runtime owner across retries. A posted
+/// stock divergence SD-134: reserve the slot across retries. A posted
 /// write may have taken effect even if its completion was not observed.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum IdleLease {

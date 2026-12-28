@@ -452,15 +452,16 @@ fn pause_pg503(io: &mut PmuIo<'_, '_>, gpu: u32) -> bool {
 /// PERF notification through Boot::start, not a replay of the old queue.
 #[inline(never)]
 fn recover_hardware(io: &mut PmuIo<'_, '_>, gpu: u32, device: u16) -> Option<hbm_clock::Sxm2Precharge> {
-    let Some((saved_gpu, saved)) = io.registers.sxm2_recovery(|_, slot| *slot)? else {
+    let Some(checkpoint) = io.registers.sxm2_recovery(|_, slot| *slot)? else {
         if rm::hbm_clock_unknown(gpu) || rm::hbm_sched_held_mask(gpu) != 0
             || !rm::sxm2_factory_guard(gpu, 0, 0) || !rpc::ready(field!(io, transport), io) {
             return None;
         }
         return hbm_clock::Sxm2Precharge::for_start(runtime_hbm_precharge(io, device, true));
     };
+    let saved = checkpoint.saved;
     let base = saved.factory();
-    if saved_gpu != gpu || !rm::sxm2_factory_guard(gpu, base.0, base.0)
+    if checkpoint.gpu != gpu || !rm::sxm2_factory_guard(gpu, base.0, base.0)
         || !rpc::ready(field!(io, transport), io)
     {
         return None;
@@ -489,7 +490,9 @@ fn recover_hardware(io: &mut PmuIo<'_, '_>, gpu: u32, device: u16) -> Option<hbm
     };
     // Update the checkpoint even when a write was only partly acknowledged.
     let next = saved.refresh(&hbm)?;
-    io.registers.sxm2_recovery(|_, slot| *slot = Some((gpu, next)))?;
+    io.registers.sxm2_recovery(|_, slot| {
+        *slot = Some(crate::gpu::Sxm2Checkpoint { saved: next, ..checkpoint });
+    })?;
     result?;
     if hbm.restore_due() || hbm.cleanup_due() || !hbm.verified() {
         return None;
@@ -533,8 +536,8 @@ fn prepare<'a>(
     // SAFETY: the register guard pins the current GPU and its PCI token.
     let gpu = unsafe { nv_rs_pci_gpu_id(io.registers.pci_token()) };
     if gpu == u32::MAX || io.registers.retained_gv100_hbm().is_some()
-        || !rm::reserve_hbm_instability_slot(gpu)
         || !io.registers.reserve_gv100_recovery_slot()
+        || !rm::reserve_hbm_instability_slot(gpu)
         || io.registers.retained_gv100_p0().is_some()
         || io.registers.retained_gv100_pmu_volt().is_some()
     {
@@ -676,7 +679,11 @@ pub(super) fn run(
             if live.recovery_due() {
                 let saved = live.hbm.recovery(live.recovery_target, live.profile.memory_layout().tuning());
                 if saved.and_then(|state| io.registers.sxm2_recovery(|_, slot| {
-                    *slot = Some((live.gpu, state));
+                    *slot = Some(crate::gpu::Sxm2Checkpoint {
+                        gpu: live.gpu,
+                        saved: state,
+                        retire: rm::retire_sxm2_guards,
+                    });
                 })).is_none() {
                     io.parts.notes.note(0x5050_60fa, 5);
                     return false;

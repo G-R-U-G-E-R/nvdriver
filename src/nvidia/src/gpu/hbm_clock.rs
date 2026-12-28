@@ -1610,7 +1610,7 @@ impl HbmSession {
     }
 }
 
-/// SD-134: the runtime owner retains one of these per GPU across surveys.
+/// stock divergence SD-134: the owner retains one per die across surveys.
 /// Only the first successful factory survey can issue a promotion permit.
 #[derive(Default)]
 pub struct Sxm2Boot(core::sync::atomic::AtomicBool);
@@ -1637,7 +1637,7 @@ impl Sxm2Precharge {
     }
 }
 
-/// SD-134/SD-271: a single boot permit buys either a manual raise or one
+/// stock divergence SD-134/SD-271: one permit allows a manual raise or one
 /// strictly ascending trial sequence. No renewal after failure or return.
 pub struct Sxm2Memory {
     session: HbmSession,
@@ -1719,8 +1719,9 @@ impl Sxm2Memory {
         })
     }
 
-    /// A session authorizes both promotion and factory return. Discard it
-    /// at owner exit; neither operation is allowed without SD-193 admission.
+    /// A session authorizes promotion and factory return for this start only
+    /// (SD-193). Retain outstanding return and cleanup work via `recovery`
+    /// before the owner exits. A new survey cannot recover that state.
     pub fn survey(
         io: &mut impl RegisterIo,
         boot: &Sxm2Boot,
@@ -1823,7 +1824,7 @@ impl Sxm2Memory {
             }
             self.attempted = true;
         }
-        // SD-134: leave upstream telemetry intact; slot 4 observes FB through the entire
+        // stock divergence SD-134: leave shared telemetry intact; slot 4 observes FB through the entire
         // survey and any immediate rollback. No early return before finish.
         if target != base && !super::pmu_pmgr::Sxm2IdleWindow::free(io)? {
             self.busy_before_raise = 8;

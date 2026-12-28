@@ -111,6 +111,10 @@ Existing entries keep their original numbers.
   rollback, scheduler cleanup and PERF retirement, including on worker exit.
   After an interrupted step the successor must survey factory, the last
   verified step or the attempted step on all PLLs. Only factory may be written.
+  A verified cold reset of the same die supersedes the retained checkpoint
+  and its matching HBM guards together. It does not renew the promotion
+  permit or clear a separate fault hold. The next start still requires
+  precharge admission, a complete factory survey and boot PERF retirement.
 - **Why:** provide a trial bound to a particular worker and divider, with a
   deadline independent of the CUDA process and a retained factory obligation.
 - **Stock's likely reason:** validated timing and voltage are board-specific.
