@@ -3296,9 +3296,13 @@ fn recover_unconfirmed_sm<B: TuneBackend>(
             && resolve_fault_gpu(std::slice::from_ref(gpu), ev).is_some()
             && !is_fault_before_reset(store, &gpu.id, ev, boot.as_deref())
     };
+    // A raw Xid can land after the last in-probe poll. It has no more
+    // evidence against the candidate than an explicitly unconfirmed Xid.
+    // If even delivery was uncertain, prefer P0 to any lower rung.
     let fault = events
         .iter()
-        .find(|ev| matches!(ev.kind, FaultKind::UnconfirmedSm { .. }) && ours(ev))
+        .filter(|ev| ours(ev))
+        .max_by_key(|ev| matches!(ev.kind, FaultKind::UnknownDelivery { .. }))
         .cloned();
     let Some(fault) = fault else {
         backend.requeue_kmsg_events(events);
@@ -3601,7 +3605,7 @@ fn arm_rail_watch(
     Ok(sync)
 }
 
-/// CUDA teardown has exhausted its retries. Commit already-bound Rail SM
+/// The watcher must exit. Commit already-bound Rail SM
 /// faults as pending delivery without opening a device or writing sysfs.
 /// The caller holds the mode and profile locks. Reload once, compute the
 /// decision once, then retry only persistence (never the demotion).
@@ -3680,8 +3684,8 @@ fn commit_before_exit<B: TuneBackend>(
             dirty = true;
         }
     }
-    // Teardown is unconfirmed: faults can still arrive after the final
-    // drain. Leave the marker open for the next exclusive owner.
+    // Faults can still arrive after the final drain. Leave the marker
+    // open for the next exclusive owner.
     if !dirty {
         return Ok(());
     }
@@ -3952,6 +3956,36 @@ fn check_watch_scope<B: TuneBackend>(
     Ok(())
 }
 
+fn watch_exit_error(
+    reason: impl std::fmt::Display,
+    queue: &VecDeque<BoundFaultEvent>,
+    error: io::Error,
+) -> io::Error {
+    let ids: BTreeSet<_> = queue.iter().map(|item| &item.gpu.id).collect();
+    io::Error::other(format!("{reason}; cannot confirm pending fault persistence for {ids:?}: {error}; inspect the profiles before reuse"))
+}
+
+fn refresh_watch_scope<B: TuneBackend>(
+    backend: &mut B,
+    store: &mut ProfileStore,
+    path: &Path,
+    queue: &mut VecDeque<BoundFaultEvent>,
+    filter: Option<&str>,
+) -> io::Result<bool> {
+    let gpus = backend.discover_gpus();
+    // A returning peer can revoke this scope while an in-scope decision
+    // is waiting for a profile-save retry. Persist it under the same locks
+    // before relinquishing the log cursor, without delivering clocks.
+    check_watch_scope(backend, store, &gpus, filter)
+        .and_then(|()| arm_rail_watch(store, path, &gpus, filter, false))
+        .map_err(
+            |reason| match commit_before_exit(backend, path, queue, filter) {
+                Ok(()) => reason,
+                Err(e) => watch_exit_error(reason, queue, e),
+            },
+        )
+}
+
 /// Called with the profile lock held. A delivery fence can lose records
 /// after the initial drain. Do not start a new interval until every selected
 /// profile has a durable boot-P0 intent, including on the retry path.
@@ -4045,8 +4079,11 @@ pub fn watch_in_mode(
                     commit_before_exit(&mut backend, state_path, &mut retry_events, filter_gpu)
                 });
                 if let Err(e) = saved {
-                    let ids: BTreeSet<_> = retry_events.iter().map(|item| &item.gpu.id).collect();
-                    return Err(io::Error::other(format!("CUDA teardown exhausted on {exhausted:?}; cannot confirm pending fault persistence for {ids:?}: {e}; inspect the profiles before reuse")));
+                    return Err(watch_exit_error(
+                        format_args!("CUDA teardown exhausted on {exhausted:?}"),
+                        &retry_events,
+                        e,
+                    ));
                 }
             }
             return Err(io::Error::other(format!(
@@ -4102,11 +4139,13 @@ pub fn watch_in_mode(
             let _lock = lock_operation(state_path, initial_mode)?;
             let mut store = ProfileStore::load(state_path)?;
             if rail_watch {
-                let gpus = backend.discover_gpus();
-                // A card excluded on proof of absence may have returned.
-                check_watch_scope(&backend, &store, &gpus, filter_gpu)?;
-                needs_sysfs_resync |=
-                    arm_rail_watch(&mut store, state_path, &gpus, filter_gpu, false)?;
+                needs_sysfs_resync |= refresh_watch_scope(
+                    &mut backend,
+                    &mut store,
+                    state_path,
+                    &mut retry_events,
+                    filter_gpu,
+                )?;
             }
             drain_and_stamp_faults(
                 &mut backend,
@@ -4193,6 +4232,7 @@ mod tests {
         deferred: bool,
         watching: bool,
         late_sm: bool,
+        after_last_poll: Vec<FaultEvent>,
         reject_sm_recovery: bool,
         block_save_on_fault: Option<PathBuf>,
         gap_on_delivery: bool,
@@ -4239,6 +4279,7 @@ mod tests {
                 deferred: false,
                 watching: false,
                 late_sm: false,
+                after_last_poll: Vec::new(),
                 reject_sm_recovery: false,
                 block_save_on_fault: None,
                 gap_on_delivery: false,
@@ -4381,13 +4422,16 @@ mod tests {
             _multi_gv100: bool,
         ) -> ProbeOutcome {
             self.probes.push((ClockDomain::Gpc, ndiv));
-            if self.late_sm {
+            if self.late_sm || !self.after_last_poll.is_empty() {
                 self.block_fault_save();
                 if self.reject_sm_recovery {
                     self.fail_next_write = Some(("v100_p0_gpc_ndiv_map".into(), true));
                 }
-                self.kmsg
-                    .push(rail_event(&gpu.bdf, FaultKind::UnconfirmedSm { xid: 13 }));
+                if self.late_sm {
+                    self.kmsg
+                        .push(rail_event(&gpu.bdf, FaultKind::UnconfirmedSm { xid: 13 }));
+                }
+                self.kmsg.append(&mut self.after_last_poll);
                 return ProbeOutcome::SetupError {
                     reason: "late Xid on an unconfirmed trial".into(),
                 };
@@ -5284,6 +5328,40 @@ mod tests {
     }
 
     #[test]
+    fn raw_sm_after_last_poll_survives_rejected_restore_and_restart() {
+        let bdf = "0000:03:00.0";
+        let param = "v100_p0_gpc_ndiv_map";
+        let path = std::env::temp_dir().join(format!("rail-raw-{}", sys::current_pid()));
+        let peer = rail_event("0000:04:00.0", FaultKind::SmFault { xid: 13 });
+        let ecc = rail_event(bdf, FaultKind::HbmEccXid { xid: 63 });
+        let sm = rail_event(bdf, FaultKind::SmFault { xid: 13 });
+        for (prior, next) in [(160, 152), (0, 0)] {
+            let mut b = MockBackend::with_v100(bdf, 33, 74, 172);
+            b.mode = ClockMode::Sxm2Rail;
+            let mut store = ProfileStore::new();
+            let mut p = GpuProfile::new_for_gpu(&b.gpus[0]);
+            let id = p.id.clone();
+            if prior != 0 {
+                p.gpc_ndiv = prior;
+                p.status = ProfileStatus::Calibrated;
+            }
+            store.profiles.insert(id.clone(), p);
+            b.reject_sm_recovery = true;
+            b.after_last_poll = vec![peer.clone(), sm.clone(), ecc.clone(), sm.clone()];
+            assert!(calibrate_gpus(&mut b, &mut store, Some(&path), None, true).is_err());
+            let mut disk = ProfileStore::load(&path).unwrap();
+            let p = &disk.profiles[&id];
+            assert_eq!((p.gpc_ndiv, p.gpc_min_bad_ndiv), (next, prior));
+            assert!(p.pending_sync_gpc);
+            assert_eq!(b.kmsg, [peer.clone(), ecc.clone()]);
+            assert_eq!(b.maps[param].exact_value(bdf), Some(172));
+            reconcile_and_apply(&mut b, &mut disk, Some(&path)).unwrap();
+            assert_eq!(b.maps[param].exact_value(bdf), Some(next));
+            std::fs::remove_file(&path).unwrap();
+        }
+    }
+
+    #[test]
     fn failed_sm_intent_save_leaves_only_boot_p0_eligible_on_restart() {
         let bdf = "0000:03:00.0";
         let param = "v100_p0_gpc_ndiv_map";
@@ -6017,6 +6095,52 @@ mod tests {
             Some(0)
         );
         assert!(check_watch_scope(&b, &store, &b.gpus, filter).is_ok());
+    }
+
+    #[test]
+    fn returning_peer_preserves_queued_sm_before_narrow_watch_exits() {
+        let live = "0000:03:00.0";
+        let old = "0000:04:00.0";
+        let dir = std::env::temp_dir().join(format!("rail-scope-exit-{}", sys::current_pid()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("profile");
+        let mut b = MockBackend::with_v100(live, 33, 74, 172);
+        b.mode = ClockMode::Sxm2Rail;
+        let peer = MockBackend::with_v100(old, 44, 74, 172).gpus.remove(0);
+        let mut store = ProfileStore::new();
+        arm_rail_watch(&mut store, &path, std::slice::from_ref(&peer), None, true).unwrap();
+        reconcile_and_apply(&mut b, &mut store, Some(&path)).unwrap();
+        let previous = store.profiles[&peer.id].clone();
+        assert_eq!(previous.rail_p0, RailP0::Deferred);
+        let filter = Some(live);
+        b.watching = true;
+        arm_rail_watch(&mut store, &path, &b.gpus, filter, true).unwrap();
+        let mut queue = VecDeque::new();
+        b.kmsg
+            .push(rail_event(live, FaultKind::SmFault { xid: 13 }));
+        drain_and_stamp_faults(&mut b, &store, &mut queue, filter, ClockMode::Sxm2Rail);
+        let tmp = dir.join(format!("profile.tmp.{}", sys::current_pid()));
+        std::fs::create_dir(&tmp).unwrap();
+        let mut sync = false;
+        process_retry_events(
+            &mut b,
+            &mut store,
+            Some(&path),
+            &mut queue,
+            &mut sync,
+            filter,
+        );
+        assert_eq!(queue.len(), 1);
+        std::fs::remove_dir(tmp).unwrap();
+        b.gpus.push(peer);
+        assert!(refresh_watch_scope(&mut b, &mut store, &path, &mut queue, filter).is_err());
+        let disk = ProfileStore::load(&path).unwrap();
+        let p = &disk.profiles[&b.gpus[0].id];
+        assert_eq!(p.status, ProfileStatus::Failed);
+        assert!(p.pending_rail_p0() && p.rail_watch_open);
+        assert_eq!(disk.profiles[&previous.id], previous);
+        assert!(b.write_counts.is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

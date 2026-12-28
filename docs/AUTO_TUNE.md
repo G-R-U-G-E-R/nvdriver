@@ -105,11 +105,15 @@ stop tuning. Drivers without these switches retain the standard policy.
   reads earlier schema 2 files with the watch marker. Older binaries that
   do not recognize `rail_p0` cannot perform that recovery.
   Stop watch, finish pending resets, and use the Rail-aware `apply` on the
-  previous scope. Verify boot P0 for each affected card and confirm no
-  watch markers or pending writes remain before changing versions. If that
-  cannot be confirmed, use a planned clean boot with a compatible driver
-  and tuner. Do not copy Rail state to the standard profile path.
-- On exhausted CUDA teardown, watch saves queued Rail SM demotions for later
+  previous scope. Verify boot P0 for each affected card and check for open
+  watch markers or pending writes. A successful delivery can still leave
+  `rail_p0 = required` and schema 3. Clock recovery does not convert the
+  file. There is no state-preserving downgrade to a schema-2-only tuner.
+  Keep the original file and a compatible tuner for recovery, including
+  after a planned clean boot. Do not probe a higher clock to change the
+  schema, edit the header or copy Rail state to the standard profile path.
+- On exhausted CUDA teardown or a scope change that forces it to exit,
+  watch saves queued Rail SM demotions for later
   delivery, without further GPU access. It tries the profile write up to three
   times. If persistence cannot be confirmed, it exits with an explicit error
   identifying the affected cards; inspect their profiles before reuse.
@@ -117,6 +121,7 @@ stop tuning. Drivers without these switches retain the standard policy.
   Rail rung revokes certification and explicitly requests boot P0 (NDIV
   parameter 0); this does not certify the boot clock as fault-free.
   During standalone GPC calibration, an SM fault before clock confirmation
+  (including an Xid drained after the last poll of an inconclusive probe)
   demotes the prior certified ceiling or requests boot P0 if there was none.
   The tuner saves the recovery target before delivery so a failed sysfs
   write can be retried by `apply` without blaming the unconfirmed request.

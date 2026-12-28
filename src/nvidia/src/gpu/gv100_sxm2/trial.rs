@@ -32,6 +32,11 @@ impl Mailbox {
         matches!((self.status() >> 8) & 255, NEXT | PROBE | COMMIT | ABORT)
     }
 
+    /// Cancellation is terminal for submissions, but still fences peers.
+    pub fn awaiting_recovery(&self) -> bool {
+        (self.status() >> 8) & 255 == ABORT
+    }
+
     /// Called under the shared slot lock. A peer can delay new work, but
     /// never prevent cancellation of a command already in flight.
     pub fn submit_exclusive(&self, word: u64, now: u64, other_pending: bool) -> bool {
@@ -206,10 +211,12 @@ mod tests {
         let _second = Lease::open(&b, 2 << 16).unwrap();
         let next = |slot: &Mailbox| (slot.status() & !0xff00) | NEXT << 8;
         assert!(a.submit_exclusive(next(&a), 1, b.pending()));
+        assert!(!a.awaiting_recovery());
         assert!(first.observe(65, 2));
         assert!(first.applied(65, 70, 3));
         assert!(a.submit_exclusive((1 << 16) | ABORT << 8 | 70, 4, true));
         first.retain_recovery(70);
+        assert!(a.awaiting_recovery());
         assert!(!b.submit_exclusive(next(&b), 5, a.pending()));
         assert!(!a.submit(next(&a), 5));
         assert!(!first.applied(70, 74, 6));
