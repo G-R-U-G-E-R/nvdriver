@@ -10312,8 +10312,6 @@ struct HbmInstabilitySlot {
     sched_guard_mask: AtomicU32,
     /// Exact factory coefficient retained through PLL and scheduler cleanup.
     sxm2_factory: AtomicU32,
-    sxm2_boot: nv_rs_core::gpu::hbm_clock::Sxm2Boot,
-    trials: nv_rs_core::gpu::gv100_sxm2::trial::Mailbox,
     /// Runlists held disabled after a GV100 power-balancing or PMU fault (stock divergence
     /// SD-3224); nothing sets or clears the hold at runtime yet.
     sched_fault_mask: AtomicU32,
@@ -10329,8 +10327,6 @@ impl HbmInstabilitySlot {
             sched_pause_mask: AtomicU32::new(0),
             sched_guard_mask: AtomicU32::new(0),
             sxm2_factory: AtomicU32::new(0),
-            sxm2_boot: nv_rs_core::gpu::hbm_clock::Sxm2Boot::new(),
-            trials: nv_rs_core::gpu::gv100_sxm2::trial::Mailbox::new(),
             sched_fault_mask: AtomicU32::new(0),
             clock_unknown: core::sync::atomic::AtomicBool::new(false),
         }
@@ -10341,6 +10337,26 @@ const HBM_INSTABILITY_SLOTS: usize = 16;
 static HBM_INSTABILITY_EPOCHS: [HbmInstabilitySlot; HBM_INSTABILITY_SLOTS] =
     [const { HbmInstabilitySlot::empty() }; HBM_INSTABILITY_SLOTS];
 static HBM_SLOT_LOCK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+// SD-271: each die owns a single permit and mailbox for the module lifetime.
+// Only its PCI attachment is temporary. Never evict history to admit a new die.
+struct Sxm2Die {
+    uuid: [core::sync::atomic::AtomicU64; 2],
+    key: AtomicU32,
+    boot: nv_rs_core::gpu::hbm_clock::Sxm2Boot,
+    trials: nv_rs_core::gpu::gv100_sxm2::trial::Mailbox,
+}
+
+static SXM2_DIES: [Sxm2Die; 32] = [const { Sxm2Die {
+    uuid: [const { core::sync::atomic::AtomicU64::new(0) }; 2],
+    key: AtomicU32::new(0),
+    boot: nv_rs_core::gpu::hbm_clock::Sxm2Boot::new(),
+    trials: nv_rs_core::gpu::gv100_sxm2::trial::Mailbox::new(),
+} }; 32];
+
+fn sxm2_die_by_key(_guard: &HbmSlotGuard, key: u32) -> Option<&'static Sxm2Die> {
+    SXM2_DIES.iter().find(|die| die.key.load(Ordering::Relaxed) == key)
+}
 
 struct HbmSlotGuard;
 
@@ -10390,17 +10406,17 @@ fn reset_hbm_instability_slot(gpu_id: u32) {
     let Some(key) = hbm_instability_key(gpu_id) else {
         return;
     };
-    let _guard = lock_hbm_slots();
+    let guard = lock_hbm_slots();
     for slot in &HBM_INSTABILITY_EPOCHS {
         if slot.key.load(Ordering::Acquire) == key {
             // Preserve the slot whenever teardown left the HBM clock unverified or
             // PFIFO scheduler bits unrestored: without a verified restore or hardware
             // reset between removal and re-probe, the next probe must inherit these
             // guards and resurvey/restore before permitting workloads or reclocking.
+            let die = sxm2_die_by_key(&guard, key);
             if slot.clock_unknown.load(Ordering::Acquire)
                 || slot.sxm2_factory.load(Ordering::Acquire) != 0
-                || slot.sxm2_boot.spent()
-                || slot.trials.pending()
+                || die.is_some_and(|d| d.trials.status() != 0)
                 || slot.sched_pause_mask.load(Ordering::Acquire) != 0
                 || slot.sched_guard_mask.load(Ordering::Acquire) != 0
                 || slot.sched_fault_mask.load(Ordering::Acquire) != 0
@@ -10408,6 +10424,9 @@ fn reset_hbm_instability_slot(gpu_id: u32) {
                 slot.epoch.store(0, Ordering::Relaxed);
                 slot.reason_mask.store(0, Ordering::Relaxed);
                 return;
+            }
+            if let Some(die) = die {
+                die.key.store(0, Ordering::Relaxed);
             }
             slot.epoch.store(0, Ordering::Relaxed);
             slot.reason_mask.store(0, Ordering::Relaxed);
@@ -10427,29 +10446,55 @@ pub(crate) fn reserve_hbm_instability_slot(gpu_id: u32) -> bool {
     hbm_instability_slot(gpu_id, true).is_some()
 }
 
-/// A new runtime on the same GPU must not issue a second boot permit.
+/// Bind only after reserving the UUID-qualified GV100 recovery record.
+/// The slot lock serializes both UUID halves, attach, reclaim and submission.
 #[cfg(not(nv_rs_edu_guest))]
-pub(crate) fn sxm2_boot(gpu_id: u32) -> Option<&'static nv_rs_core::gpu::hbm_clock::Sxm2Boot> {
-    hbm_instability_slot(gpu_id, false).map(|s| &s.sxm2_boot)
+pub(crate) fn sxm2_boot(gpu_id: u32, uuid: &[u8; 16]) -> Option<&'static nv_rs_core::gpu::hbm_clock::Sxm2Boot> {
+    use nv_rs_core::le::idx;
+    let key = hbm_instability_key(gpu_id)?;
+    let (lo, hi) = (idx::u64(uuid, 0), idx::u64(uuid, 8));
+    let guard = lock_hbm_slots();
+    if lo | hi == 0 || !HBM_INSTABILITY_EPOCHS.iter().any(|s| s.key.load(Ordering::Acquire) == key) {
+        return None;
+    }
+    let matches = |die: &Sxm2Die| {
+        die.uuid[0].load(Ordering::Relaxed) == lo && die.uuid[1].load(Ordering::Relaxed) == hi
+    };
+    if let Some(die) = sxm2_die_by_key(&guard, key) {
+        return matches(die).then_some(&die.boot);
+    }
+    let die = if let Some(die) = SXM2_DIES.iter().find(|d| matches(d)) {
+        if die.key.load(Ordering::Relaxed) != 0 { return None; }
+        die
+    } else {
+        let fresh = SXM2_DIES.iter().find(|d| d.uuid.iter().all(|w| w.load(Ordering::Relaxed) == 0))?;
+        fresh.uuid[0].store(lo, Ordering::Relaxed);
+        fresh.uuid[1].store(hi, Ordering::Relaxed);
+        fresh
+    };
+    die.key.store(key, Ordering::Relaxed);
+    Some(&die.boot)
 }
 
 pub(crate) fn trial_slot(gpu: u32) -> Option<&'static nv_rs_core::gpu::gv100_sxm2::trial::Mailbox> {
-    hbm_instability_slot(gpu, false).map(|s| &s.trials)
+    let key = hbm_instability_key(gpu)?;
+    Some(&sxm2_die_by_key(&lock_hbm_slots(), key)?.trials)
 }
 
 /// Zero reads status. Writes compare session and previously observed divider.
 #[unsafe(no_mangle)]
 pub extern "C" fn nv_rs_sxm2_trial(gpu: u32, word: u64) -> u64 {
-    let Some(slot) = trial_slot(gpu) else { return 0 };
-    if word == 0 { return slot.status(); }
+    let Some(key) = hbm_instability_key(gpu) else { return 0 };
     // SD-271: serialize admission even across independent userspace namespaces.
     // A worker can retire a request concurrently but cannot start one here.
     let now = crate::clock::LinuxClock.monotonic_ns();
-    let _guard = lock_hbm_slots();
-    let other_pending = HBM_INSTABILITY_EPOCHS.iter().any(|s| {
-        !core::ptr::eq(&s.trials, slot) && s.trials.pending()
+    let guard = lock_hbm_slots();
+    let Some(die) = sxm2_die_by_key(&guard, key) else { return 0 };
+    if word == 0 { return die.trials.status(); }
+    let other_pending = SXM2_DIES.iter().any(|s| {
+        !core::ptr::eq(s, die) && s.trials.pending()
     });
-    u64::from(slot.submit_exclusive(word, now, other_pending))
+    u64::from(die.trials.submit_exclusive(word, now, other_pending))
 }
 
 /// Only the owning GPU's locked worker can arm or discharge the obligation.

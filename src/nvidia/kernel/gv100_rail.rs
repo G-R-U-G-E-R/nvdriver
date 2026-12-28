@@ -452,7 +452,7 @@ fn pause_pg503(io: &mut PmuIo<'_, '_>, gpu: u32) -> bool {
 /// PERF notification through Boot::start, not a replay of the old queue.
 #[inline(never)]
 fn recover_hardware(io: &mut PmuIo<'_, '_>, gpu: u32, device: u16) -> Option<hbm_clock::Sxm2Precharge> {
-    let Some((saved_gpu, saved)) = io.registers.sxm2_recovery(|slot| *slot)? else {
+    let Some((saved_gpu, saved)) = io.registers.sxm2_recovery(|_, slot| *slot)? else {
         if rm::hbm_clock_unknown(gpu) || rm::hbm_sched_held_mask(gpu) != 0
             || !rm::sxm2_factory_guard(gpu, 0, 0) || !rpc::ready(field!(io, transport), io) {
             return None;
@@ -489,14 +489,14 @@ fn recover_hardware(io: &mut PmuIo<'_, '_>, gpu: u32, device: u16) -> Option<hbm
     };
     // Update the checkpoint even when a write was only partly acknowledged.
     let next = saved.refresh(&hbm)?;
-    io.registers.sxm2_recovery(|slot| *slot = Some((gpu, next)))?;
+    io.registers.sxm2_recovery(|_, slot| *slot = Some((gpu, next)))?;
     result?;
     if hbm.restore_due() || hbm.cleanup_due() || !hbm.verified() {
         return None;
     }
     rm::set_hbm_clock_unknown(gpu, false);
     release_scheduler(io.registers, gpu, base)?;
-    io.registers.sxm2_recovery(|slot| *slot = None)?;
+    io.registers.sxm2_recovery(|_, slot| *slot = None)?;
     // Keep an abandoned trial pending until the successor's own boot PERF
     // retirement, even if this was only a scheduler cleanup.
     Some(precharge)
@@ -540,6 +540,10 @@ fn prepare<'a>(
     {
         return None;
     }
+    // Drop the retention lock before binding this verified die under the
+    // HBM slot lock. An unresolved former occupant blocks a new binding.
+    let uuid = io.registers.sxm2_recovery(|uuid, _| *uuid)?;
+    let boot = rm::sxm2_boot(gpu, &uuid)?;
     let precharge = recover_hardware(io, gpu, (pci >> 16) as u16)?;
     if rm::hbm_clock_unknown(gpu) || rm::hbm_sched_held_mask(gpu) != 0
         || requested_limit(gpu) != 300_000
@@ -547,7 +551,6 @@ fn prepare<'a>(
     {
         return None;
     }
-    let boot = rm::sxm2_boot(gpu)?;
     let spent = boot.spent();
     let mut hbm = hbm_clock::Sxm2Memory::survey(io.registers, boot, &precharge)?;
     let memory = hbm.factory()?;
@@ -672,7 +675,7 @@ pub(super) fn run(
         if let Some(live) = field!(io, rail_live).as_ref() {
             if live.recovery_due() {
                 let saved = live.hbm.recovery(live.recovery_target, live.profile.memory_layout().tuning());
-                if saved.and_then(|state| io.registers.sxm2_recovery(|slot| {
+                if saved.and_then(|state| io.registers.sxm2_recovery(|_, slot| {
                     *slot = Some((live.gpu, state));
                 })).is_none() {
                     io.parts.notes.note(0x5050_60fa, 5);
