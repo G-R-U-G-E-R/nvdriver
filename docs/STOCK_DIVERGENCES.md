@@ -202,6 +202,10 @@ Existing entries keep their original numbers.
   zero GR/CE, PGRAPH and FB activity. Slot 2 keeps its upstream FB-only mask. The
   owner must reserve slot 4 across retries and check `cleanup_due` separately
   from factory restoration. Only a matching interrupted stage may resume.
+  `try_finish` returns the session to the same owner if either obligation
+  remains. This standalone primitive requires the owner to stay alive until
+  completion. A runtime that can exit early must first implement a retained,
+  die-qualified handoff of the coefficient and lease, with fresh SD-193 admission.
 - **Why:** keep an independent short observation during the final survey.
   With the former PCIe-inclusive mask on four
   V100-SXM2 boards adjacent reads added about 32 cycles. On one 16 GiB board

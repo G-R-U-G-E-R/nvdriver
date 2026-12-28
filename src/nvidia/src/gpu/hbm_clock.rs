@@ -1634,6 +1634,7 @@ impl Sxm2Precharge {
 /// SD-134: no live upward request. An attempted raise consumes the sole
 /// permission, even on failure. Only the exact saved coefficient can be
 /// retried, never an intermediate backoff step or the failed OC.
+#[must_use = "keep the owner and session until try_finish succeeds"]
 pub struct Sxm2Memory {
     session: HbmSession,
     lease: super::pmu_pmgr::IdleLease,
@@ -1643,8 +1644,9 @@ pub struct Sxm2Memory {
 }
 
 impl Sxm2Memory {
-    /// A session authorizes both promotion and factory return. Discard it
-    /// at owner exit; neither operation is allowed without SD-193 admission.
+    /// A session authorizes both promotion and factory return for this start
+    /// only (SD-193). A caller that cannot keep its owner alive until
+    /// [`Self::try_finish`] succeeds needs retained recovery before adoption.
     pub fn survey(
         io: &mut impl RegisterIo,
         boot: &Sxm2Boot,
@@ -1678,6 +1680,17 @@ impl Sxm2Memory {
     /// still require a later release, with no second coefficient write.
     pub fn cleanup_due(&self) -> bool {
         self.lease != super::pmu_pmgr::IdleLease::Free
+    }
+
+    /// Finish only after verified factory return and counter cleanup. On
+    /// refusal the same owner must retain the returned session, including
+    /// its saved coefficient and lease. A new survey cannot recover either.
+    /// This check does no I/O and does not release the caller's runlist holds.
+    pub fn try_finish(self) -> Result<(), Self> {
+        if self.restore_due() || self.cleanup_due() || !self.verified() {
+            return Err(self);
+        }
+        Ok(())
     }
 
     /// Same exclusive owner and scheduling guards as `change`.
@@ -3699,11 +3712,14 @@ pub(crate) mod tests {
             let base = mem.factory().unwrap();
             let high = base.with_ndiv(74);
             mem.change(&mut gpu, high, |_, _| true, |_| {}).unwrap();
+            let mut mem = mem.try_finish().expect_err("still above factory");
             gpu.fail_after = Some(fault);
             let restored = mem.change(&mut gpu, base, |_, _| true, |_| {}).is_some();
             assert_eq!(restored, fault.1 == 0);
             assert_eq!(mem.restore_due(), !restored);
             assert!(mem.cleanup_due());
+            let mut mem = mem.try_finish().expect_err("counter release still pending");
+            assert_eq!(mem.factory(), Some(base));
             if restored {
                 mem.retry_cleanup(&mut gpu).unwrap();
             } else {
@@ -3711,6 +3727,7 @@ pub(crate) mod tests {
             }
             assert_eq!((gpu.mask4, gpu.ctrl4, gpu.writes), (0, 0, 2));
             assert!(!mem.cleanup_due() && !mem.restore_due() && mem.verified());
+            assert!(mem.try_finish().is_ok());
             let mut fresh = Sxm2Memory::survey(&mut gpu, &boot, &precharged()).unwrap();
             assert!(fresh.change(&mut gpu, high, |_, _| true, |_| {}).is_none());
             assert_eq!(gpu.writes, 2);
