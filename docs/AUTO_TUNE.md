@@ -95,8 +95,11 @@ stop tuning. Drivers without these switches retain the standard policy.
   hardware identity, no outstanding slot cleanup, no manual GPC lock and
   no effective nonzero GPC entry (including wildcard selectors). An
   unbound device is not an empty slot. `rail_p0 = deferred` keeps the
-  undelivered zero request and fault history. Watch and HBM trials recheck
-  absence. If the card returns, include it in recovery before narrowing
+  undelivered zero request and fault history. If a distinct, uniquely
+  identified GV100 later occupies the slot, unfiltered `watch` can monitor
+  that card under its own ID while the original P0 stays deferred. A narrower
+  watch and HBM trials still require the empty-slot check for an absent
+  deferred card. If the card returns, include it in recovery before narrowing
   the scope again. An unfinished HBM trial still blocks HBM calibration.
   The GPC map uses PCI addresses. The tuner checks the recipient's identity
   around each calibration write and probe. A detected swap stops the ladder
@@ -134,8 +137,9 @@ stop tuning. Drivers without these switches retain the standard policy.
   write can be retried by `apply` without blaming the unconfirmed request.
   Between steps, a failed or unconfirmed request can still be live. The
   standalone tuner uses `rail_watch_open` for that interval, until the next
-  probe marker, recovery decision or successful restore. If saving the SM
-  decision fails, the next Rail owner requests boot P0. The between-step
+  probe marker, recovery decision or successful restore. A rejected candidate
+  or failed restore keeps the fence open for faults arriving during delivery.
+  If saving the SM decision fails, the next Rail owner requests boot P0. The between-step
   marker does not blacklist an unconfirmed request. A crash during a probe
   still leaves the ordinary GPC crash record. If both restore and profile
   persistence fail, the diagnostic includes both errors.
@@ -150,8 +154,9 @@ using the existing CUDA probes. It requires one idle GPU with a stable ID.
 It takes the tuner lock but does not apply or save a profile. `--dry-run`
 only reports the selected hardware and clock readings. A changing GPC can
 produce an inconclusive result even if the device is healthy. A disabled
-`verify` exits unsuccessfully. A kernel-log gap or a final clock mismatch
-also precludes verification.
+`verify` exits unsuccessfully. The tuner checks the original recipient before
+and after both probes and at the final clock readback. A changed identity,
+kernel-log gap or final clock mismatch precludes verification.
 
 ```sh
 nvdriver-tune status --gpu 0000:03:00.0

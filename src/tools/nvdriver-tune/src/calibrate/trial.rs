@@ -86,18 +86,7 @@ fn selected(b: &LinuxBackend, target: &str) -> io::Result<DiscoveredGpu> {
     if found.next().is_some()
         || !g.has_trial_identity()
         || g.sxm2_points().is_empty()
-        || gpus
-            .iter()
-            .filter(|other| {
-                other.id == g.id
-                    || other.bdf == g.bdf
-                    || g.uuid
-                        .as_deref()
-                        .zip(other.uuid.as_deref())
-                        .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
-            })
-            .count()
-            != 1
+        || !g.is_unique_recipient(&gpus)
         || b.manual_overrides().is_locked(
             g.family.hbm_global_param(),
             g.family.hbm_map_param(),
