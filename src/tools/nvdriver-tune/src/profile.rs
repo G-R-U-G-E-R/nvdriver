@@ -15,8 +15,19 @@ use crate::sys;
 pub const DEFAULT_STATE_PATH: &str = "/var/lib/nvdriver/profiles.conf";
 pub const SXM2_STATE_PATH: &str = "/var/lib/nvdriver/profiles-sxm2.conf";
 pub const SCHEMA_VERSION: u32 = 2;
-// Only an outstanding Rail watch needs the incompatible recovery key.
+// Only Rail-specific recovery state needs the incompatible keys.
 const RAIL_WATCH_SCHEMA: u32 = 3;
+
+/// A lost watch cannot authorize automatic boost. This selection is
+/// independent of calibration status and of the sysfs delivery markers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RailP0 {
+    #[default]
+    Unset,
+    Required,
+    /// Standalone apply confirmed an empty PCI slot, not a live delivery.
+    Deferred,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProfileStatus {
@@ -147,6 +158,7 @@ pub struct GpuProfile {
     pub pending_sync_gpc: bool,
     /// Rail watch may have consumed an SM record not yet committed to disk.
     pub rail_watch_open: bool,
+    pub rail_p0: RailP0,
     /// Old PCI BDFs whose kernel map entries must be retired after this card moved slots;
     /// each entry is retained until both HBM and GPC map retirements succeed.
     pub pending_retire_bdfs: Vec<String>,
@@ -180,6 +192,7 @@ impl GpuProfile {
             pending_confirm_hbm_boot_id: None,
             pending_sync_gpc: false,
             rail_watch_open: false,
+            rail_p0: RailP0::Unset,
             pending_retire_bdfs: Vec::new(),
             demotions: 0,
             updated_epoch: now_epoch(),
@@ -190,6 +203,19 @@ impl GpuProfile {
     /// than a slot-only `bdf:` fallback.
     pub fn has_stable_identity(&self) -> bool {
         !self.id.starts_with("bdf:")
+    }
+
+    pub fn pending_rail_p0(&self) -> bool {
+        self.family == GpuFamily::Gv100
+            && self.pending_sync_gpc
+            && self.pending_restore_gpc == Some(RestoreTarget::Set(0))
+            && self.gpc_ndiv == 0
+    }
+
+    pub fn resume_rail_p0(&mut self) {
+        if self.rail_p0 == RailP0::Deferred {
+            self.rail_p0 = RailP0::Required;
+        }
     }
 
     pub fn touch_metadata(&mut self, gpu: &DiscoveredGpu) {
@@ -750,6 +776,7 @@ impl ProfileStore {
                         pending_confirm_hbm_boot_id: None,
                         pending_sync_gpc: false,
                         rail_watch_open: false,
+                        rail_p0: RailP0::Unset,
                         pending_retire_bdfs: Vec::new(),
                         demotions: 0,
                         updated_epoch: 0,
@@ -1036,6 +1063,13 @@ impl ProfileStore {
                 "rail_watch_open" => {
                     prof.rail_watch_open = parse_bool_field(val, line_no, key)?;
                 }
+                "rail_p0" => {
+                    prof.rail_p0 = match val {
+                        "required" => RailP0::Required,
+                        "deferred" => RailP0::Deferred,
+                        _ => return Err(parse_err(line_no, format!("invalid rail_p0: {val:?}"))),
+                    };
+                }
                 "pending_retire_bdf" | "pending_retire_bdfs" => {
                     for part in val.split(',') {
                         let b = part.trim();
@@ -1073,6 +1107,16 @@ impl ProfileStore {
         // legacy schema-1 `status=probing` records with empty breadcrumbs to `Unprofiled` so
         // rewriting the store as schema 2 never emits an unparseable file.
         for prof in store.profiles.values_mut() {
+            if prof.rail_p0 == RailP0::Deferred
+                && (prof.rail_watch_open
+                    || !prof.pending_rail_p0()
+                    || prof.testing_domain == ClockDomain::Gpc)
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("profiles.conf [{}]: inconsistent deferred Rail P0", prof.id),
+                ));
+            }
             let has_domain = prof.testing_domain != ClockDomain::None;
             let has_ndiv = prof.testing_ndiv != 0;
             if has_domain != has_ndiv {
@@ -1105,7 +1149,11 @@ impl ProfileStore {
     pub fn serialize(&self) -> String {
         let mut out = String::new();
         out.push_str("# Managed by nvdriver-tune (per-GPU silicon capability store)\n");
-        let version = if self.profiles.values().any(|p| p.rail_watch_open) {
+        let version = if self
+            .profiles
+            .values()
+            .any(|p| p.rail_watch_open || p.rail_p0 != RailP0::Unset)
+        {
             RAIL_WATCH_SCHEMA
         } else {
             SCHEMA_VERSION
@@ -1225,6 +1273,11 @@ impl ProfileStore {
             }
             if p.rail_watch_open {
                 out.push_str("rail_watch_open = true\n");
+            }
+            match p.rail_p0 {
+                RailP0::Unset => {}
+                RailP0::Required => out.push_str("rail_p0 = required\n"),
+                RailP0::Deferred => out.push_str("rail_p0 = deferred\n"),
             }
             if !p.pending_retire_bdfs.is_empty() {
                 out.push_str(&format!(
@@ -1615,6 +1668,13 @@ mod tests {
 
     #[test]
     fn parse_rejects_malformed_recovery_fields_and_incomplete_breadcrumbs() {
+        for value in ["unknown", "deferred"] {
+            let bad_p0 = format!("schema_version = 3\n[dsn:1]\nrail_p0 = {value}\n");
+            assert_eq!(
+                ProfileStore::parse(&bad_p0).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+        }
         let bad_testing = "schema_version = 1\n[dsn:1]\ntesting_ndiv = 82x\n";
         assert_eq!(
             ProfileStore::parse(bad_testing).unwrap_err().kind(),

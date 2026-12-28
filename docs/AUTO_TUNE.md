@@ -70,8 +70,12 @@ stop tuning. Drivers without these switches retain the standard policy.
   procedure. Verify the complete live map before retrying with the original
   profile. The tuner will not silently rewrite an unrelated override.
   Restart `watch` after changing driver mode. A log gap revokes the selected
-  Rail ceilings and requests boot P0. Watch keeps the same cursor and waits
-  for a new complete drain. It reports
+  Rail ceilings and requests boot P0. A gap alone leaves a fresh GPC
+  profile `unprofiled`: it remains eligible for its first idle calibration
+  without `--force`. `rail_p0 = required` keeps the explicit zero selection
+  across boots until a successful probe. An SM fault or interrupted GPC
+  probe still requires explicit recalibration. Watch keeps the same cursor
+  and waits for a new complete drain. It reports
   sustained backlog or lost coverage at most once per minute.
 - A Rail watcher marks each selected profile `rail_watch_open` before
   consuming faults. A lifetime `session.lock` in the same private directory
@@ -86,11 +90,20 @@ stop tuning. Drivers without these switches retain the standard policy.
   selector and state file before changing the watch scope. Before
   narrowing `--gpu`, run `apply` on the previous scope using the original
   state file, and confirm the boot-P0 recovery succeeded.
+  For a permanently removed card, `apply` can close its watch without
+  deleting the profile. It must confirm an empty PCI slot, an absent
+  hardware identity, no outstanding slot cleanup, no manual GPC lock and
+  no effective nonzero GPC entry (including wildcard selectors). An
+  unbound device is not an empty slot. `rail_p0 = deferred` keeps the
+  undelivered zero request and fault history. Watch and HBM trials recheck
+  absence. If the card returns, include it in recovery before narrowing
+  the scope again. An unfinished HBM trial still blocks HBM calibration.
   SM records already readable at a successful or uncertain map write
   also require boot P0: they cannot prove the new rung failed.
 - **Rollback:** Retain the Rail-aware executable and original state file.
-  An open watch requires schema 3; this tuner also reads earlier schema 2
-  files with the marker. A pre-Rail binary cannot perform that recovery.
+  An open watch or a `rail_p0` selection requires schema 3; this tuner also
+  reads earlier schema 2 files with the watch marker. Older binaries that
+  do not recognize `rail_p0` cannot perform that recovery.
   Stop watch, finish pending resets, and use the Rail-aware `apply` on the
   previous scope. Verify boot P0 for each affected card and confirm no
   watch markers or pending writes remain before changing versions. If that
