@@ -5381,7 +5381,7 @@ mod tests {
     fn replacement_watch_retries_p0_without_waiting_for_a_log_backlog() {
         let bdf = "0000:03:00.0";
         let param = "v100_p0_gpc_ndiv_map";
-        let path = std::env::temp_dir().join(format!("rail-backlog-{}", sys::current_pid()));
+        let path = std::env::temp_dir().join(format!("rail-takeover-{}", sys::current_pid()));
         let mut b = MockBackend::with_v100(bdf, 33, 74, 172);
         b.mode = ClockMode::Sxm2Rail;
         b.watching = true;

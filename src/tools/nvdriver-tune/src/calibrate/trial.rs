@@ -379,15 +379,42 @@ fn run_ladder(
 
 pub fn calibrate(
     b: &mut LinuxBackend,
-    store: &mut ProfileStore,
-    path: Option<&Path>,
+    state_path: &Path,
     target: &str,
     force: bool,
 ) -> io::Result<()> {
+    // Admission and binding share both writer locks and the same log cursor.
+    let path = (!b.dry_run).then_some(state_path);
+    let _locks = path
+        .map(|path| {
+            lock_writer(path, ClockMode::Sxm2Rail, |store| {
+                admit_trial(b, store, target, force)
+            })
+        })
+        .transpose()?;
+    let mut store = ProfileStore::load(state_path)?;
     if target == "all" {
-        return batch(b, store, path, force, child_probe);
+        return batch(b, &mut store, path, force, child_probe);
     }
-    calibrate_with_probe(b, store, path, target, force, child_probe)
+    calibrate_with_probe(b, &mut store, path, target, force, child_probe)
+}
+
+fn admit_trial(
+    b: &mut LinuxBackend,
+    store: &ProfileStore,
+    target: &str,
+    force: bool,
+) -> io::Result<()> {
+    check_rail_takeover(b, None, store)?;
+    b.ensure_kmsg()?;
+    if target == "all" {
+        let list = selectors(b)?;
+        let cards = ready_batch(b, store, &list, force)?;
+        check_boundary(b, &list, &cards, 0, true)
+    } else {
+        let (g, _, _, _) = ready_card(b, store, target, force)?;
+        quiet(b, &g, 65)
+    }
 }
 
 fn confirmed_error(g: &DiscoveredGpu, ndiv: u16, error: io::Error) -> io::Error {
@@ -439,9 +466,50 @@ fn check_boundary(
     validate().map_err(|error| with_confirmations(&cards[..completed], error))
 }
 
-// The CLI holds the session and profile locks over the whole batch. Pin
-// every identity and nonce before the first probe; stop if an earlier GPU
-// has since rolled back or a later one changed or disappeared.
+fn ready_card(
+    b: &LinuxBackend,
+    store: &ProfileStore,
+    target: &str,
+    force: bool,
+) -> io::Result<(DiscoveredGpu, Vec<u16>, PathBuf, u64)> {
+    let g = selected(b, target)?;
+    let points = candidates(&g, store, force)?;
+    let path = endpoint(b, &g)?;
+    let ready = read(&path)?;
+    if ready != word(ready & !0xffff, READY, 65) {
+        return Err(io::Error::other(format!(
+            "{}: driver not ready at factory HBM",
+            g.bdf
+        )));
+    }
+    Ok((g, points, path, ready))
+}
+
+fn ready_batch(
+    b: &LinuxBackend,
+    store: &ProfileStore,
+    list: &[String],
+    force: bool,
+) -> io::Result<Vec<(DiscoveredGpu, u64, u16)>> {
+    let mut cards = Vec::new();
+    for bdf in list {
+        let (g, points, _, status) = ready_card(b, store, bdf, force)?;
+        let token = status & !0xffff;
+        let limit = *points
+            .last()
+            .ok_or_else(|| io::Error::other("missing HBM limit"))?;
+        if cards.iter().any(|(_, other, _)| *other == token) {
+            return Err(io::Error::other(format!(
+                "{bdf}: missing unique ready session"
+            )));
+        }
+        cards.push((g, token, limit));
+    }
+    Ok(cards)
+}
+
+// Revalidate after the store sync and between cards: the profile locks
+// do not stop the driver from cancelling a session or removing a card.
 fn batch(
     b: &mut LinuxBackend,
     store: &mut ProfileStore,
@@ -450,21 +518,7 @@ fn batch(
     mut probe: impl FnMut(&mut Session<'_>, u64) -> io::Result<f32>,
 ) -> io::Result<()> {
     let list = selectors(b)?;
-    let mut cards = Vec::new();
-    for bdf in &list {
-        let g = selected(b, bdf)?;
-        let status = read(&endpoint(b, &g)?)?;
-        let token = status & !0xffff;
-        let limit = *candidates(&g, store, force)?
-            .last()
-            .ok_or_else(|| io::Error::other("missing HBM limit"))?;
-        if status != word(token, READY, 65) || cards.iter().any(|(_, other, _)| *other == token) {
-            return Err(io::Error::other(format!(
-                "{bdf}: missing unique ready session"
-            )));
-        }
-        cards.push((g, token, limit));
-    }
+    let cards = ready_batch(b, store, &list, force)?;
     if path.is_some() {
         b.ensure_kmsg()?;
     }
@@ -497,14 +551,8 @@ fn calibrate_with_probe(
     force: bool,
     mut probe: impl FnMut(&mut Session<'_>, u64) -> io::Result<f32>,
 ) -> io::Result<()> {
-    let g = selected(b, target)?;
-    let points = candidates(&g, store, force)?;
-    let endpoint = endpoint(b, &g)?;
-    let ready = read(&endpoint)?;
+    let (g, points, endpoint, ready) = ready_card(b, store, target, force)?;
     let token = ready & !0xffff;
-    if ready != word(token, READY, 65) {
-        return Err(io::Error::other("driver not ready at factory HBM"));
-    }
     let Some(path) = path else {
         println!(
             "{} dry-run HBM NDIV {points:?} busy={} no probes or writes",
@@ -598,6 +646,48 @@ mod tests {
             fs::write(hw.join(file), value).unwrap();
         }
         hw
+    }
+
+    #[test]
+    fn sxm2_rejected_trials_leave_the_boot_store_unclaimed() {
+        let dir = std::env::temp_dir().join(format!("sxm2-admit-{}", sys::current_pid()));
+        let (mut b, _tx) = backend(&dir);
+        let first = "0000:01:00.0";
+        let second = "0000:02:00.0";
+        let hw = add_card(&b, first, 0x1db1, 0);
+        let peer = add_card(&b, second, 0x1db5, 1);
+        fs::write(b.params_dir.join("v100_p0_gpc_ndiv_map"), "").unwrap();
+        fs::write(
+            b.params_dir.join("gv100_hbm_trial_bdf"),
+            [first, second].join(","),
+        )
+        .unwrap();
+        let bind = |b: &mut LinuxBackend, name: &str, target: &str| {
+            let path = dir.join(name);
+            let owner = StateLock::owner_in(&dir)?;
+            let _profile = StateLock::acquire(&path)?;
+            owner.bind_rail_store(&path, |store| admit_trial(b, store, target, false))
+        };
+        assert!(bind(&mut b, "wrong", first).is_err());
+        let file = hw.join("sxm2_hbm_trial");
+        fs::write(&file, word(1 << 16, DONE, 82).to_string()).unwrap();
+        assert!(bind(&mut b, "wrong", first).is_err());
+        fs::write(&file, word(1 << 16, READY, 65).to_string()).unwrap();
+        assert!(bind(&mut b, "wrong", "0000:03:00.0").is_err());
+        assert!(bind(&mut b, "wrong", "all").is_err());
+        fs::write(
+            peer.join("sxm2_hbm_trial"),
+            word(2 << 16, READY, 65).to_string(),
+        )
+        .unwrap();
+        fs::write(peer.join("temp1_input"), "70000").unwrap();
+        assert!(bind(&mut b, "wrong", "all").is_err());
+        fs::write(peer.join("temp1_input"), "46000").unwrap();
+        bind(&mut b, "intended", "all").unwrap();
+        assert!(bind(&mut b, "wrong", first).is_err());
+        assert!(!dir.join("wrong").exists() && !dir.join("intended").exists());
+        assert_eq!(read(&file).unwrap(), word(1 << 16, READY, 65));
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -143,6 +143,11 @@ An explicit global HBM override (even zero) or a matching map entry locks the
 card. Manual GPC ceilings are allowed. A stock or older Rail driver cannot
 accept these requests. Preview with `calibrate --hbm-only --gpu BDF --dry-run`.
 
+Before pinning a new Rail store, a live HBM command checks the selector,
+profile, factory-ready endpoint, telemetry and log for every selected card
+under the writer locks. An admission refusal leaves the store unclaimed.
+Once admitted, the path remains pinned for recovery even if a later check fails.
+
 Use only in an isolated maintenance window with all clients stopped, including
 peer GPUs, watch and dashboard clock writers. Reclocking can wedge the machine.
 The driver starts at factory. Both supported boards use the same ascending

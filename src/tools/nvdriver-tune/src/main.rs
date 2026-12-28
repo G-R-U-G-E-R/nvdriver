@@ -302,6 +302,16 @@ fn main() -> ExitCode {
     } else {
         None
     };
+    if hbm_only {
+        let target = filter_gpu.as_deref().expect("validated HBM target");
+        return match trial::calibrate(&mut LinuxBackend::new(dry_run), &state_path, target, force) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("nvdriver-tune: HBM calibration stopped: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     let _locks = if !dry_run && matches!(cmd.as_str(), "verify" | "reset" | "apply" | "calibrate") {
         let locks = if cmd == "verify" {
             nvdriver_tune::calibrate::lock_verification(&state_path, mode)
@@ -368,17 +378,6 @@ fn main() -> ExitCode {
             };
             let mut backend = LinuxBackend::new(dry_run);
             let persist_path = (!dry_run).then_some(state_path.as_path());
-            if hbm_only {
-                let target = filter_gpu.as_deref().expect("validated HBM target");
-                return match trial::calibrate(&mut backend, &mut store, persist_path, target, force)
-                {
-                    Ok(()) => ExitCode::SUCCESS,
-                    Err(e) => {
-                        eprintln!("nvdriver-tune: HBM calibration stopped: {e}");
-                        ExitCode::FAILURE
-                    }
-                };
-            }
             match calibrate_gpus(
                 &mut backend,
                 &mut store,

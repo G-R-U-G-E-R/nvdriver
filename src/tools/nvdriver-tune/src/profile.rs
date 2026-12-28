@@ -1318,7 +1318,7 @@ impl StateLock {
         Self::owner_in(Path::new("/run/nvdriver-tune"))
     }
 
-    fn owner_in(dir: &Path) -> io::Result<Self> {
+    pub(crate) fn owner_in(dir: &Path) -> io::Result<Self> {
         Self::private_lock(dir, "owner.lock", sys::LOCK_EX)
     }
 
