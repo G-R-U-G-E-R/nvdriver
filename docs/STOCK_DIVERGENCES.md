@@ -33,7 +33,7 @@ Existing entries keep their original numbers.
 - **nvdriver:** `pmu_fbq::Transport` requires matching private retirement
   before committing a governor vote. Stop on ambiguous completion.
 - **Why:** the posted status byte alone cannot establish completion.
-- **Stock's likely reason:** the caller needs no synchronous result.
+- **Stock's likely reason:** guess: the caller needs no synchronous result.
 - **Suspect it when:** a controller stays held despite correct readback.
 - **Code:** `src/nvidia/src/gpu/pmu_fbq.rs`, `notify_sxm2_perf`.
 - **Status:** intentional, opt-in SXM2 path only.
@@ -58,7 +58,7 @@ Existing entries keep their original numbers.
   approach the last over-budget divider from below; require 32 accepted
   adjacent votes before retry and two more before further increases. A
   budget change clears this history. These are host policy constants.
-- **Stock's likely reason:** full sequencing coordinates voltage and clocks.
+- **Stock's likely reason:** guess: full sequencing coordinates voltage and clocks.
 - **Suspect it when:** recovery pauses, a second owner is refused or a
   valid-looking VF copy is rejected after a generation change.
 - **Code:** `gpu/gv100_sxm2/{transition,rpc,owner}.rs`, `kernel/gv100_rail.rs`.
@@ -75,7 +75,7 @@ Existing entries keep their original numbers.
   TGP bounds before using measured slot, monitor, VPSTATE and I2C defaults.
   CRCs identify revisions only. See SD-74 for generic polling behavior.
 - **Why:** reusing a generic layout can target a different policy.
-- **Stock's likely reason:** the full board constructors resolve these links.
+- **Stock's likely reason:** guess: the full board constructors resolve these links.
 - **Suspect it when:** a new ROM is refused or a TGP client is missing.
 - **Code:** `gpu/gv100_pmu_tables.rs`, `gpu/gv100_pmu_tables/sxm2_setup.rs` (SD-215 bounds).
 - **Status:** restricted to the two observed layouts.
@@ -91,7 +91,7 @@ Existing entries keep their original numbers.
   selects a power row, not an HBM bin. SD-271 honors per-device fault history.
 - **Why:** preserve a distinct factory point and avoid identifying a point
   by frequency alone. See SD-192 and SD-134 for the transition guards.
-- **Stock's likely reason:** stock stays within qualified memory timings.
+- **Stock's likely reason:** guess: stock stays within qualified memory timings.
 - **Suspect it when:** VF snapshots are rejected, clocks differ or ECC rises.
 - **Code:** `gpu/pmu_clk_groups.rs`, `gpu/gv100_sxm2/owner.rs`, `gpu/gv100_pmu_tables.rs`.
 - **Status:** experimental host policy. The extra point is absent from stock.
@@ -111,13 +111,19 @@ Existing entries keep their original numbers.
   rollback, scheduler cleanup and PERF retirement, including on worker exit.
   After an interrupted step the successor must survey factory, the last
   verified step or the attempted step on all PLLs. Only factory may be written.
-  A verified cold reset of the same die supersedes the retained checkpoint
-  and its matching HBM guards together. It does not renew the promotion
-  permit or clear a separate fault hold. The next start still requires
+  A verified cold reset of the same die can retire the retained checkpoint
+  and matching HBM guards together. A waiting record requires a newer probe
+  generation and its module pin; a claimed record requires the current owner.
+  A stale generation, a mismatched factory guard or a scheduler fault hold
+  prevents retirement. The checkpoint and module pin then remain in place.
+  If only the factory PERF report remains, the final PCI worker join can
+  release the old attachment. The cancelled mailbox still follows the die's
+  UUID and blocks new trials on peers. The next start of that die still needs
   precharge admission, a complete factory survey and boot PERF retirement.
+  Neither path renews the promotion permit.
 - **Why:** provide a trial bound to a particular worker and divider, with a
   deadline independent of the CUDA process and a retained factory obligation.
-- **Stock's likely reason:** validated timing and voltage are board-specific.
+- **Stock's likely reason:** guess: validated timing and voltage are board-specific.
 - **Suspect it when:** a multi-point VF image is rejected, a transition stalls
   at factory or the owner requests rollback after the probe disappears.
 - **Code:** `gpu/gv100_sxm2/{trial,owner}.rs`, `gpu/hbm_clock.rs`,
@@ -3605,7 +3611,7 @@ Existing entries keep their original numbers.
 
 - **Stock:** 580.178.04 returns `0x2080a60b` from a 120-record PMU ring (`_nv058571rm` at `0x94e630`, `_nv052318rm`, `_nv052317rm`). Each record has a PTIMER timestamp, a validity word and power in milliwatts. The Falcon power policy code writes it after an evaluation.
 - **nvdriver:** records the valid board-power measurements of the GV100 and legacy Maxwell/Pascal runtime tick using its existing PTIMER reading. GV100 returns an empty ring before a usable reading; non-GV100 physical boards return `NOT_SUPPORTED` (`0x56`) until a valid board-power sample is recorded (matching `_nv058571rm` when no power monitor is initialized, though before the first tick completes an initialized legacy board returns `NOT_SUPPORTED` rather than stock's empty `OK` reply). The driver adds no reading if board power or PTIMER could not be read.
-- **Why:** we do not send PMGR LOAD (SD-213), so stock's PMU ring is not populated. The available data is the board-power reading used in our telemetry.
+- **Why:** the generic path does not send PMGR LOAD, so the PMU does not populate the power ring. The opt-in fixed-rail PG503 owner (SD-274) sends LOAD after CLK and PERF with verified PROM tables and a private FBQ. Ring 0 can then receive samples, but no client control reads it (SD-213). Both paths use the runtime board-power measurement for this reply.
 - **Stock's likely reason:** guess: recording each firmware evaluation keeps the times and the power-policy samples together.
 - **Suspect it when:** the sample rate differs from stock or a card with no valid measurement returns an empty history.
 - **Code:** `src/nvidia/src/rmapi/power_log.rs`, `src/nvidia/src/rmapi/gpu.rs` (`CMD_PMGR_A60B`, comment `stock divergence SD-282`).
