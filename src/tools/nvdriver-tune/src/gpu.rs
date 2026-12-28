@@ -206,6 +206,21 @@ pub struct DiscoveredGpu {
 }
 
 impl DiscoveredGpu {
+    /// Require the same card and slot with no second claimant, including
+    /// aliases where only one discovery could read the PCI DSN.
+    pub(crate) fn is_unique_recipient(&self, inventory: &[Self]) -> bool {
+        let mut matching = inventory.iter().filter(|other| {
+            other.bdf == self.bdf
+                || other.id == self.id
+                || self
+                    .uuid
+                    .as_deref()
+                    .zip(other.uuid.as_deref())
+                    .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+        });
+        matching.next() == Some(self) && matching.next().is_none()
+    }
+
     /// A `/proc` placeholder must never identify the recipient of a trial.
     pub(crate) fn has_trial_identity(&self) -> bool {
         let Some(uuid) = &self.uuid else {

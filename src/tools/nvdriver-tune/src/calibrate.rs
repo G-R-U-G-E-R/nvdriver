@@ -687,7 +687,7 @@ pub fn verify_current<B: TuneBackend>(
     let gpu = matched
         .next()
         .ok_or_else(|| io::Error::other("GPU not found"))?;
-    if matched.next().is_some() || !mode.is_rail(gpu.family) || !gpu.has_stable_identity() {
+    if matched.next().is_some() || !mode.is_rail(gpu.family) || !gpu.has_trial_identity() {
         return Err(io::Error::other(
             "verify requires one hardware-identified SXM2 GPU",
         ));
@@ -703,22 +703,33 @@ pub fn verify_current<B: TuneBackend>(
         return Err(io::Error::other("GPU busy or telemetry unavailable"));
     }
     let multi = gpus.iter().filter(|g| g.family == GpuFamily::Gv100).count() > 1;
-    let check = |domain: &str, outcome| match outcome {
-        ProbeOutcome::Passed { metric } if metric > 0.0 => Ok(metric),
+    // Both results belong to the initial identity, even if a replacement
+    // at this address happens to run at exactly the same clocks.
+    let check = |domain: &str, outcome: Result<ProbeOutcome, SysfsWriteError>| match outcome
+        .map_err(|e| e.io_error)?
+    {
+        ProbeOutcome::Passed { metric } if metric.is_finite() && metric > 0.0 => Ok(metric),
         other => Err(io::Error::other(format!(
             "{domain} not verified: {other:?}"
         ))),
     };
-    let bw = check("HBM", backend.probe_hbm(gpu, hbm, multi))?;
+    let bw = check(
+        "HBM",
+        with_rail_recipients(backend, &[gpu], |b| b.probe_hbm(gpu, hbm, multi)),
+    )?;
     let (current, gpc) = rail_clocks(gpu, backend.read_hwmon(&gpu.bdf)).ok_or_else(sample)?;
     if current != hbm || backend.is_gpu_busy(gpu) {
         return Err(io::Error::other(
             "HBM changed or GPU busy after memory probe",
         ));
     }
-    let sm = check("GPC", backend.probe_gpc(gpu, gpc, multi))?;
+    let sm = check(
+        "GPC",
+        with_rail_recipients(backend, &[gpu], |b| b.probe_gpc(gpu, gpc, multi)),
+    )?;
     let final_clocks = rail_clocks(gpu, backend.read_hwmon(&gpu.bdf)).ok_or_else(sample)?;
-    if final_clocks != (hbm, gpc) || backend.clock_mode()? != mode {
+    check_rail_recipients(backend, &[gpu])?;
+    if final_clocks != (hbm, gpc) {
         return Err(io::Error::other("clocks or owner changed during GPC probe"));
     }
     println!(
@@ -826,35 +837,33 @@ fn restore_target_from_opt(val: Option<u16>) -> RestoreTarget {
     }
 }
 
-/// A GPC map write acknowledges a PCI address. Only acknowledge the
-/// corresponding Rail profiles when their unique recipients still match.
+fn check_rail_recipients<B: TuneBackend>(
+    backend: &B,
+    recipients: &[&DiscoveredGpu],
+) -> io::Result<()> {
+    check_owner(backend.clock_mode()?, ClockMode::Sxm2Rail)?;
+    let current = backend.discover_gpus();
+    for &gpu in recipients {
+        if !gpu.has_stable_identity() || !gpu.is_unique_recipient(&current) {
+            return Err(io::Error::other(format!(
+                "{}: Rail recipient changed; check identity before reuse",
+                gpu.bdf
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// A GPC map write or a probe addresses a PCI slot. Only acknowledge the
+/// result when the unique recipients still match.
 fn with_rail_recipients<B: TuneBackend, T>(
     backend: &mut B,
     recipients: &[&DiscoveredGpu],
     operation: impl FnOnce(&mut B) -> T,
 ) -> Result<T, SysfsWriteError> {
-    let verify = |backend: &B| -> io::Result<()> {
-        check_owner(backend.clock_mode()?, ClockMode::Sxm2Rail)?;
-        let current = backend.discover_gpus();
-        for &gpu in recipients {
-            let mut matching = current
-                .iter()
-                .filter(|g| g.bdf == gpu.bdf || g.id == gpu.id);
-            if !gpu.has_stable_identity()
-                || matching.next() != Some(gpu)
-                || matching.next().is_some()
-            {
-                return Err(io::Error::other(format!(
-                    "{}: Rail GPC recipient changed; recovery still pending",
-                    gpu.bdf
-                )));
-            }
-        }
-        Ok(())
-    };
-    verify(backend).map_err(SysfsWriteError::rejected)?;
+    check_rail_recipients(backend, recipients).map_err(SysfsWriteError::rejected)?;
     let result = operation(backend);
-    verify(backend).map_err(SysfsWriteError::uncertain)?;
+    check_rail_recipients(backend, recipients).map_err(SysfsWriteError::uncertain)?;
     Ok(result)
 }
 
@@ -2260,6 +2269,9 @@ impl ProbeTarget<'_> {
             if let Some(p) = store.profiles.get_mut(&self.gpu.id) {
                 p.testing_domain = ClockDomain::None;
                 p.testing_ndiv = 0;
+                // A failed restore skips the final log drain. Leave a
+                // restart fence for any SM fault during that write.
+                p.rail_watch_open |= self.rail && result.is_err();
                 let pending = result.is_err().then_some(prior);
                 match self.domain {
                     ClockDomain::Hbm => p.pending_restore_hbm = pending,
@@ -2471,6 +2483,9 @@ fn probe_domain_ladder<B: TuneBackend>(
                     prof.testing_domain = ClockDomain::None;
                     prof.testing_ndiv = 0;
                     prof.status = prev_status;
+                    // A late Xid can still belong to the live request. The
+                    // rejected candidate must not remain a crash record.
+                    prof.rail_watch_open |= recipient.rail;
                     if failed_rung_active {
                         match domain {
                             ClockDomain::Hbm => prof.pending_restore_hbm = Some(safe_prior),
@@ -3894,20 +3909,9 @@ fn unlocked_empty_slot<B: TuneBackend>(
         )
 }
 
-/// A missing discovery result alone does not establish PCI absence. Keep
-/// the same proof at scope release, narrower takeover and HBM admission.
-fn can_defer_rail_p0<B: TuneBackend>(
-    backend: &B,
-    gpus: &[DiscoveredGpu],
-    p: &GpuProfile,
-    resets: &[PendingReset],
-) -> bool {
-    let Some(bdf) = normalize_bdf(&p.last_bdf) else {
-        return false;
-    };
-    let Some(param) = p.family.gpc_map_param() else {
-        return false;
-    };
+/// A deferred delivery follows the original die, never a successor at its
+/// historical slot. An alias or unidentified peer cannot prove absence.
+fn rail_p0_owner_absent(gpus: &[DiscoveredGpu], p: &GpuProfile, resets: &[PendingReset]) -> bool {
     let uuid = p.id.strip_prefix("uuid:").or(p.uuid.as_deref());
     let valid_key = p.id.strip_prefix("dsn:").map_or_else(
         || p.id.starts_with("uuid:GPU-") && p.uuid.as_deref() == uuid,
@@ -3925,11 +3929,43 @@ fn can_defer_rail_p0<B: TuneBackend>(
                     .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
                 || (g.family == p.family && !g.has_stable_identity())
         })
+}
+
+/// A missing discovery result alone does not establish PCI absence. Keep
+/// the same proof at scope release, narrower takeover and HBM admission.
+fn can_defer_rail_p0<B: TuneBackend>(
+    backend: &B,
+    gpus: &[DiscoveredGpu],
+    p: &GpuProfile,
+    resets: &[PendingReset],
+) -> bool {
+    let Some(bdf) = normalize_bdf(&p.last_bdf) else {
+        return false;
+    };
+    let Some(param) = p.family.gpc_map_param() else {
+        return false;
+    };
+    rail_p0_owner_absent(gpus, p, resets)
         && unlocked_empty_slot(backend, gpus, &backend.manual_overrides(), &bdf)
         && backend.read_sysfs_map(param).is_ok_and(|map| {
             ClockMode::Sxm2Rail.check_write(param, &map).is_ok()
                 && matches!(map.effective_value(&bdf), None | Some(0))
         })
+}
+
+/// An unfiltered watch also covers the new occupant under its own ID.
+/// This admits monitoring only; neither P0 delivery nor HBM admission
+/// may use this exception. Require a comparable hardware identifier.
+fn watch_covers_successor(gpus: &[DiscoveredGpu], p: &GpuProfile, resets: &[PendingReset]) -> bool {
+    let Some(gpu) = gpus.iter().find(|g| g.bdf == p.last_bdf) else {
+        return false;
+    };
+    gpu.family == p.family
+        && gpu.has_trial_identity()
+        && ((p.id.starts_with("dsn:") && gpu.dsn.is_some())
+            || (p.uuid.is_some() && gpu.uuid.is_some()))
+        && gpu.is_unique_recipient(gpus)
+        && rail_p0_owner_absent(gpus, p, resets)
 }
 
 fn rail_reset_slot<B: TuneBackend>(
@@ -4045,6 +4081,9 @@ fn check_watch_scope<B: TuneBackend>(
             return !matches_gpu_filter(gpu, filter);
         }
         if p.rail_p0 == RailP0::Deferred {
+            if filter.is_none() && watch_covers_successor(gpus, p, &store.pending_reset_bdfs) {
+                return false;
+            }
             return !can_defer_rail_p0(backend, gpus, p, &store.pending_reset_bdfs);
         }
         !matches_profile_filter(p, gpus, filter)
@@ -4302,6 +4341,7 @@ mod tests {
 
     enum SwapAt {
         Settle,
+        HbmProbe,
         Probe,
         FollowingWrite,
     }
@@ -4331,6 +4371,7 @@ mod tests {
         gpc_applied_cap: Option<u16>,
         /// Optional forced write failure on next `write_sysfs_map` for a param.
         fail_next_write: Option<(String, bool)>,
+        sm_during_write: Option<(u16, bool)>,
         /// Optional forced read failure on `read_sysfs_map` for a param.
         fail_read_param: Option<String>,
         /// Number of actual `write_sysfs_map` calls per parameter.
@@ -4385,6 +4426,7 @@ mod tests {
                 forced_hbm_outcome: None,
                 gpc_applied_cap: None,
                 fail_next_write: None,
+                sm_during_write: None,
                 fail_read_param: None,
                 write_counts: BTreeMap::new(),
                 kmsg: Vec::new(),
@@ -4461,6 +4503,19 @@ mod tests {
             let formatted = entries
                 .format_checked()
                 .map_err(SysfsWriteError::rejected)?;
+            if let Some((target, reject)) = self.sm_during_write
+                && param == "v100_p0_gpc_ndiv_map"
+                && entries.exact_value(&self.gpus[0].bdf) == Some(target)
+            {
+                self.sm_during_write = None;
+                self.kmsg.push(rail_event(
+                    &self.gpus[0].bdf,
+                    FaultKind::SmFault { xid: 13 },
+                ));
+                if reject {
+                    self.fail_next_write = Some((param.into(), true));
+                }
+            }
             if let Some((ref target, confirmed)) = self.fail_next_write.clone() {
                 if target == param {
                     self.fail_next_write = None;
@@ -4528,6 +4583,9 @@ mod tests {
             _multi_gv100: bool,
         ) -> ProbeOutcome {
             self.probes.push((ClockDomain::Hbm, ndiv));
+            if matches!(self.swap, Some((SwapAt::HbmProbe, _))) {
+                self.gpus = self.swap.take().unwrap().1;
+            }
             if let Some(ref forced) = self.forced_hbm_outcome {
                 return forced.clone();
             }
@@ -4556,7 +4614,7 @@ mod tests {
                 match at {
                     SwapAt::Probe => self.gpus = replacement,
                     SwapAt::FollowingWrite => self.inventory_on_write = Some(replacement),
-                    SwapAt::Settle => unreachable!(),
+                    SwapAt::Settle | SwapAt::HbmProbe => unreachable!(),
                 }
             }
             if self.late_sm || self.yield_gpc || !self.after_last_poll.is_empty() {
@@ -4866,6 +4924,28 @@ mod tests {
             b.hwmon_seq.borrow_mut().insert(bdf.into(), [sample].into());
             assert!(verify_current(&mut b, bdf, false).is_err());
             assert_eq!(b.probes, [(ClockDomain::Hbm, ndiv)]);
+            assert!(b.write_counts.is_empty());
+        }
+    }
+
+    #[test]
+    fn sxm2_verify_rejects_replaced_card() {
+        let bdf = "0000:03:00.0";
+        for (stage, count) in [(SwapAt::Probe, 2), (SwapAt::HbmProbe, 1)] {
+            let mut b = MockBackend::with_v100(bdf, 33, 74, 172);
+            b.mode = ClockMode::Sxm2Rail;
+            b.hwmon.insert(
+                bdf.into(),
+                HwmonSample {
+                    mem_clock_mhz: Some(999),
+                    gpc_clock_mhz: Some(1200),
+                    ..HwmonSample::default()
+                },
+            );
+            let id = b.gpus[0].id.clone();
+            b.swap = Some((stage, MockBackend::with_v100(bdf, 44, 74, 172).gpus));
+            assert!(verify_current(&mut b, &id, false).is_err());
+            assert_eq!(b.probes.len(), count);
             assert!(b.write_counts.is_empty());
         }
     }
@@ -5576,6 +5656,59 @@ mod tests {
             assert_eq!(b.maps[param].exact_value(bdf), Some(expected.0));
             std::fs::remove_file(&path).unwrap();
         }
+    }
+
+    #[test]
+    fn rail_rejected_restore() {
+        rail_delivery_failure(160, true);
+        rail_delivery_failure(160, false);
+    }
+
+    #[test]
+    fn rail_rejected_step() {
+        rail_delivery_failure(168, true);
+        rail_delivery_failure(172, true);
+    }
+
+    fn rail_delivery_failure(target: u16, reject: bool) {
+        let bdf = "0000:03:00.0";
+        let param = "v100_p0_gpc_ndiv_map";
+        let path =
+            std::env::temp_dir().join(format!("rail-reject-{target}-{}", sys::current_pid()));
+        let mut b = MockBackend::with_v100(bdf, 33, 74, 172);
+        b.mode = ClockMode::Sxm2Rail;
+        let mut store = ProfileStore::new();
+        let gpu = b.gpus[0].clone();
+        let mut p = GpuProfile::new_for_gpu(&gpu);
+        p.gpc_ndiv = 160;
+        p.status = ProfileStatus::Calibrated;
+        store.profiles.insert(gpu.id.clone(), p);
+        b.maps
+            .insert(param.into(), BdfClockMap::parse("0000:03:00.0=160"));
+        b.yield_gpc = target == 160;
+        b.gpc_applied_cap = Some(160);
+        b.sm_during_write = Some((target, reject));
+        let r = calibrate_gpus(&mut b, &mut store, Some(&path), None, true);
+        assert_eq!(r.is_err(), reject);
+        assert!(b.sm_during_write.is_none());
+        if target == 172 {
+            assert!(b.probes.is_empty());
+        } else {
+            assert_eq!(b.probes, [(ClockDomain::Gpc, 172)]);
+        }
+        let mut disk = ProfileStore::load(&path).unwrap();
+        assert_eq!(disk.profiles[&gpu.id].testing_domain, ClockDomain::None);
+        let mut restart = MockBackend::with_v100(bdf, 33, 74, 172);
+        restart.mode = ClockMode::Sxm2Rail;
+        restart.maps = b.maps;
+        reconcile_and_apply(&mut restart, &mut disk, Some(&path)).unwrap();
+        let expected = if reject { 0 } else { 152 };
+        assert_eq!(restart.maps[param].exact_value(bdf), Some(expected));
+        let saved = ProfileStore::load(&path).unwrap();
+        let p = &saved.profiles[&gpu.id];
+        assert_eq!(p.gpc_min_bad_ndiv, if reject { 0 } else { 160 });
+        assert!(!p.rail_watch_open && !p.pending_sync_gpc);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
@@ -6496,6 +6629,65 @@ mod tests {
             assert!(!disk.profiles[id].pending_sync_gpc && !disk.profiles[id].rail_watch_open);
             std::fs::remove_file(&path).unwrap();
         }
+    }
+
+    #[test]
+    fn unfiltered_watch_monitors_successor_without_inheriting_deferred_p0() {
+        let live = "0000:03:00.0";
+        let slot = "0000:04:00.0";
+        let param = "v100_p0_gpc_ndiv_map";
+        let path = std::env::temp_dir().join(format!("rail-successor-{}", sys::current_pid()));
+        let mut b = MockBackend::with_v100(live, 33, 74, 172);
+        b.mode = ClockMode::Sxm2Rail;
+        let old = MockBackend::with_v100(slot, 44, 74, 172).gpus.remove(0);
+        let mut store = ProfileStore::new();
+        arm_rail_watch(&mut store, &path, std::slice::from_ref(&old), None, true).unwrap();
+        reconcile_and_apply(&mut b, &mut store, Some(&path)).unwrap();
+        let deferred = store.profiles[&old.id].clone();
+        assert_eq!(deferred.rail_p0, RailP0::Deferred);
+        b.gpus
+            .extend(MockBackend::with_v100(slot, 55, 74, 172).gpus);
+        for gpu in &b.gpus {
+            let mut p = GpuProfile::new_for_gpu(gpu);
+            p.status = ProfileStatus::Calibrated;
+            p.gpc_ndiv = 160;
+            store.profiles.insert(p.id.clone(), p);
+        }
+        b.maps.insert(
+            param.into(),
+            BdfClockMap::parse("0000:03:00.0=160,0000:04:00.0=160"),
+        );
+        b.watching = true;
+        assert!(check_watch_scope(&b, &store, &b.gpus, Some(live)).is_err());
+        check_watch_scope(&b, &store, &b.gpus, None).unwrap();
+        assert!(!arm_rail_watch(&mut store, &path, &b.gpus, None, true).unwrap());
+        let mut queue = VecDeque::new();
+        let mut sync = refresh_watch_scope(&mut b, &mut store, &path, &mut queue, None).unwrap();
+        assert!(!sync && b.write_counts.is_empty());
+        for addr in [live, slot] {
+            b.kmsg
+                .push(rail_event(addr, FaultKind::SmFault { xid: 13 }));
+            drain_and_stamp_faults(&mut b, &store, &mut queue, None, ClockMode::Sxm2Rail);
+            process_watch_retries(&mut b, &mut store, &path, &mut queue, &mut sync, None).unwrap();
+            assert!(queue.is_empty() && !sync);
+            assert_eq!(b.maps[param].exact_value(addr), Some(152));
+            if addr == live {
+                assert_eq!(b.maps[param].exact_value(slot), Some(160));
+            }
+            assert_eq!(
+                ProfileStore::load(&path).unwrap().profiles[&old.id],
+                deferred
+            );
+        }
+        assert!(!can_defer_rail_p0(&b, &b.gpus, &deferred, &[]));
+        let successor = b.gpus[1].clone();
+        b.gpus.push(successor);
+        assert!(check_watch_scope(&b, &store, &b.gpus, None).is_err());
+        b.gpus.pop();
+        b.gpus[1].dsn = None;
+        b.gpus[1].id = format!("bdf:{slot}");
+        assert!(check_watch_scope(&b, &store, &b.gpus, None).is_err());
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
