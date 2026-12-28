@@ -947,7 +947,6 @@ void nv_rs_rmapi_os_put_pid(u64 handle)
 }
 u32 nv_rs_rmapi_os_pid_ns_nr(u64 handle) { return (u32)handle; }
 long nv_rs_test_pid_refs(void) { return test_pid_refs; }
-void nv_rs_rmapi_os_sleep_us(u32) {}
 bool nv_rs_rmapi_userd_block_available(u32, u32, u64) { return false; }
 void nv_rs_uvm_fault_poll_r620(bool on) { (void)on; }
 static _Thread_local bool fail_next_uvm_procfs_add;

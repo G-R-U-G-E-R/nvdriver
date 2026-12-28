@@ -29,6 +29,7 @@
 //! or depth attributes.
 use super::mem_mapper::ObjectIdentities;
 use crate::gpu::gv100_ce_scrub::scrub_seq_reached;
+use crate::rmapi::backing_set::BackingSet;
 use crate::rmapi::channel::Engine;
 use crate::rmapi::slab::{DefaultAlloc, DynVec, HandleIndex, RmAlloc, Slab};
 use crate::rmapi::status;
@@ -3266,12 +3267,6 @@ pub trait OsMemory {
     }
     /// Hardware: the end of a BAR0 register-window mapping.
     fn unmap_register(&mut self, _gpu: u32, _address: u64) {}
-    /// Returns `true` when [`Self::kernel_write`] already performs bounded timed retries on
-    /// `BUSY_RETRY` (as in production `KernelOs`), so callers make a single attempt instead of
-    /// multiplying retry loops while holding the RMAPI node mutex.
-    fn kernel_write_retries_busy(&self) -> bool {
-        false
-    }
     /// Stores `bytes` at byte `offset` of a page allocation through its kernel mapping
     /// (`memdescGetKernelMapping`, else `memmgrMemBeginTransfer`/`EndTransfer`): how the
     /// channel code writes a notification record into a client's notifier (0xc36f0108,
@@ -4812,6 +4807,66 @@ impl<A: RmAlloc> Table<A> {
         Ok(shared_scatter)
     }
 
+    /// The most backings that [`Self::visit_used_video`] can find now.
+    pub fn used_video_backings(&self) -> usize {
+        self.objects.len() + self.export_pins.len() + self.cpu_map_pins.len()
+    }
+
+    /// Passes the used video memory of `gpu` to `visit`: what [`Self::collect_video_extents`] finds for objects and
+    /// pins, and the pinned spans, whose frames a BAR1 translation still reaches. Not the retired pages: nobody gets
+    /// them, and a copy of a bad page can fault. In no order, and it can overlap, but the memory that
+    /// objects, export pins and CPU map pins share comes once: `seen`, empty, is for that. It allocates nothing and
+    /// leaves the cache alone, for a system sleep that must not fail once the programs are frozen. False when `visit`
+    /// returned false, `seen` has too little room or a scatter chain is broken.
+    #[inline(never)]
+    pub fn visit_used_video(
+        &self,
+        gpu: u32,
+        seen: &mut BackingSet<'_>,
+        visit: &mut dyn FnMut(Extent) -> bool,
+    ) -> bool {
+        let objects = self.objects.iter().flatten().map(|o| (o.gpu, o.backing));
+        let exports = self.export_pins.iter().flatten().copied();
+        let maps = self.cpu_map_pins.iter().flatten();
+        for (owner, backing) in objects
+            .chain(exports)
+            .chain(maps.map(|&(_, pin_gpu, backing)| (pin_gpu, backing)))
+        {
+            let Backing::Video {
+                offset,
+                bytes: bytes @ 1..,
+                scatter_id,
+                ..
+            } = backing
+            else {
+                continue;
+            };
+            if owner != gpu {
+                continue;
+            }
+            match seen.insert(offset, bytes, scatter_id) {
+                Some(true) => {}
+                Some(false) => continue,
+                None => return false,
+            }
+            let visited = self.visit_video_extents(offset, bytes, scatter_id, |extent| {
+                if visit(extent) {
+                    Ok(())
+                } else {
+                    Err(status::INVALID_STATE)
+                }
+            });
+            if visited.is_err() {
+                return false;
+            }
+        }
+        self.scrub_spans
+            .iter()
+            .flatten()
+            .filter(|span| span.gpu == gpu && span.pinned)
+            .all(|span| visit(span.extent()))
+    }
+
     /// Ensures `self.video_cache[..self.video_cache_len]` holds the exact sorted, disjoint,
     /// maximally-merged occupied video extents for `gpu`.
     fn ensure_video_cache(&mut self, gpu: u32) -> Result<(), NvStatus> {
@@ -5581,12 +5636,10 @@ impl<A: RmAlloc> Table<A> {
     ) -> Result<Option<Extent>, NvStatus> {
         self.ensure_video_cache(gpu)?;
         let mut cur = from.max(heap.base);
-        for ext in &self.video_cache.as_slice()[..self.video_cache_len] {
+        let occupied = &self.video_cache.as_slice()[..self.video_cache_len];
+        for ext in &occupied[occupied.partition_point(|e| e.last < cur)..] {
             if cur > heap.last {
                 return Ok(None);
-            }
-            if ext.last < cur {
-                continue;
             }
             if ext.base > cur {
                 let last = (ext.base - 1).min(heap.last);

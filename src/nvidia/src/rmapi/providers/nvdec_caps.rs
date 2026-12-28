@@ -70,3 +70,156 @@ pub fn table(
     crate::le::idx::put_u32(&mut table, 4, codecs);
     Ok(table)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::le::idx::u32 as get_u32;
+
+    #[test]
+    fn default_virtual_gm108_instance_bounds_and_pri_fault_handling() {
+        // Virtual GV100 returns DEFAULT without touching BAR0.
+        let mut vgpu = GpuFacts::new(0x1400_00a1, 0x1db5_10de, 0, 0xa1);
+        vgpu.props.is_virtual = true;
+        assert_eq!(table(&vgpu, 0, |_| panic!("must not read")), Ok(DEFAULT));
+
+        // Turing (GSP-RM) returns DEFAULT without touching BAR0.
+        let tu104 = GpuFacts::new(0x1640_00a1, 0x1e87_10de, 0, 0xa1);
+        assert_eq!(table(&tu104, 0, |_| panic!("must not read")), Ok(DEFAULT));
+
+        // GM108 has no decoder -> NOT_SUPPORTED without touching BAR0.
+        let gm108 = GpuFacts::new(0x1180_00a2, 0x1341_10de, 0, 0xa2);
+        assert_eq!(
+            table(&gm108, 0, |_| panic!("must not read")),
+            Err(status::NOT_SUPPORTED)
+        );
+
+        // Instances 1..=7 are rejected; instance >= 8 is treated as 0.
+        let gv100 = GpuFacts::new(0x1400_00a1, 0x1db5_10de, 0, 0xa1);
+        for inst in 1..=7 {
+            assert_eq!(
+                table(&gv100, inst, |_| panic!("must not read")),
+                Err(status::NOT_SUPPORTED)
+            );
+        }
+        let res = table(&gv100, 8, |reg| match reg {
+            0x2_1500 | 0x2_1644 => Ok(0),
+            0x8_5304 => Ok(0x0000_0016),
+            _ => panic!("unexpected reg {reg:#x}"),
+        });
+        assert_eq!(res, Ok([0x41, 0, 0, 0, 0x16, 0, 0, 0]));
+
+        // PRI fault (e.g. decoder held in reset) maps to NOT_SUPPORTED; transport error propagates.
+        assert_eq!(
+            table(&gv100, 0, |_| Ok(0xbadf_1201)),
+            Err(status::NOT_SUPPORTED)
+        );
+        assert_eq!(
+            table(&gv100, 0, |_| Err(NvStatus(0x22))),
+            Err(NvStatus(0x22))
+        );
+    }
+
+    #[test]
+    fn gm107_and_gv100_use_opposite_fuse_polarity_and_distinct_registers() {
+        // GM107: fuse bits are active-high (1 -> set), codec reg is 0x84644, no NO_VP8 added.
+        let gm107 = GpuFacts::new(0x1170_00a2, 0x1380_10de, 0, 0xa2);
+        let t_high = table(&gm107, 0, |reg| match reg {
+            0x2_1500 => Ok(1),
+            0x2_1218 => Ok(1),
+            0x8_4644 => Ok(0x0000_0003), // VP8 bit (1<<2) is 0
+            _ => panic!("unexpected GM107 reg {reg:#x}"),
+        })
+        .unwrap();
+        assert_eq!(t_high[0], 0x41);
+        assert_eq!(get_u32(&t_high, 4), 0x0000_0003);
+
+        let t_low = table(&gm107, 0, |reg| match reg {
+            0x2_1500 => Ok(0),
+            0x2_1218 => Ok(0),
+            0x8_4644 => Ok(0x0000_0003),
+            _ => panic!("unexpected GM107 reg {reg:#x}"),
+        })
+        .unwrap();
+        assert_eq!(t_low[0], 0x00);
+
+        // GV100: fuse bits are active-low (0 -> set), codec reg is 0x85304, no NO_VP8 added.
+        let gv100 = GpuFacts::new(0x1400_00a1, 0x1db5_10de, 0, 0xa1);
+        let t_gv_low = table(&gv100, 0, |reg| match reg {
+            0x2_1500 => Ok(0),
+            0x2_1644 => Ok(0),
+            0x8_5304 => Ok(0x0000_0003),
+            _ => panic!("unexpected GV100 reg {reg:#x}"),
+        })
+        .unwrap();
+        assert_eq!(t_gv_low[0], 0x41);
+        assert_eq!(get_u32(&t_gv_low, 4), 0x0000_0003);
+
+        let t_gv_high = table(&gv100, 0, |reg| match reg {
+            0x2_1500 => Ok(1),
+            0x2_1644 => Ok(1),
+            0x8_5304 => Ok(0x0000_0003),
+            _ => panic!("unexpected GV100 reg {reg:#x}"),
+        })
+        .unwrap();
+        assert_eq!(t_gv_high[0], 0x00);
+    }
+
+    #[test]
+    fn gp104_and_gp106_apply_vp8_fuse_clearing_board_exception_and_no_vp8_bit() {
+        let gp104 = GpuFacts::new(0x1340_00a1, 0x1b80_10de, 0, 0xa1);
+
+        // Fused via 0x21ea8 clears both VP8 and NO_VP8.
+        let fused = table(&gp104, 0, |reg| match reg {
+            0x2_1500 | 0x2_1644 => Ok(0),
+            0x8_5304 => Ok(0x0000_00ff),
+            0x2_1ea8 => Ok(1),
+            0x2_1eac => Ok(0),
+            _ => panic!("unexpected reg {reg:#x}"),
+        })
+        .unwrap();
+        assert_eq!(get_u32(&fused, 4), 0x0000_00ff & !(VP8 | NO_VP8));
+
+        // Unfused with VP8 absent sets NO_VP8.
+        let no_vp8 = table(&gp104, 0, |reg| match reg {
+            0x2_1500 | 0x2_1644 => Ok(0),
+            0x8_5304 => Ok(0x0000_0003),
+            0x2_1ea8 | 0x2_1eac => Ok(0),
+            _ => panic!("unexpected reg {reg:#x}"),
+        })
+        .unwrap();
+        assert_eq!(get_u32(&no_vp8, 4), 0x0000_0003 | NO_VP8);
+
+        // Unfused with VP8 present leaves NO_VP8 clear.
+        let with_vp8 = table(&gp104, 0, |reg| match reg {
+            0x2_1500 | 0x2_1644 => Ok(0),
+            0x8_5304 => Ok(0x0000_0003 | VP8),
+            0x2_1ea8 | 0x2_1eac => Ok(0),
+            _ => panic!("unexpected reg {reg:#x}"),
+        })
+        .unwrap();
+        assert_eq!(get_u32(&with_vp8, 4), 0x0000_0003 | VP8);
+
+        // GP106 exempted board (0x1c61 & !0x40 == 0x1c21) skips reading 0x21ea8/0x21eac.
+        let gp106_exempt = GpuFacts::new(0x1360_00a1, 0x1c61_10de, 0, 0xa1);
+        let exempt = table(&gp106_exempt, 0, |reg| match reg {
+            0x2_1500 | 0x2_1644 => Ok(0),
+            0x8_5304 => Ok(0x0000_0002),
+            _ => panic!("exempt GP106 must not read {reg:#x}"),
+        })
+        .unwrap();
+        assert_eq!(get_u32(&exempt, 4), 0x0000_0002 | NO_VP8);
+
+        // Regular GP106 (0x1c03) checks 0x21ea8 | 0x21eac and clears VP8 | NO_VP8 when 0x21eac bit 0 is set.
+        let gp106_regular = GpuFacts::new(0x1360_00a1, 0x1c03_10de, 0, 0xa1);
+        let reg_fused = table(&gp106_regular, 0, |reg| match reg {
+            0x2_1500 | 0x2_1644 => Ok(0),
+            0x8_5304 => Ok(VP8 | NO_VP8 | 0x2),
+            0x2_1ea8 => Ok(0),
+            0x2_1eac => Ok(1),
+            _ => panic!("unexpected reg {reg:#x}"),
+        })
+        .unwrap();
+        assert_eq!(get_u32(&reg_fused, 4), 0x2);
+    }
+}

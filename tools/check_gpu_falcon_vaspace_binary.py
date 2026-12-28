@@ -95,7 +95,6 @@ the bus flush, T:<function> any other timeout start, fr/fw Falcon register
 fixture.
 """
 import hashlib
-import json
 from pathlib import Path
 import sys
 

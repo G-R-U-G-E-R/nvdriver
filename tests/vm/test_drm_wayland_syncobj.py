@@ -2812,6 +2812,7 @@ int run_tests(void) {
                 extract_function(source, "static void nv_rs_fbdev_revoke_bar1("),
                 extract_function(source, "static bool nv_rs_has_c97e_window("),
                 extract_function(source, "static void nv_rs_free_fbdev_sgt("),
+                extract_function(source, "static void *nv_rs_kms_pages_vmap("),
                 extract_function(source, "static int nv_rs_gem_vmap_locked("),
                 extract_function(source, "static void nv_rs_gem_vunmap("),
                 extract_function(source, "static struct dma_buf *nv_rs_gem_prime_export("),
@@ -3025,6 +3026,8 @@ static void *vmap(struct page **p, unsigned int n, unsigned long fl, pgprot_t pg
     (void)p; (void)n; (void)fl; (void)pg;
     return (void *)(uintptr_t)0x55550000ULL;
 }
+static void vunmap(void *addr) { (void)addr; }
+#define cmpxchg(p, old, nv) __sync_val_compare_and_swap((p), (old), (nv))
 static void nv_rs_gem_zap_mappings(struct drm_gem_object *obj) {
     (void)obj;
     zap_calls++;

@@ -124,6 +124,7 @@ check:
 	cd $(ROOT) && python3 tests/vm/test_drm_connector_reprobe.py
 	cd $(ROOT) && python3 tests/vm/test_drm_hotplug_list_lock.py
 	cd $(ROOT) && python3 tests/vm/test_drm_imported_framebuffer.py
+	cd $(ROOT) && python3 tests/vm/test_drm_prime_after_removal.py
 	cd $(ROOT) && python3 tests/vm/test_drm_wayland_syncobj.py
 	cd $(ROOT) && python3 tests/vm/test_ga10x_core_parity_cleanup.py
 	cd $(ROOT) && python3 tests/vm/test_ga10x_cuda_smoke.py

@@ -24,7 +24,7 @@ class DescriptorReply(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             exe = Path(tmp) / "admission"
             subprocess.run(
-                [*cc_cmd(), "-Wall", "-Werror", "-x", "c", "-", "-o", str(exe)],
+                [*cc_cmd(), "-UNDEBUG", "-Wall", "-Werror", "-x", "c", "-", "-o", str(exe)],
                 check=True, text=True, input=ADMISSION.replace("ADMIT", text[begin:end]),
                 timeout=COMPILE_TIMEOUT,
             )
@@ -37,7 +37,7 @@ class DescriptorReply(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             exe = Path(tmp) / "reply"
             subprocess.run(
-                [*cc_cmd(), "-Wall", "-Werror", "-x", "c", "-", "-o", str(exe)],
+                [*cc_cmd(), "-UNDEBUG", "-Wall", "-Werror", "-x", "c", "-", "-o", str(exe)],
                 check=True, text=True, input=FIXTURE.replace("HELPERS", text[begin:end]),
                 timeout=COMPILE_TIMEOUT,
             )

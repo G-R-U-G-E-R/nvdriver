@@ -29,6 +29,7 @@ use nv_rs_core::gpu::ga10x_gsp::{self as fw, function, GSP_PAGE};
 use nv_rs_core::gpu::gsp_boot::GspFirmwareChipFamily;
 use nv_rs_core::gpu::gsp_image::GspFirmware;
 use nv_rs_core::gpu::gsp_sequencer::Command;
+use nv_rs_core::gpu::timer::init as timer_init;
 use nv_rs_core::gpu::{gsp_gmc, gsp_xid, msgq_gmc};
 
 unsafe extern "C" {
@@ -142,6 +143,16 @@ impl nv_rs_core::gpu::registers::RegisterIo for PciRegIo<'_> {
         if self.write(offset, value) != 0 {
             return Err(nv_rs_abi::NvStatus(0x40));
         }
+        Ok(())
+    }
+}
+
+impl timer_init::Io for PciRegIo<'_> {
+    fn system_time(&mut self) -> Result<timer_init::SystemTime, nv_rs_abi::NvStatus> {
+        Ok(crate::clock::LinuxClock.system_time())
+    }
+    /// The status says the same, and the caller logs it.
+    fn diagnostic(&mut self, _: timer_init::Diagnostic) -> Result<(), nv_rs_abi::NvStatus> {
         Ok(())
     }
 }
@@ -876,9 +887,6 @@ pub(crate) struct RcNotify {
     pub info_type: u32,
     pub instblk: u64,
     pub instblk_aperture: u32,
-    /// TSG scope: the members up to this `alloc_seq` are written and notified (an earlier pass that a busy write
-    /// stopped); the next pass resumes after them.
-    pub tsg_done: u64,
     /// TSG scope: the highest `alloc_seq` a member may have, the last channel allocated before the record was queued
     /// (`u64::MAX` until a channel is allocated after it).
     pub tsg_limit: u64,
@@ -904,8 +912,8 @@ pub(crate) struct RcNotify {
 }
 
 /// One order for the CPU-RM notification actions being armed and the RC records arriving: a record handled later
-/// than stock would (a busy notifier, a channel freed meanwhile) still notifies only the actions that existed when it
-/// arrived.
+/// than stock would (one an RPC wait read, a channel freed meanwhile) still notifies only the actions that existed when
+/// it arrived.
 static EVENT_ORDER: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 /// The next number of [`EVENT_ORDER`], above every one handed out before.
@@ -928,35 +936,6 @@ pub(crate) struct GoneChannel {
     /// record, and a DMA that outlives the channel still gets the wake (the id tells a reused handle apart).
     pub err_ctxdma: u32,
     pub err_ctxdma_id: u64,
-}
-
-/// How long a GPU's Xid lines have waited for a busy RC notifier ([`Ga10xGsp::rc_busy_holds_xids`]): the first pass
-/// that found the queue's head busy, `0` while no write is busy. Kept for the GPU rather than per record, so busy
-/// records that follow one another do not restart the wait. Plain fields: lives in zero-initialised memory.
-#[derive(Clone, Copy, Default)]
-pub(crate) struct RcXidHold {
-    since_ns: u64,
-}
-
-impl RcXidHold {
-    /// A pass found the queue's head busy at `now_ns`: whether the GPU's Xid lines still wait for it. Stock writes the
-    /// notifier in `_kgspRpcRCTriggered`, before the Xid is reported, so the line follows the notifier; a busy
-    /// notifier (an overlapping DMA unmap) holds the lines from the first busy pass of the episode for at most
-    /// [`gsp_xid::EMPTY_LOG_HOLD_NS`], the bound the Xid queue already gives a report that waits for its RC, whichever
-    /// records are busy in turn. After that the lines print before the notifier is written, and the notifier follows
-    /// when the memory is free.
-    pub(crate) fn busy(&mut self, now_ns: u64) -> bool {
-        if self.since_ns == 0 {
-            self.since_ns = now_ns.max(1);
-            return true;
-        }
-        now_ns.saturating_sub(self.since_ns) < gsp_xid::EMPTY_LOG_HOLD_NS
-    }
-
-    /// A pass wrote every queued record without a busy write: the next busy one starts a new wait.
-    pub(crate) fn clear(&mut self) {
-        self.since_ns = 0;
-    }
 }
 
 impl RcNotify {
@@ -1150,8 +1129,6 @@ pub(crate) struct Ga10xGsp {
     /// front before it grows.
     rc_notify: AutoKernelVec<RcNotify>,
     rc_notify_head: usize,
-    /// How long the Xid lines have waited for a busy head of `rc_notify`.
-    rc_xid_hold: RcXidHold,
 }
 
 /// Whether Booter is told to start GSP-RM of the GPU behind `pci` with boost clocks
@@ -3079,7 +3056,6 @@ impl Ga10xGsp {
                     instblk_aperture: rc.instblk_aperture.unwrap_or(0),
                     partition: rc.partition_attribution_id,
                     handler_615: rc.channel_info_type.is_some(),
-                    tsg_done: 0,
                     tsg_limit: u64::MAX,
                     tsg_gate: 0,
                     channel_gone: false,
@@ -3283,7 +3259,7 @@ impl Ga10xGsp {
         let head = self.rc_notify_head;
         if let Some(waiting) = self.rc_notify.0.as_mut_slice().get_mut(head..) {
             for rc in waiting.iter_mut() {
-                if seq > rc.tsg_done && seq <= rc.tsg_limit && (rc.tsg_gate == 0 || seq < rc.tsg_gate) && reaches(rc) {
+                if seq <= rc.tsg_limit && (rc.tsg_gate == 0 || seq < rc.tsg_gate) && reaches(rc) {
                     rc.tsg_gate = seq;
                 }
             }
@@ -3305,24 +3281,6 @@ impl Ga10xGsp {
     #[cfg(test)]
     pub(crate) fn test_ecc_ack_failed(&mut self) {
         self.ecc_ack_failed = true;
-    }
-
-    /// A pass found the head of the RC queue busy at `now_ns`: whether the Xid lines still wait ([`RcXidHold::busy`]).
-    pub(crate) fn rc_busy_holds_xids(&mut self, now_ns: u64) -> bool {
-        self.rc_xid_hold.busy(now_ns)
-    }
-
-    /// A pass wrote every queued RC without a busy write ([`RcXidHold::clear`]).
-    pub(crate) fn rc_not_busy(&mut self) {
-        self.rc_xid_hold.clear();
-    }
-
-    /// Stores the progress of a record [`Self::peek_rc_notify`] returned and leaves it queued ([`RcNotify::tsg_done`]).
-    pub(crate) fn keep_rc_notify(&mut self, rc: RcNotify) {
-        let head = self.rc_notify_head;
-        if let Some(slot) = self.rc_notify.0.as_mut_slice().get_mut(head) {
-            *slot = rc;
-        }
     }
 
     /// A channel was allocated with `alloc_seq` `last + 1`: no RC queued before it reaches it as a TSG member.
@@ -4945,17 +4903,44 @@ impl Ga10xGsp {
         Ok(())
     }
 
-    /// Runs `SecurescrubUcode_AD10X` on SEC2 before `FWSEC-FRTS` on cold-boot Ada Lovelace
-    /// (`kgspExecuteScrubberIfNeeded_AD102`: `NV_PGC6_BSI_SECURE_SCRATCH_15 <= 0x5fff_ffff`).
+    /// What stock does before it starts GSP-RM on a GPU without FSP, at a boot (`kgspInitRm_IMPL`) and at a resume
+    /// (`gpuPowerManagementResume`): it waits until the GPU's own boot is over (`kgspWaitForGfwBootOk_TU102`) and then
+    /// sets the GPU's clock, which GSP-RM reads, to the system's time (`tmrSetCurrentTime_GV100`).
     #[inline(never)]
-    fn run_ad10x_scrubber_if_needed(&mut self) -> Result<(), i32> {
-        use nv_rs_core::gpu::gsp_boot::{ad102_scrubber_needed, GspFirmwareChipFamily};
-        if self.fw_family != GspFirmwareChipFamily::Ad10x {
+    fn wait_gfw_boot_and_set_time(&mut self) -> Result<(), i32> {
+        const TIMEOUT_US: u64 = 2_050_000; // `GPU_GFW_BOOT_COMPLETION_TIMEOUT_US`
+        let Some(regs) = fw::gsp_after_reset_regs(self.fw_family) else {
             return Ok(());
+        };
+        let t0 = now_ns();
+        let mut seen = [0u32; 5];
+        let done = poll_sleep(TIMEOUT_US, || {
+            for (value, reg) in seen.iter_mut().zip(regs) {
+                *value = self.rd(reg);
+            }
+            fw::gsp_after_reset(self.fw_family, seen) != fw::GspAfterReset::Booting
+        });
+        let [cpuctl, plm, progress, ..] = seen.map(u64::from);
+        if !done {
+            self.error(b"GFW boot did not complete (GSP CPUCTL, mask, progress)\0", cpuctl, plm, progress, 0);
+            return Err(ETIMEDOUT);
         }
-        let mut io = PciRegIo(self.pci, None);
-        // A failed read (GPU gone) is not "scrubbed": the WPR2 heap of an AD10x is placed without the pre-scrubbed cap.
-        if !ad102_scrubber_needed(&mut io).map_err(|_| EIO)? {
+        // as in stock, a clock that may not be written does not stop the boot
+        let set = timer_init::program_time(&mut PciRegIo(self.pci, None)).map_or_else(|e| e.0, |s| s.status().0);
+        self.note(
+            b"GFW boot complete, GPU clock set (ms, status, GSP CPUCTL, progress)\0",
+            (now_ns() - t0) / 1_000_000,
+            u64::from(set),
+            cpuctl,
+            progress,
+        );
+        Ok(())
+    }
+
+    /// Loads the scrubber's image into slot 3 (`frts`), which is free except during a boot. Nothing if it is there.
+    #[inline(never)]
+    fn scrubber_load(&mut self) -> Result<(), i32> {
+        if self.fw_family != GspFirmwareChipFamily::Ad10x || self.frts.buf.live {
             return Ok(());
         }
         let primary = nv_rs_core::gpu::gsp_ucode::scrubber_firmware_name(self.fw_family)
@@ -4976,11 +4961,31 @@ impl Ga10xGsp {
                 return Err(e);
             }
         };
+        // SAFETY: the firmware's `size` bytes at `data` stay until its release below.
         let blob = unsafe { core::slice::from_raw_parts(data, size) };
-        // Reuse slot 3 (`frts`) before `fwsec_frts()` builds into it.
-        let build_res = self.booter_build_from_blob(3, blob, true);
+        let built = self.booter_build_from_blob(3, blob, true);
+        // SAFETY: `handle` came from the request above, and `blob` is not used any more.
         unsafe { nv_rs_firmware_release(handle) };
-        build_res?;
+        if built.is_err() {
+            self.frts.buf.free(&mut self.dma);
+        }
+        built
+    }
+
+    /// Runs `SecurescrubUcode_AD10X` on SEC2 before `FWSEC-FRTS` on cold-boot Ada Lovelace
+    /// (`kgspExecuteScrubberIfNeeded_AD102`: `NV_PGC6_BSI_SECURE_SCRATCH_15 <= 0x5fff_ffff`).
+    #[inline(never)]
+    fn run_ad10x_scrubber_if_needed(&mut self) -> Result<(), i32> {
+        use nv_rs_core::gpu::gsp_boot::{ad102_scrubber_needed, GspFirmwareChipFamily};
+        if self.fw_family != GspFirmwareChipFamily::Ad10x {
+            return Ok(());
+        }
+        let mut io = PciRegIo(self.pci, None);
+        // A failed read (GPU gone) is not "scrubbed": the WPR2 heap of an AD10x is placed without the pre-scrubbed cap.
+        if !ad102_scrubber_needed(&mut io).map_err(|_| EIO)? {
+            return Ok(());
+        }
+        self.scrubber_load()?;
         if let Err(e) = self.run_prepare(3) {
             self.frts.buf.free(&mut self.dma);
             return Err(e);
@@ -5447,6 +5452,7 @@ impl Ga10xGsp {
             self.fwr(GSP, 0x044, (self.libos.addr() >> 32) as u32);
             self.fwr(GSP, 0x080, 0);
         } else {
+            self.wait_gfw_boot_and_set_time()?;
             self.run_ad10x_scrubber_if_needed()?;
             self.fwsec_frts()?;
             self.launch_reached = true;
@@ -5471,21 +5477,17 @@ impl Ga10xGsp {
             INIT_DONE_TIMEOUT_MS,
         ) {
             Ok((res, _)) => {
-                self.note(
-                    b"GSP-RM up: ms after booter-load, result\0",
-                    (now_ns() - t0) / 1_000_000,
-                    u64::from(res),
-                    0,
-                    0,
-                );
+                let elapsed_ms = (now_ns() - t0) / 1_000_000;
                 // GSP_INIT_DONE carries GSP-RM's init status: a failed init (e.g. NV_ERR_INVALID_STATE 0x40) answers
                 // no RPC afterwards, so the first one would only time out
                 if res != 0 {
+                    self.error(b"GSP-RM init failed: elapsed ms, result\0", elapsed_ms, u64::from(res), 0, 0);
                     self.running = false;
                     self.dump(b"GSP_INIT_DONE reported an error\0");
                     self.dump_libos_logs();
                     return Err(EIO);
                 }
+                self.note(b"GSP-RM up: ms after booter-load, result\0", elapsed_ms, 0, 0, 0);
             }
             Err(e) => {
                 self.running = false;
@@ -7854,24 +7856,6 @@ fn gmc_drain_reads_the_awaited_reply_when_the_full_ring_has_no_overflow_slot() {
     });
 }
 
-#[cfg(test)]
-/// A busy notifier holds the Xid lines from the first busy pass for at most `EMPTY_LOG_HOLD_NS`, also when another
-/// record becomes the busy head in between; a pass without a busy write ends the wait.
-#[test]
-fn a_busy_rc_notifier_holds_the_xid_lines_for_a_bounded_time() {
-    let mut hold = RcXidHold::default();
-    assert!(hold.busy(1_000));
-    // record A is written, record B is the next busy head: the wait goes on from the first pass
-    assert!(hold.busy(1_000 + gsp_xid::EMPTY_LOG_HOLD_NS - 1));
-    assert!(!hold.busy(1_000 + gsp_xid::EMPTY_LOG_HOLD_NS));
-    hold.clear();
-    assert!(hold.busy(5 * gsp_xid::EMPTY_LOG_HOLD_NS));
-    // a clock at 0 still starts the wait
-    let mut hold = RcXidHold::default();
-    assert!(hold.busy(0));
-    assert!(!hold.busy(gsp_xid::EMPTY_LOG_HOLD_NS + 1));
-}
-
 /// A freed channel's queued RCs stay queued for their subdevice notification and name no channel any more, so a
 /// channel that takes the ChID or the instance block next is not purged of them and is not reached by them.
 #[test]
@@ -8210,7 +8194,11 @@ pub(crate) fn boot(
             retained: None,
         });
     }
-    if fw::uses_tu_falcons(family) && (g.rd(0x1f_a828) >> 4) != 0 {
+    // On AD10x the cold-boot scrubber can launch before fwsec_frts checks WPR2.
+    // Refuse an inherited region before either the scrubber or DMA setup.
+    if (fw::uses_tu_falcons(family) || family == GspFirmwareChipFamily::Ad10x)
+        && (g.rd(0x1f_a828) >> 4) != 0
+    {
         error(
             pci,
             b"WPR2 already up at attach: refusing before DMA setup (lo, hi)\0",

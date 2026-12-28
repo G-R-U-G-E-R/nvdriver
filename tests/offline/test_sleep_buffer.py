@@ -41,6 +41,7 @@ static inline unsigned int get_order(unsigned long size)
 #define __GFP_NORETRY      0x04U
 #define __GFP_COMP         0x08U
 #define __GFP_RETRY_MAYFAIL 0x10U
+#define __GFP_ZERO         0x20U
 
 enum dma_data_direction { DMA_BIDIRECTIONAL };
 #define DMA_MAPPING_ERROR ((dma_addr_t)UINTPTR_MAX)
@@ -250,8 +251,9 @@ static struct page *alloc_pages(gfp_t gfp, unsigned int order)
     struct page *pg = malloc(sizeof(*pg));
     assert(pg);
     pg->order = order;
-    pg->data = calloc(1, PAGE_SIZE << order);
+    pg->data = malloc(PAGE_SIZE << order);
     assert(pg->data);
+    memset(pg->data, gfp & __GFP_ZERO ? 0 : 0xa5, PAGE_SIZE << order);
     ++page_allocs;
     pthread_mutex_unlock(&mock_lock);
     return pg;
@@ -442,6 +444,10 @@ static void test_fallback_and_fault_injection(void)
         ++idx;
     }
     assert(sum == aligned && idx >= 2);
+
+    /* What a save does not fill holds nothing of the host: a hibernation image takes all of it. */
+    for (u64 o = 0; o < aligned; o += sizeof(u64))
+        assert(*(u64 *)nv_rs_sleep_buffer_at(out, o) == 0);
 
     /* Verify binary search in nv_rs_sleep_buffer_at across all chunks. */
     u64 chunk_start = 0;
