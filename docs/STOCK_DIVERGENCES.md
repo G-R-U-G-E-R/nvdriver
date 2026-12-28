@@ -120,6 +120,12 @@ Existing entries keep their original numbers.
   release the old attachment. The cancelled mailbox still follows the die's
   UUID and blocks new trials on peers. The next start of that die still needs
   precharge admission, a complete factory survey and boot PERF retirement.
+  The matching PERF retirement closes the mailbox before the following
+  PMGR LOAD. A rollback also cancels uncommitted peer steps, including
+  accepted NEXT requests. The final raise check and write are serialized
+  with this cancellation; the factory return does not need peer approval.
+  If the original die never returns, leave trials disabled until a planned
+  clean boot. Removal and lease expiry cannot confirm a missing PERF report.
   Neither path renews the promotion permit.
 - **Why:** provide a trial bound to a particular worker and divider, with a
   deadline independent of the CUDA process and a retained factory obligation.
@@ -304,7 +310,9 @@ Existing entries keep their original numbers.
   promotion and rollback for that start, regardless of PLL or ECC readings.
   The caller retains one `Sxm2Boot` and mailbox per verified silicon UUID
   for the lifetime of the loaded driver. A clean removal releases the PCI
-  binding, not the history. An unfinished recovery blocks reuse of the address.
+  binding, not the history. Unfinished hardware recovery blocks address reuse.
+  If only factory PERF reporting remains, the final PCI join can release
+  the address while the cancelled mailbox stays with the die (SD-271).
   The 32-entry history never evicts a die; exhaustion refuses a new identity.
   Its first valid survey takes the only promotion
   permit (one boot raise or one SD-271 sequence). Re-survey never renews it. Under RM admission with

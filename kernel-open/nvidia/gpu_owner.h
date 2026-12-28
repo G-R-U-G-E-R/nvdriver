@@ -115,6 +115,8 @@ bool nv_rs_v100_fan_control(void);
 void nv_rs_fan_start_log(u32 gpu_id, u32 step, u32 status, bool open_fails);
 bool nv_rs_v100_pmu_power(void);
 bool nv_rs_gv100_sxm2_rail(void);
+void nv_rs_sxm2_trial_lock(void);
+void nv_rs_sxm2_trial_unlock(void);
 u64 nv_rs_sxm2_trial_nonce(struct nv_rs_pci *pci);
 bool nv_rs_v100_power_balance(void);
 void nv_rs_pmu_power_log(u32 gpu_id, u32 stage, u32 a, u32 b, u32 c);

@@ -152,6 +152,35 @@ fn permit_and_mailbox_follow_the_die_but_not_its_old_pci_slot() {
 }
 
 #[test]
+fn rollback_revokes_an_accepted_peer_step_even_after_the_report_retires() {
+    use nv_rs_core::gpu::gv100_sxm2::trial::Lease;
+    for (phase, expected) in [(2, 65), (3, 70), (4, 70)] {
+        let (a, b) = (5000, 5001);
+        assert!(reserve_hbm_instability_slot(a) && reserve_hbm_instability_slot(b));
+        sxm2_boot(a, &[phase + 10; 16]).unwrap();
+        sxm2_boot(b, &[phase + 20; 16]).unwrap();
+        let mut first = Lease::open(trial_slot(a).unwrap(), 21 << 16).unwrap();
+        let mut peer = Lease::open(trial_slot(b).unwrap(), 22 << 16).unwrap();
+        let send = |gpu, op: u64| nv_rs_sxm2_trial(gpu, (nv_rs_sxm2_trial(gpu, 0) & !0xff00) | op << 8);
+        assert_eq!(send(a, 2), 1);
+        assert!(first.observe(65, 2) && first.applied(65, 70, 3));
+        assert_eq!(send(a, 4), 1);
+        assert!(first.observe(70, 4)); // DONE on A permits NEXT on B.
+        assert_eq!(send(b, 2), 1);
+        assert!(peer.observe(65, 5) && peer.advancing(65, 5));
+        if phase != 2 { assert!(peer.applied(65, 70, 6)); }
+        if phase == 4 { assert_eq!(send(b, 4), 1); }
+        retain_trial_recovery(&first, 70);
+        let revoked = peer.cancelled(expected, 7);
+        first.close();
+        let stale = peer.observe(expected, 8);
+        peer.close();
+        for gpu in [a, b] { reset_hbm_instability_slot(gpu, false); }
+        assert!(revoked && !stale, "phase {phase} outlived peer rollback");
+    }
+}
+
+#[test]
 fn cancelled_report_follows_the_original_die_after_the_final_pci_join() {
     use nv_rs_core::gpu::gv100_sxm2::trial::Lease;
     let (a, b) = (4000, 4001);
@@ -199,6 +228,9 @@ fn cancelled_report_follows_the_original_die_after_the_final_pci_join() {
     assert_eq!(nv_rs_sxm2_trial(a, request), 0);
     // Only the original die's successor closes this after its own boot PERF.
     trial_slot(b).unwrap().close();
+    // A later failure of PMGR LOAD need not strand the spent die either.
+    reset_hbm_instability_slot(b, true);
+    assert!(!has_hbm_instability_slot(b));
     assert_eq!(nv_rs_sxm2_trial(a, request), 1);
     peer.close();
     for gpu in [a, b] { reset_hbm_instability_slot(gpu, false); }

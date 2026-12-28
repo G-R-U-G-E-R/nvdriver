@@ -216,6 +216,9 @@ pub enum MemoryBoot {
 /// Runtime hooks run only between completed FBQ calls. Never implement these
 /// by borrowing the transport through the IRQ/event callback.
 pub trait Board: fbq::Io {
+    /// A matching new owner may discharge an inherited factory report
+    /// immediately after private PERF retirement, before unrelated LOADs.
+    fn boot_perf_retired(&mut self) -> Option<()>;
     fn owns_clocks(&self) -> bool;
     /// Publish this sample and apply the VBIOS memory row to the host vote.
     /// The second result permits a promotion only with fresh thermal headroom.

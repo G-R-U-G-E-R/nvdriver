@@ -34,6 +34,7 @@ struct Model {
     /// Byte written to `REQUEST_OFFSET + 4` by `interrupt_pass` (default `0`).
     reply_byte4: u8,
     perf_header: Option<[u8; 16]>,
+    boot_report_retired: bool,
     rail_board: Option<crate::gpu::gv100_sxm2::transition::Readback>,
     rail_replay: Option<RailReplay>,
     /// Optional GV100 fan session binding (`Some((expected_transport, id))`; `None` ptr matches any).
@@ -71,6 +72,7 @@ impl Model {
             reply_copy_succeeded: false,
             reply_byte4: 0,
             perf_header: None,
+            boot_report_retired: false,
             rail_board: None,
             rail_replay: None,
             fan_binding: None,
@@ -424,6 +426,14 @@ fn perf_fixture() -> (Model, Transport, [u8; PERF_BYTES]) {
 }
 
 impl crate::gpu::gv100_sxm2::rpc::Board for Model {
+    fn boot_perf_retired(&mut self) -> Option<()> {
+        assert!(!self.boot_report_retired);
+        let &(unit, func, _) = self.published_lpq.last()?;
+        assert_eq!((unit, func), (19, 10));
+        self.boot_report_retired = true;
+        Some(())
+    }
+
     fn memory_budget(&mut self, request: u32, mw: u32, celsius: Option<u8>) -> (u32, bool) {
         let sim = self.rail_replay.as_mut().unwrap();
         assert_eq!(mw, crate::le::idx::u32(&sim.monitor, 28));
@@ -1001,6 +1011,37 @@ fn sxm2_claim_excludes_ordinary_writers_and_keeps_timeout_scopes() {
         assert_eq!(t.fixed_surface_owner(scope), Some(1));
         assert!(!t.owns_sxm2(id));
         assert_eq!(io.published_lpq.len(), 1);
+    }
+}
+
+#[test]
+fn sxm2_boot_perf_retires_before_a_failed_pmgr_load() {
+    use crate::gpu::{
+        gv100_sxm2::{transition::ObservedClocks, Sxm2Profile},
+        hbm_clock::HbmCoeff,
+        pmu_clk_groups::tests::sxm2_profile_rom,
+        pmu_ls_start,
+    };
+    let memory = HbmCoeff(0x0001_4102);
+    let profile = Sxm2Profile::from_rom(&sxm2_profile_rom(), 0, u32::MAX, 0, memory).unwrap();
+    let clocks = ObservedClocks::from_dividers([74; 4], memory);
+    for confirmed in [false, true] {
+        let (mut io, mut t, mut rpc) = perf_fixture();
+        t.claim_sxm2().unwrap();
+        io.registers.insert(pmu_irq_service::IRQSTAT, 0);
+        io.registers.insert(pmu_ls_start::CPUCTL, 2);
+        if !confirmed {
+            io.perf_header = None;
+        }
+        // The only reply in the fixture is PERF. PMGR LOAD times out.
+        assert!(profile
+            .report_boot_perf(&mut t, &mut io, clocks, &mut rpc)
+            .is_none());
+        assert_eq!(io.boot_report_retired, confirmed);
+        assert_eq!(io.published_lpq.len(), 1 + usize::from(confirmed));
+        if confirmed {
+            assert_eq!(io.published_lpq[1], (24, 2, 0));
+        }
     }
 }
 
