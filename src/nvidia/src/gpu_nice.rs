@@ -17,8 +17,8 @@ pub const MAX_TRACKED_PIDS: usize = 64;
 /// Maximum simultaneously tracked override-only PIDs (`active_tsgs == 0`), reserving at least
 /// `MAX_TRACKED_PIDS - MAX_OVERRIDE_ONLY_PIDS` slots for active GPU workloads.
 pub const MAX_OVERRIDE_ONLY_PIDS: usize = 16;
-/// Maximum simultaneously tracked active TSGs (`0xa06c`).
-pub const MAX_TRACKED_TSGS: usize = 256;
+/// Maximum simultaneously tracked active TSGs (`0xa06c`): as many as a GA10x GPU's kernel side keeps.
+pub const MAX_TRACKED_TSGS: usize = 512;
 /// Maximum simultaneously tracked channel handles across active TSGs: one per channel ID of a GPU.
 pub const MAX_TRACKED_CHANNELS: usize = 2048;
 /// Maximum runtime-configurable extra desktop/compositor comm names.

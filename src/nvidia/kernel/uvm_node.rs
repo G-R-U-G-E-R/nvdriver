@@ -16386,6 +16386,9 @@ mod tests {
         //    table. When that invalidate fails, it maps nothing and the invalidate stays owed.
         const GPU: u32 = 0x100;
         const PEER_ID: u8 = 3;
+        // A cached peer slot needs both endpoints registered in the RM node.
+        let pair = [1, 2].map(|bus| rmapi_node::add_test_gpu(rm_node.node, bus, 0x1db5, 0x1400_00a1));
+        assert_eq!(pair, [GPU, PEER_GPU]);
         let mut tree = tree_with_root(GPU);
         tree.token = TOKEN + 2;
         page_trees.push(tree);

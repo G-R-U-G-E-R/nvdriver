@@ -5563,7 +5563,10 @@ static bool kms_wait_core_idle_gsp(struct nv_rs_kms_device *dev)
 	return false;
 }
 
-/* SET_OD_PACKET (60 bytes): the packet starts at +0x15, after the bUsePsrHead byte. */
+/* SET_OD_PACKET (60 bytes): the packet starts at +0x15, after the bUsePsrHead byte.
+ * [D] 580.178.04 source: NV0073_CTRL_SPECIFIC_SET_OD_PACKET_PARAMS in
+ * ctrl0073specific.h:805-819 (ID 0x730288, packet limit 36 bytes); stock callers
+ * hdmiPacketWrite0073() and nvkms-hdmi.c:704-731. RM handler: _nv025553rm. */
 static u32 kms_set_od_packet_gsp(struct nv_rs_kms_device *dev, u32 dpy_id, u32 head,
 				 const u8 *pkt, u32 len)
 {
@@ -8615,6 +8618,8 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 #endif
 		nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
 				hbase + NVDISP_HEAD_SET_CONTROL, 0U);
+		/* [D] VERTICAL_TAPS (2:0) and HORIZONTAL_TAPS (6:4) = TAPS_2, as stock 580.178.04
+		 * EvoSetOutputScalerC3 (nvkms-evo3.c) writes for up to two taps; clc37d.h:671-677. */
 		nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
 				hbase + NVDISP_HEAD_SET_OUTPUT_SCALER, 0x00000011U);
 		nvdisp_pb_push1(&dev->core_pb, &dev->core_put,

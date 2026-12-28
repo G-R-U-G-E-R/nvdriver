@@ -485,12 +485,12 @@ fn the_default_area_withholds_what_the_stock_cpu_rm_reserves() {
     assert_eq!(new.int_top, old.int_top);
 }
 
-/// The same RTX 3090 with Resizable BAR (BAR1 covering the whole heap) and a display: without a model the area is
-/// sized for 128 context sets, the 256 MiB headroom cap: 268 MiB, as measured on two such GPUs, 162 MiB more than
-/// with the model, which gives the same 106 MiB as behind a 256 MiB BAR1; a desktop's contexts past it take lent
-/// client-heap chunks (SD-102, SD-177).
+/// The same RTX 3090 with Resizable BAR (BAR1 covering the whole heap) and a display: the area keeps the 128-slot
+/// formula (268 MiB, the 256 MiB headroom cap) even with a model of stock's reserved heap. Lent client-heap chunks
+/// take only context buffers (SD-102); a desktop's graphics clients' page tables, instance blocks and USERD alone
+/// outgrow stock's reserve. Without a display (a compute GPU) the area is stock's reserve: 106 MiB.
 #[test]
-fn a_rebar_desktop_area_withholds_what_the_stock_cpu_rm_reserves() {
+fn a_rebar_desktop_area_keeps_its_room_for_page_tables() {
     use crate::gpu::ga10x_gsp::{
         bar1_usable_and_pt_bytes, plan_internal_vram_split, InternalVramSpec,
     };
@@ -511,23 +511,19 @@ fn a_rebar_desktop_area_withholds_what_the_stock_cpu_rm_reserves() {
         gr_ctx_bytes: 0x1a_d000,
         bar1_pt_bytes,
         has_display: true,
-        stock_reserved_heap: 0,
+        stock_reserved_heap: stock,
     };
     let desktop = plan_internal_vram_split(spec).unwrap();
     // 128 context sets plus heap / 512 are past the cap: the headroom is 256 MiB
     assert_eq!(desktop.internal_bytes, 268 * mib);
-    let new = plan_internal_vram_split(InternalVramSpec {
-        stock_reserved_heap: stock,
+    let without_model = plan_internal_vram_split(InternalVramSpec {
+        stock_reserved_heap: 0,
         ..spec
     })
     .unwrap();
-    assert_eq!(new.internal_bytes, 106 * mib);
-    assert_eq!(new.int_top, desktop.int_top);
-    assert_eq!(new.client_last - desktop.client_last, 162 * mib);
-    // without a display (a compute GPU) the model applied before too
+    assert_eq!(without_model.internal_bytes, desktop.internal_bytes);
     let headless = plan_internal_vram_split(InternalVramSpec {
         has_display: false,
-        stock_reserved_heap: stock,
         ..spec
     })
     .unwrap();
