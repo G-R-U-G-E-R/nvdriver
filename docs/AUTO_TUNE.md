@@ -98,6 +98,9 @@ stop tuning. Drivers without these switches retain the standard policy.
   undelivered zero request and fault history. Watch and HBM trials recheck
   absence. If the card returns, include it in recovery before narrowing
   the scope again. An unfinished HBM trial still blocks HBM calibration.
+  The GPC map uses PCI addresses. The tuner checks the recipient's identity
+  before and after delivery. If it changes, the write may have reached the
+  old slot; inspect both cards and the map before resuming recovery.
   SM records already readable at a successful or uncertain map write
   also require boot P0: they cannot prove the new rung failed.
 - **Rollback:** Retain the Rail-aware executable and original state file.
@@ -121,7 +124,7 @@ stop tuning. Drivers without these switches retain the standard policy.
   Rail rung revokes certification and explicitly requests boot P0 (NDIV
   parameter 0); this does not certify the boot clock as fault-free.
   During standalone GPC calibration, an SM fault before clock confirmation
-  (including an Xid drained after the last poll of an inconclusive probe)
+  (including an Xid drained after the last poll or while yielding to load)
   demotes the prior certified ceiling or requests boot P0 if there was none.
   The tuner saves the recovery target before delivery so a failed sysfs
   write can be retried by `apply` without blaming the unconfirmed request.
