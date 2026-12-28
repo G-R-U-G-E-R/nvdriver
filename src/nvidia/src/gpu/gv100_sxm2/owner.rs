@@ -201,7 +201,7 @@ impl<'a> Boot<'a> {
     /// Validate every serializer before publishing even the first group.
     /// The load sequence never issues VOLT_SET or starts unit 11 channels.
     #[inline(never)]
-    pub fn start<B: Io>(
+    pub fn start<B: Board>(
         &mut self,
         t: &mut Transport,
         io: &mut B,
@@ -246,16 +246,9 @@ impl<'a> Boot<'a> {
         self.clocks(t, io, work, true)?;
         small::<20>(t, io, 19, 2, 1)?;
         let actual = observe(t, io)?;
-        if actual != observe(t, io)?
-            || !self
-                .profile
-                .notify_perf(t, io, actual, work.first_chunk_mut()?)
-        {
-            return None;
-        }
-        let mut load = pmu_pmgr::build_pmgr_load_rpc(0);
-        rpc::checked(t, io, &mut load, 0).then_some(())?;
-        small::<20>(t, io, 20, 2, 1)?;
+        (actual == observe(t, io)?).then_some(())?;
+        self.profile
+            .report_boot_perf(t, io, actual, work.first_chunk_mut()?)?;
         Some(Owner {
             id,
             profile: self.profile,
@@ -269,6 +262,22 @@ impl<'a> Boot<'a> {
             sampled_ceiling: 0,
             stamp: 0,
         })
+    }
+}
+
+impl Sxm2Profile {
+    pub(in crate::gpu) fn report_boot_perf(
+        &self,
+        t: &mut Transport,
+        io: &mut impl Board,
+        actual: ObservedClocks,
+        buf: &mut [u8; rpc::NOTIFY_BYTES],
+    ) -> Option<()> {
+        self.notify_perf(t, io, actual, buf).then_some(())?;
+        io.boot_perf_retired()?;
+        let mut load = pmu_pmgr::build_pmgr_load_rpc(0);
+        rpc::checked(t, io, &mut load, 0).then_some(())?;
+        small::<20>(t, io, 20, 2, 1)
     }
 }
 

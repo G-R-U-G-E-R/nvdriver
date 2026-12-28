@@ -37,6 +37,17 @@ impl Mailbox {
         (self.status() >> 8) & 255 == ABORT
     }
 
+    /// The caller excludes new submissions. Race the worker's acknowledgement
+    /// without overwriting an already committed selection or an idle lease.
+    pub fn revoke_uncommitted(&self) {
+        let _ = self
+            .state
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |word| {
+                matches!((word >> 8) & 255, NEXT | PROBE | COMMIT)
+                    .then_some((word & !0xff00) | ABORT << 8)
+            });
+    }
+
     /// Called under the shared slot lock. A peer can delay new work, but
     /// never prevent cancellation of a command already in flight.
     pub fn submit_exclusive(&self, word: u64, now: u64, other_pending: bool) -> bool {
@@ -209,6 +220,8 @@ mod tests {
         let b = Mailbox::new();
         let mut first = Lease::open(&a, 1 << 16).unwrap();
         let _second = Lease::open(&b, 2 << 16).unwrap();
+        b.revoke_uncommitted();
+        assert_eq!(b.status(), (2 << 16) | READY << 8 | 65);
         let next = |slot: &Mailbox| (slot.status() & !0xff00) | NEXT << 8;
         assert!(a.submit_exclusive(next(&a), 1, b.pending()));
         assert!(!a.awaiting_recovery());
@@ -243,6 +256,7 @@ mod tests {
             } else {
                 assert!(send(COMMIT));
                 assert!(l.observe(70, 3));
+                m.revoke_uncommitted();
                 assert!(!l.cancelled(70, LEASE_NS + 4));
                 assert!(!m.pending());
                 assert!(!send(NEXT));

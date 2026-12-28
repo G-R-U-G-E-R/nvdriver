@@ -42,6 +42,31 @@ enum FactoryReport {
     Unconfirmed,
 }
 
+// stock divergence SD-271: no slot spinlock over sleeping PCI accesses.
+// A raise takes this mutex after RM admission. A cancellation takes it
+// only to publish recovery, releasing it before trying RM or rolling back.
+struct TrialGate;
+
+impl TrialGate {
+    fn acquire() -> Self {
+        // SAFETY: runtime worker in process context; no slot lock held.
+        unsafe { nv_rs_sxm2_trial_lock() };
+        Self
+    }
+
+    fn cancel(trial: &Lease<'_>, current: u8) {
+        let _gate = Self::acquire();
+        rm::retain_trial_recovery(trial, current);
+    }
+}
+
+impl Drop for TrialGate {
+    fn drop(&mut self) {
+        // SAFETY: paired with acquire on this worker, including early exits.
+        unsafe { nv_rs_sxm2_trial_unlock() };
+    }
+}
+
 impl Live {
     fn scheduler_due(&self) -> bool {
         rm::hbm_sched_non_fault_held_mask(self.gpu) != 0
@@ -63,7 +88,7 @@ impl Live {
             if self.trial_recovered() {
                 trial.close();
             } else {
-                trial.retain_recovery(self.memory.ndiv());
+                TrialGate::cancel(&trial, self.memory.ndiv());
             }
         }
     }
@@ -104,6 +129,21 @@ fn compatible() -> bool {
 }
 
 impl Board for PmuIo<'_, '_> {
+    fn boot_perf_retired(&mut self) -> Option<()> {
+        let live = field!(self, rail_live).as_ref()?;
+        if live.nonce == 0 {
+            let slot = rm::trial_slot(live.gpu)?;
+            if slot.pending() {
+                if !slot.awaiting_recovery() || !live.trial_recovered() || rm::sched_fault_held(live.gpu)
+                    || !rm::sxm2_factory_guard(live.gpu, 0, 0) {
+                    return None;
+                }
+                slot.close();
+            }
+        }
+        Some(())
+    }
+
     fn memory_budget(&mut self, request: u32, mw: u32, celsius: Option<u8>) -> (u32, bool) {
         let Some(live) = field!(self, rail_live).as_mut() else { return (0, false) };
         rm::set_live_hbm_celsius(live.gpu, celsius);
@@ -169,7 +209,7 @@ impl Board for PmuIo<'_, '_> {
         if let Some(live) = field!(self, rail_live).as_mut()
             && let Some(trial) = live.trial.as_mut()
             && !trial.applied(previous,current,crate::clock::LinuxClock.monotonic_ns()) {
-            trial.retain_recovery(current);
+            TrialGate::cancel(trial, current);
         }
     }
 
@@ -288,6 +328,9 @@ fn program_memory(io: &mut PmuIo<'_, '_>, promotion: Option<HbmCoeff>, activity:
         // counter release; do not program the PLL a second time.
         live.hbm.retry_cleanup(io.registers)
     } else {
+        // Hold through the pre-write lease check and the guarded change.
+        // The rollback path never needs peer approval or this mutex.
+        let _gate = (raise && trial.is_some()).then(TrialGate::acquire);
         live.hbm.change(
             io.registers,
             target,
@@ -318,7 +361,7 @@ fn program_memory(io: &mut PmuIo<'_, '_>, promotion: Option<HbmCoeff>, activity:
         return None;
     }
     if raise && changed.is_none() && live.hbm.busy_before_raise() {
-        if let Some(trial) = trial { trial.retain_recovery(previous); }
+        if let Some(trial) = trial { TrialGate::cancel(trial, previous); }
         io.parts.notes.note(0x5050_6039, u32::from(live.hbm.busy_mask()));
         return Some(());
     }
@@ -730,11 +773,6 @@ fn run_checked(
     let (work, mirror) = bytes.split_at_mut(owner::WORK_BYTES);
     let mut started = boot.start(field!(io, transport), io, work, mirror, initial_clocks);
     let rail = started.as_mut()?;
-    let live = field!(io, rail_live).as_ref()?;
-    if live.nonce == 0 && live.trial_recovered() {
-        let slot = rm::trial_slot(live.gpu)?;
-        if slot.pending() { slot.close(); }
-    }
     // SAFETY: process context on the runtime thread. Wait one monitor period.
     unsafe { nv_rs_os_sleep_us(100_000) };
     let history = init_hbm_ecc(field!(io, hbm_ecc));

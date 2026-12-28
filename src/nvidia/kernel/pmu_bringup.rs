@@ -183,6 +183,10 @@ unsafe extern "C" {
     fn nv_rs_pmgr_power_log(gpu_id: u32, load_st: u32, poll_st: u32, ch0_mw: u32, ch7_mw: u32);
     fn nv_rs_v100_pmu_power() -> bool;
     fn nv_rs_gv100_sxm2_rail() -> bool;
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_sxm2_trial_lock();
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_sxm2_trial_unlock();
     fn nv_rs_sxm2_trial_nonce(pci: *mut c_void) -> u64;
     fn nv_rs_v100_power_balance() -> bool;
     fn nv_rs_pmu_power_log(gpu_id: u32, stage: u32, a: u32, b: u32, c: u32);

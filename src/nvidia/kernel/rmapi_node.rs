@@ -10458,8 +10458,9 @@ fn reset_hbm_instability_slot(gpu_id: u32, report_only: bool) {
     if report_only {
         // stock divergence SD-271: the PCI worker has joined. A cancelled
         // trial with no hardware obligations owes only a new boot PERF.
-        // Leave the mailbox pending on the UUID, even while unbound.
-        if !die.is_some_and(|d| d.boot.spent() && d.trials.awaiting_recovery()) {
+        // The mailbox may already be closed if a subsequent LOAD failed.
+        // Neither case lets a new occupant inherit the permit or report.
+        if !die.is_some_and(|d| d.boot.spent() && (d.trials.awaiting_recovery() || d.trials.status() == 0)) {
             return;
         }
     } else {
@@ -10539,6 +10540,18 @@ pub(crate) fn retire_sxm2_guards(gpu: u32, uuid: &[u8; 16], factory: u32) -> boo
 pub(crate) fn trial_slot(gpu: u32) -> Option<&'static nv_rs_core::gpu::gv100_sxm2::trial::Mailbox> {
     let key = hbm_instability_key(gpu)?;
     Some(&sxm2_die_by_key(&lock_hbm_slots(), key)?.trials)
+}
+
+/// Called with the trial mutex held. Invalidate accepted peer work before
+/// publishing recovery, under the same slot lock that admits NEXT. No I/O
+/// or waiting for the worker here. Even a quick rollback cannot revive it.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn retain_trial_recovery(trial: &nv_rs_core::gpu::gv100_sxm2::trial::Lease<'_>, current: u8) {
+    let _guard = lock_hbm_slots();
+    for die in &SXM2_DIES {
+        die.trials.revoke_uncommitted();
+    }
+    trial.retain_recovery(current);
 }
 
 /// Zero reads status. Writes compare session and previously observed divider.

@@ -631,6 +631,11 @@ MODULE_PARM_DESC(gv100_sxm2_rail, "GV100 SXM2 fixed-rail native PMGR and boot HB
 module_param_named(gv100_native_pmgr, gv100_sxm2_rail, bool, 0444);
 MODULE_PARM_DESC(gv100_native_pmgr, "Alias of gv100_sxm2_rail for native PMGR clock maps");
 bool nv_rs_gv100_sxm2_rail(void) { return gv100_sxm2_rail; }
+/* Process context: order a trial's final PLL gate and write against a
+ * peer's cancellation. The PCI accessors can sleep. */
+static DEFINE_MUTEX(sxm2_trial_mutex);
+void nv_rs_sxm2_trial_lock(void) { mutex_lock(&sxm2_trial_mutex); }
+void nv_rs_sxm2_trial_unlock(void) { mutex_unlock(&sxm2_trial_mutex); }
 
 static bool v100_power_balance = false;
 module_param(v100_power_balance, bool, 0444);
