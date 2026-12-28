@@ -131,9 +131,13 @@ stop tuning. Drivers without these switches retain the standard policy.
   demotes the prior certified ceiling or requests boot P0 if there was none.
   The tuner saves the recovery target before delivery so a failed sysfs
   write can be retried by `apply` without blaming the unconfirmed request.
-  If that save fails and only an interrupted GPC trial remains on disk,
-  the next Rail owner records the interruption and requests boot P0. It
-  does not infer a safe clock from the previous profile or the next rung.
+  Between steps, a failed or unconfirmed request can still be live. The
+  standalone tuner uses `rail_watch_open` for that interval, until the next
+  probe marker, recovery decision or successful restore. If saving the SM
+  decision fails, the next Rail owner requests boot P0. The between-step
+  marker does not blacklist an unconfirmed request. A crash during a probe
+  still leaves the ordinary GPC crash record. If both restore and profile
+  persistence fail, the diagnostic includes both errors.
   A gap detected during a delivery retry also revokes the selected ceilings
   before watch starts another log interval.
   A CUDA or checksum failure without an in-flight clock confirmation stops
