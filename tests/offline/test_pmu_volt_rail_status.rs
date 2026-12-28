@@ -711,6 +711,8 @@ const NOTE_EVENTS: u32 = 0;
 const NOTE_EVENT_COUNT: u32 = 0;
 const NOTE_P0_RESTORE_INCOMPLETE: u32 = 0;
 const NOTE_PMU_VOLT_RESTORE_INCOMPLETE: u32 = 0;
+const NOTE_HBM_PRECHARGE: u32 = 0;
+const NOTE_HBM_PRECHARGE_FAILED: u32 = 0;
 
 struct Parts {
     notes: Notes,
@@ -5648,6 +5650,30 @@ fn missing_runtime_vbios_keeps_probe_power_limits_while_parsed_tables_update_the
     *io.state.pmu_vbios.borrow_mut() = Some(PmuVbios(rom));
     let _ = publish_vbios_limits_and_vf(&mut io);
     assert_eq!(VBIOS_LIMIT_OPS.with(|v| v.borrow().clone()), vec![None, Some((100_000, 250_000, 250_000))]);
+}
+
+#[test]
+fn retained_sxm2_precharge_only_accepts_existing_timing_without_posting_a_script() {
+    use nv_rs_core::gpu::hbm_precharge::FBPA_CONFIG0;
+    let (state, rpc) = (State::default(), RefCell::new([0; pmu_volt::RPC_SIZE_VOLT_SET_VOLTAGE]));
+    let mut io = PmuIo::started(&state, &rpc);
+    io.surface.resize(0x0020_8000, 0);
+    io.mode = Mode::AutoReply;
+    // A board outside the stock RP policy needs no timing read.
+    assert!(runtime_hbm_precharge(&mut io, 0x1db5, false));
+    for (word, allowed) in [(0x0e40_f72d, false), (0xbad0_0001, false), (u32::MAX, false), (0x1440_f72d, true)] {
+        io.registers.clocks.insert(FBPA_CONFIG0, word);
+        assert_eq!(runtime_hbm_precharge(&mut io, 0x1db1, false), allowed);
+    }
+    io.registers.fail_read = Some(FBPA_CONFIG0);
+    assert!(!runtime_hbm_precharge(&mut io, 0x1db1, false));
+    assert!(io.posts.is_empty());
+    // A normal start still submits the sequence, but its clean completion
+    // alone does not permit clock writes if the timing did not change.
+    io.registers.fail_read = None;
+    io.registers.clocks.insert(FBPA_CONFIG0, 0x0e40_f72d);
+    assert!(!runtime_hbm_precharge(&mut io, 0x1db1, true));
+    assert_eq!(io.posts.len(), 1);
 }
 
 #[test]

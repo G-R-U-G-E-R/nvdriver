@@ -451,9 +451,13 @@ fn pause_pg503(io: &mut PmuIo<'_, '_>, gpu: u32) -> bool {
 /// before any new clock owner is armed. The new PMU receives its own initial
 /// PERF notification through Boot::start, not a replay of the old queue.
 #[inline(never)]
-fn recover_hardware(io: &mut PmuIo<'_, '_>, gpu: u32) -> Option<()> {
+fn recover_hardware(io: &mut PmuIo<'_, '_>, gpu: u32, device: u16) -> Option<hbm_clock::Sxm2Precharge> {
     let Some((saved_gpu, saved)) = io.registers.sxm2_recovery(|slot| *slot)? else {
-        return Some(());
+        if rm::hbm_clock_unknown(gpu) || rm::hbm_sched_held_mask(gpu) != 0
+            || !rm::sxm2_factory_guard(gpu, 0, 0) || !rpc::ready(field!(io, transport), io) {
+            return None;
+        }
+        return hbm_clock::Sxm2Precharge::for_start(runtime_hbm_precharge(io, device, true));
     };
     let base = saved.factory();
     if saved_gpu != gpu || !rm::sxm2_factory_guard(gpu, base.0, base.0)
@@ -468,7 +472,10 @@ fn recover_hardware(io: &mut PmuIo<'_, '_>, gpu: u32) -> Option<()> {
     }
     let activity = rm::gpu_activity_epoch(gpu);
     if rm::sched_fault_held(gpu) { return None; }
-    let mut hbm = saved.resume(io.registers)?;
+    // SD-193: never start a sequencer script over an unresolved clock or
+    // scheduler hold. Without a verified timing leave the checkpoint intact.
+    let precharge = hbm_clock::Sxm2Precharge::for_start(runtime_hbm_precharge(io, device, false))?;
+    let mut hbm = saved.resume(io.registers, &precharge)?;
     if (hbm.restore_due() || hbm.cleanup_due())
         && (!pause_pg503(io, gpu) || !drain_pg503(io.registers)?.0 || !rpc::ready(field!(io, transport), io)) {
         return None;
@@ -492,7 +499,7 @@ fn recover_hardware(io: &mut PmuIo<'_, '_>, gpu: u32) -> Option<()> {
     io.registers.sxm2_recovery(|slot| *slot = None)?;
     // Keep an abandoned trial pending until the successor's own boot PERF
     // retirement, even if this was only a scheduler cleanup.
-    Some(())
+    Some(precharge)
 }
 
 fn initial_clocks(t: &mut pmu_fbq::Transport, io: &mut PmuIo<'_, '_>) -> Option<ObservedClocks> {
@@ -533,11 +540,7 @@ fn prepare<'a>(
     {
         return None;
     }
-    recover_hardware(io, gpu)?;
-    // SD-193: finish the sequencer step before the exclusive FBQ claim.
-    if !runtime_hbm_precharge(io, (pci >> 16) as u16) {
-        return None;
-    }
+    let precharge = recover_hardware(io, gpu, (pci >> 16) as u16)?;
     if rm::hbm_clock_unknown(gpu) || rm::hbm_sched_held_mask(gpu) != 0
         || requested_limit(gpu) != 300_000
         || !rm::sxm2_factory_guard(gpu, 0, 0)
@@ -546,7 +549,7 @@ fn prepare<'a>(
     }
     let boot = rm::sxm2_boot(gpu)?;
     let spent = boot.spent();
-    let mut hbm = hbm_clock::Sxm2Memory::survey(io.registers, boot)?;
+    let mut hbm = hbm_clock::Sxm2Memory::survey(io.registers, boot, &precharge)?;
     let memory = hbm.factory()?;
     let request = effective_v100_hbm_ndiv(io.registers.pci_token());
     // SAFETY: pinned PCI device; the exact BDF selector is read-only.
