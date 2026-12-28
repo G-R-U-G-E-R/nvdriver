@@ -293,8 +293,9 @@ fn candidates(g: &DiscoveredGpu, store: &ProfileStore, force: bool) -> io::Resul
             p.rail_watch_open
                 || p.testing_domain != ClockDomain::None
                 || p.pending_restore_hbm.is_some()
-                || p.pending_restore_gpc.is_some()
-                || p.pending_sync_gpc
+                // ready_card checks actual PCI absence for deferred peers.
+                || ((p.pending_restore_gpc.is_some() || p.pending_sync_gpc)
+                    && (p.id == g.id || p.rail_p0 != RailP0::Deferred))
                 || p.pending_sync_hbm
                 || p.pending_confirm_hbm
                 || !p.pending_retire_bdfs.is_empty()
@@ -329,7 +330,7 @@ fn run_ladder(
     store: &mut ProfileStore,
     path: &Path,
     points: &[u16],
-    mut probe: impl FnMut(u16, u16, bool) -> io::Result<f32>,
+    mut probe: impl FnMut(&ProfileStore, u16, u16, bool) -> io::Result<f32>,
 ) -> io::Result<()> {
     let mut previous = 65;
     for &n in points {
@@ -340,7 +341,7 @@ fn run_ladder(
         p.testing_domain = ClockDomain::Hbm;
         p.testing_ndiv = n;
         store.save_atomic(path)?;
-        let bw = probe(previous, n, Some(&n) == points.last())?;
+        let bw = probe(store, previous, n, Some(&n) == points.last())?;
         if !bw.is_finite() || bw <= 0.0 {
             return Err(io::Error::other("invalid bandwidth"));
         }
@@ -474,6 +475,7 @@ fn ready_card(
 ) -> io::Result<(DiscoveredGpu, Vec<u16>, PathBuf, u64)> {
     let g = selected(b, target)?;
     let points = candidates(&g, store, force)?;
+    check_deferred_peers(b, store)?;
     let path = endpoint(b, &g)?;
     let ready = read(&path)?;
     if ready != word(ready & !0xffff, READY, 65) {
@@ -506,6 +508,25 @@ fn ready_batch(
         cards.push((g, token, limit));
     }
     Ok(cards)
+}
+
+/// A P0 request for an absent peer is never an acknowledgement. Recheck
+/// before each rung as well as admission; hotplug is outside the store lock.
+fn check_deferred_peers(b: &LinuxBackend, store: &ProfileStore) -> io::Result<()> {
+    let mut peers = store
+        .profiles
+        .values()
+        .filter(|p| p.rail_p0 == RailP0::Deferred)
+        .peekable();
+    if peers.peek().is_some() {
+        let gpus = b.discover_gpus();
+        if peers.any(|p| !can_defer_rail_p0(b, &gpus, p, &store.pending_reset_bdfs)) {
+            return Err(io::Error::other(
+                "deferred Rail recovery requires apply before HBM trials",
+            ));
+        }
+    }
+    Ok(())
 }
 
 // Revalidate after the store sync and between cards: the profile locks
@@ -573,7 +594,8 @@ fn calibrate_with_probe(
         armed: false,
         confirmed: None,
     };
-    run_ladder(&g, store, path, &points, |previous, n, last| {
+    run_ladder(&g, store, path, &points, |snapshot, previous, n, last| {
+        check_deferred_peers(b, snapshot)?;
         let status = if n == 65 {
             ready
         } else {
@@ -585,6 +607,7 @@ fn calibrate_with_probe(
             return Err(io::Error::other("unconfirmed HBM result"));
         }
         if last {
+            check_deferred_peers(b, snapshot)?;
             session.exchange(b, n, n)?;
         }
         Ok(bw)
@@ -687,6 +710,57 @@ mod tests {
         assert!(bind(&mut b, "wrong", first).is_err());
         assert!(!dir.join("wrong").exists() && !dir.join("intended").exists());
         assert_eq!(read(&file).unwrap(), word(1 << 16, READY, 65));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn sxm2_deferred_watch_requires_fresh_pci_absence_even_with_force() {
+        let dir = std::env::temp_dir().join(format!("sxm2-defer-{}", sys::current_pid()));
+        let (mut b, _tx) = backend(&dir);
+        let live = "0000:01:00.0";
+        let old = "0000:02:00.0";
+        let hw = add_card(&b, live, 0x1db1, 0);
+        add_card(&b, old, 0x1db5, 1);
+        fs::remove_file(b.modprobe_dir.join("gpu.conf")).unwrap();
+        let map = b.params_dir.join("v100_p0_gpc_ndiv_map");
+        fs::write(&map, "02:00.0=152,0000:02:00.0=0").unwrap();
+        fs::write(b.params_dir.join("gv100_hbm_trial_bdf"), live).unwrap();
+        fs::write(
+            hw.join("sxm2_hbm_trial"),
+            word(1 << 16, READY, 65).to_string(),
+        )
+        .unwrap();
+        let path = dir.join("profile");
+        let mut store = ProfileStore::new();
+        arm_rail_watch(&mut store, &path, &b.discover_gpus(), Some(old), true).unwrap();
+        let slot = b.sys_pci_root.join(old);
+        fs::remove_dir_all(&slot).unwrap();
+        assert!(ready_card(&b, &store, live, true).is_err());
+        reconcile_and_apply(&mut b, &mut store, Some(&path)).unwrap();
+        let mut disk = ProfileStore::load(&path).unwrap();
+        let id = disk
+            .profiles
+            .values()
+            .find(|p| p.last_bdf == old)
+            .unwrap()
+            .id
+            .clone();
+        assert_eq!(disk.profiles[&id].rail_p0, RailP0::Deferred);
+        ready_card(&b, &disk, live, false).unwrap();
+        fs::create_dir(&slot).unwrap();
+        assert!(ready_card(&b, &disk, live, true).is_err());
+        fs::remove_dir(&slot).unwrap();
+        fs::write(&map, "02:00.0=152").unwrap();
+        assert!(ready_card(&b, &disk, live, true).is_err());
+        fs::write(&map, "").unwrap();
+        let p = disk.profiles.get_mut(&id).unwrap();
+        p.testing_domain = ClockDomain::Hbm;
+        p.testing_ndiv = 70;
+        assert!(ready_card(&b, &disk, live, true).is_err());
+        add_card(&b, "0000:03:00.0", 0x1db5, 1);
+        fs::remove_file(b.modprobe_dir.join("gpu.conf")).unwrap();
+        assert!(ready_card(&b, &store, live, true).is_err());
+        assert_eq!(fs::read_to_string(map).unwrap(), "");
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1056,7 +1130,7 @@ mod tests {
         let path = std::env::temp_dir().join(format!("trial-crash-{}", sys::current_pid()));
         let points = candidates(&g, &store, false).unwrap();
         assert_eq!(points, [65, 70, 74, 78, 80, 82]);
-        let result = run_ladder(&g, &mut store, &path, &points, |_, n, _| {
+        let result = run_ladder(&g, &mut store, &path, &points, |_, _, n, _| {
             let disk = ProfileStore::load(&path).unwrap();
             assert_eq!(disk.profiles[&g.id].testing_ndiv, n);
             if n == 78 {
@@ -1105,7 +1179,7 @@ mod tests {
         let path = std::env::temp_dir().join(format!("trial-good-{}", sys::current_pid()));
         let points = candidates(&g, &store, true).unwrap();
         assert_eq!(points, [65, 70, 74, 78, 80]);
-        run_ladder(&g, &mut store, &path, &points, |_, n, last| {
+        run_ladder(&g, &mut store, &path, &points, |_, _, n, last| {
             assert_eq!(last, n == 80);
             Ok(f32::from(n) * 10.0)
         })

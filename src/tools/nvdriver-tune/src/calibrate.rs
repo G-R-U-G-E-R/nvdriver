@@ -14,7 +14,7 @@ use crate::gpu::{
 use crate::kmsg::{FaultEvent, FaultKind, KmsgTail};
 use crate::profile::{
     canonicalize_hardware_id, now_epoch, ClockDomain, GpuProfile, PendingReset, ProfileStatus,
-    ProfileStore, RestoreTarget, SaveAtomicError, StateLock,
+    ProfileStore, RailP0, RestoreTarget, SaveAtomicError, StateLock,
 };
 use crate::sys;
 use crate::sysfs::{
@@ -639,7 +639,8 @@ impl ClockMode {
             && prior == RestoreTarget::Remove
             && profile.is_some_and(|p| {
                 !p.is_gpc_allowed(gpu.family.safe_gpc_ndiv())
-                    || (p.status == ProfileStatus::Failed && p.gpc_ndiv == 0)
+                    || (p.gpc_ndiv == 0
+                        && (p.status == ProfileStatus::Failed || p.rail_p0 != RailP0::Unset))
             })
         {
             RestoreTarget::Set(0)
@@ -875,6 +876,7 @@ pub fn reconcile_and_apply_filtered<B: TuneBackend>(
             GpuProfile::new_for_gpu(gpu)
         });
         if backend.watch_owns_faults() && mode.is_rail(gpu.family) && !entry.rail_watch_open {
+            entry.resume_rail_p0();
             entry.rail_watch_open = true;
             dirty = true;
         }
@@ -899,9 +901,23 @@ pub fn reconcile_and_apply_filtered<B: TuneBackend>(
         save_if_enabled(store, state_path)?;
     }
 
-    let (applied, synced_dirty) = apply_profiles_to_sysfs_inner(
+    let (applied, mut synced_dirty) = apply_profiles_to_sysfs_inner(
         backend, store, &gpus, &overrides, pmu_volt, state_path, filter_gpu,
     )?;
+    // The intent is already durable. An empty slot has no recipient to
+    // acknowledge it. Release only the watch scope, never the P0 delivery.
+    if mode == ClockMode::Sxm2Rail && !backend.watch_owns_faults() {
+        for p in store.profiles.values_mut() {
+            if p.rail_watch_open
+                && matches_profile_filter(p, &gpus, filter_gpu)
+                && can_defer_rail_p0(backend, &gpus, p, &store.pending_reset_bdfs)
+            {
+                p.rail_watch_open = false;
+                p.rail_p0 = RailP0::Deferred;
+                synced_dirty = true;
+            }
+        }
+    }
     if synced_dirty {
         save_if_enabled(store, state_path)?;
     }
@@ -1718,9 +1734,8 @@ fn apply_profiles_to_sysfs_inner<B: TuneBackend>(
             }
             if m.clear_sync_gpc && gpc_ok {
                 prof.pending_sync_gpc = false;
-                // Only a delivered recovery releases the previous scope.
-                // Locked, absent or failed targets remain the prior owner's
-                // responsibility even after the intent has reached disk.
+                prof.resume_rail_p0();
+                // A present GPU must receive P0 before releasing its scope.
                 if mode.is_rail(prof.family) && !backend.watch_owns_faults() && prof.gpc_ndiv == 0 {
                     prof.rail_watch_open = false;
                 }
@@ -2399,6 +2414,7 @@ fn probe_domain_ladder<B: TuneBackend>(
                             prof.gpc_ndiv = ndiv;
                             prof.sm_gflops = metric;
                             prof.pending_restore_gpc = None;
+                            prof.rail_p0 = RailP0::Unset;
                         }
                         ClockDomain::None => {}
                     }
@@ -3226,24 +3242,38 @@ impl FaultKind {
     }
 }
 
-fn revoke_rail_gpc(p: &mut GpuProfile) {
+enum RailRevocation {
+    CoverageLost,
+    SmFault,
+}
+
+fn revoke_rail_gpc(p: &mut GpuProfile, reason: RailRevocation) {
     if p.testing_domain == ClockDomain::Gpc {
         // Consume an interrupted trial once, then override any proposed
         // step-down with boot P0. Keep the independent HBM breadcrumb.
         p.reconcile_with_gpc_ladder(ClockMode::Sxm2Rail.gpc_ladder(p.family, false));
     }
+    // A watcher also arms brand-new profiles. A gap alone is not a
+    // failed first calibration. An observed SM fault still blocks retry.
+    if matches!(reason, RailRevocation::SmFault)
+        || p.status != ProfileStatus::Unprofiled
+        || p.gpc_ndiv != 0
+        || p.gpc_min_bad_ndiv != 0
+    {
+        p.status = ProfileStatus::Failed;
+    }
+    p.rail_p0 = RailP0::Required;
     p.gpc_ndiv = 0;
     p.sm_gflops = 0.0;
     p.pending_restore_gpc = Some(RestoreTarget::Set(0));
     p.pending_sync_gpc = true;
-    p.status = ProfileStatus::Failed;
     p.updated_epoch = now_epoch();
 }
 
 fn demote_sm(p: &mut GpuProfile, mode: ClockMode, volt: bool, fault: &FaultKind) -> Option<u16> {
     let rail = mode.is_rail(p.family);
     if rail && (p.gpc_ndiv == 0 || matches!(fault, FaultKind::UnknownDelivery { .. })) {
-        revoke_rail_gpc(p);
+        revoke_rail_gpc(p, RailRevocation::SmFault);
         return Some(0);
     }
     p.demote_with_gpc_ladder(mode.gpc_ladder(p.family, volt), rail)
@@ -3479,8 +3509,11 @@ fn revoke_lost_coverage(
 ) -> bool {
     let mut dirty = false;
     for p in store.profiles.values_mut() {
-        if p.family == GpuFamily::Gv100 && matches_profile_filter(p, gpus, filter) {
-            revoke_rail_gpc(p);
+        if p.family == GpuFamily::Gv100
+            && p.rail_p0 != RailP0::Deferred
+            && matches_profile_filter(p, gpus, filter)
+        {
+            revoke_rail_gpc(p, RailRevocation::CoverageLost);
             dirty = true;
         }
     }
@@ -3509,7 +3542,7 @@ fn recover_rail_state<B: TuneBackend>(
         let trial = p.testing_domain == ClockDomain::Gpc;
         if trial || (p.rail_watch_open && !backend.watch_owns_faults()) {
             interrupted += usize::from(trial);
-            revoke_rail_gpc(p);
+            revoke_rail_gpc(p, RailRevocation::CoverageLost);
             dirty = true;
         }
     }
@@ -3544,11 +3577,19 @@ fn arm_rail_watch(
         if p.family != GpuFamily::Gv100 || !matches_profile_filter(p, gpus, filter) {
             continue;
         }
-        if startup && (p.rail_watch_open || p.testing_domain == ClockDomain::Gpc) {
-            revoke_rail_gpc(p);
+        if p.rail_p0 == RailP0::Deferred {
+            if !gpus.iter().any(|g| g.id == p.id) {
+                continue;
+            }
+            p.resume_rail_p0();
             dirty = true;
         }
-        sync |= p.pending_restore_gpc == Some(RestoreTarget::Set(0));
+        if startup && (p.rail_watch_open || p.testing_domain == ClockDomain::Gpc) {
+            revoke_rail_gpc(p, RailRevocation::CoverageLost);
+            dirty = true;
+        }
+        sync |= p.pending_restore_gpc == Some(RestoreTarget::Set(0))
+            || (startup && p.rail_p0 == RailP0::Required);
         if !p.rail_watch_open {
             p.rail_watch_open = true;
             dirty = true;
@@ -3612,14 +3653,23 @@ fn commit_before_exit<B: TuneBackend>(
             .or_insert_with(|| GpuProfile::new_for_gpu(gpu));
         // No clock delivery occurs in this loop. Once a target is pending,
         // further events cannot establish failure at that undelivered rung.
-        if item.observed_gpc.is_some_and(|n| n != p.gpc_ndiv) || p.pending_restore_gpc.is_some() {
+        if item.observed_gpc.is_some_and(|n| n != p.gpc_ndiv) {
+            continue;
+        }
+        if p.pending_restore_gpc.is_some() {
+            // A shutdown gap can have queued P0 for a fresh profile just
+            // above. An actual SM record still rules out an automatic probe.
+            if p.status == ProfileStatus::Unprofiled && p.pending_rail_p0() {
+                revoke_rail_gpc(p, RailRevocation::SmFault);
+                dirty = true;
+            }
             continue;
         }
         if index >= already_bound {
             // An address first seen during teardown cannot prove who
             // occupied the slot when the record was emitted. Contain the
             // risk without blacklisting the current occupant's divider.
-            revoke_rail_gpc(p);
+            revoke_rail_gpc(p, RailRevocation::SmFault);
             p.rail_watch_open = true;
             dirty = true;
             continue;
@@ -3724,6 +3774,59 @@ fn slot_outside_inventory<B: TuneBackend>(backend: &B, gpus: &[DiscoveredGpu], b
     !gpus.iter().any(|g| g.bdf == bdf) && !backend.pci_slot_empty(bdf)
 }
 
+fn unlocked_empty_slot<B: TuneBackend>(
+    backend: &B,
+    gpus: &[DiscoveredGpu],
+    locks: &ManualOverrides,
+    bdf: &str,
+) -> bool {
+    !gpus.iter().any(|g| g.bdf == bdf)
+        && backend.pci_slot_empty(bdf)
+        && !locks.is_locked(
+            Some("v100_p0_gpc_ndiv"),
+            GpuFamily::Gv100.gpc_map_param(),
+            bdf,
+        )
+}
+
+/// A missing discovery result alone does not establish PCI absence. Keep
+/// the same proof at scope release, narrower takeover and HBM admission.
+fn can_defer_rail_p0<B: TuneBackend>(
+    backend: &B,
+    gpus: &[DiscoveredGpu],
+    p: &GpuProfile,
+    resets: &[PendingReset],
+) -> bool {
+    let Some(bdf) = normalize_bdf(&p.last_bdf) else {
+        return false;
+    };
+    let Some(param) = p.family.gpc_map_param() else {
+        return false;
+    };
+    let uuid = p.id.strip_prefix("uuid:").or(p.uuid.as_deref());
+    let valid_key = p.id.strip_prefix("dsn:").map_or_else(
+        || p.id.starts_with("uuid:GPU-") && p.uuid.as_deref() == uuid,
+        |hex| u64::from_str_radix(hex, 16).is_ok_and(|n| n != 0 && n != u64::MAX),
+    );
+    valid_key
+        && canonicalize_hardware_id(&p.id).as_deref() == Some(p.id.as_str())
+        && p.pending_rail_p0()
+        && p.pending_retire_bdfs.is_empty()
+        && !resets.iter().any(|r| r.family == p.family)
+        && !gpus.iter().any(|g| {
+            g.id.eq_ignore_ascii_case(&p.id)
+                || uuid
+                    .zip(g.uuid.as_deref())
+                    .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+                || (g.family == p.family && !g.has_stable_identity())
+        })
+        && unlocked_empty_slot(backend, gpus, &backend.manual_overrides(), &bdf)
+        && backend.read_sysfs_map(param).is_ok_and(|map| {
+            ClockMode::Sxm2Rail.check_write(param, &map).is_ok()
+                && matches!(map.effective_value(&bdf), None | Some(0))
+        })
+}
+
 fn rail_reset_slot<B: TuneBackend>(
     backend: &B,
     gpus: &[DiscoveredGpu],
@@ -3758,11 +3861,7 @@ fn rail_reset_slot<B: TuneBackend>(
         })
         .filter_map(|e| normalize_bdf(&e.bdf))
         .chain(recorded)
-        .filter(|bdf| {
-            !gpus.iter().any(|g| g.bdf == *bdf)
-                && backend.pci_slot_empty(bdf)
-                && !locks.is_locked(Some("v100_p0_gpc_ndiv"), Some(param), bdf)
-        });
+        .filter(|bdf| unlocked_empty_slot(backend, gpus, locks, bdf));
     live.map(|g| g.bdf.clone())
         .into_iter()
         .chain(offline)
@@ -3818,7 +3917,8 @@ pub fn lock_takeover(
     })
 }
 
-fn check_watch_scope(
+fn check_watch_scope<B: TuneBackend>(
+    backend: &B,
     store: &ProfileStore,
     gpus: &[DiscoveredGpu],
     filter: Option<&str>,
@@ -3831,9 +3931,18 @@ fn check_watch_scope(
         return Err(io::Error::other(format!("unfinished Rail reset at {}; complete cleanup with the original scope before narrowing --gpu", entry.bdf)));
     }
     if let Some(p) = store.profiles.values().find(|p| {
-        p.family == GpuFamily::Gv100
-            && p.rail_watch_open
-            && !matches_profile_filter(p, gpus, filter)
+        if p.family != GpuFamily::Gv100 || (!p.rail_watch_open && p.rail_p0 != RailP0::Deferred) {
+            return false;
+        }
+        // A BDF filter may match last_bdf after the card moved. It is the
+        // live recipient, not the historical slot, that needs coverage.
+        if let Some(gpu) = gpus.iter().find(|g| g.id == p.id) {
+            return !matches_gpu_filter(gpu, filter);
+        }
+        if p.rail_p0 == RailP0::Deferred {
+            return !can_defer_rail_p0(backend, gpus, p, &store.pending_reset_bdfs);
+        }
+        !matches_profile_filter(p, gpus, filter)
     }) {
         return Err(io::Error::other(format!(
             "previous Rail watch included {}; recover that scope with apply before narrowing --gpu",
@@ -3915,7 +4024,7 @@ pub fn watch_in_mode(
     if rail_watch {
         let _lock = lock_writer(state_path, initial_mode, |store| {
             check_rail_takeover(&backend, None, store)?;
-            check_watch_scope(store, &backend.discover_gpus(), filter_gpu)
+            check_watch_scope(&backend, store, &backend.discover_gpus(), filter_gpu)
         })?;
         let mut store = ProfileStore::load(state_path)?;
         needs_sysfs_resync = arm_rail_watch(
@@ -3993,13 +4102,11 @@ pub fn watch_in_mode(
             let _lock = lock_operation(state_path, initial_mode)?;
             let mut store = ProfileStore::load(state_path)?;
             if rail_watch {
-                needs_sysfs_resync |= arm_rail_watch(
-                    &mut store,
-                    state_path,
-                    &backend.discover_gpus(),
-                    filter_gpu,
-                    false,
-                )?;
+                let gpus = backend.discover_gpus();
+                // A card excluded on proof of absence may have returned.
+                check_watch_scope(&backend, &store, &gpus, filter_gpu)?;
+                needs_sysfs_resync |=
+                    arm_rail_watch(&mut store, state_path, &gpus, filter_gpu, false)?;
             }
             drain_and_stamp_faults(
                 &mut backend,
@@ -5549,6 +5656,62 @@ mod tests {
     }
 
     #[test]
+    fn fresh_rail_gap_keeps_boot_p0_across_restart_and_allows_first_calibration() {
+        let bdf = "0000:03:00.0";
+        let param = "v100_p0_gpc_ndiv_map";
+        let path = std::env::temp_dir().join(format!("rail-fresh-gap-{}", sys::current_pid()));
+        let mut b = MockBackend::with_v100(bdf, 33, 74, 172);
+        b.mode = ClockMode::Sxm2Rail;
+        b.watching = true;
+        let id = b.gpus[0].id.clone();
+        let mut store = ProfileStore::new();
+        arm_rail_watch(&mut store, &path, &b.gpus, None, true).unwrap();
+        b.gap = true;
+        b.fail_next_write = Some((param.into(), true));
+        let mut sync = false;
+        let mut queue = VecDeque::new();
+        process_watch_retries(&mut b, &mut store, &path, &mut queue, &mut sync, None).unwrap();
+        let mut disk = ProfileStore::load(&path).unwrap();
+        let p = &disk.profiles[&id];
+        assert!(sync && p.rail_watch_open && p.pending_sync_gpc);
+        assert_eq!(p.pending_restore_gpc, Some(RestoreTarget::Set(0)));
+        assert_eq!(p.status, ProfileStatus::Unprofiled);
+        b.watching = false;
+        b.gap = false;
+        for _ in 0..2 {
+            b.maps.clear();
+            reconcile_and_apply(&mut b, &mut disk, Some(&path)).unwrap();
+            assert_eq!(b.maps[param].exact_value(bdf), Some(0));
+            disk = ProfileStore::load(&path).unwrap();
+            let p = &disk.profiles[&id];
+            assert!(!p.rail_watch_open && !p.pending_sync_gpc && p.pending_restore_gpc.is_none());
+            assert_eq!(p.status, ProfileStatus::Unprofiled);
+        }
+        let r = calibrate_gpus(&mut b, &mut disk, Some(&path), None, false).unwrap();
+        assert_eq!(r.calibrated_gpus, 1);
+        assert_eq!(b.probes, [(ClockDomain::Gpc, 172)]);
+        b.maps.clear();
+        disk = ProfileStore::load(&path).unwrap();
+        reconcile_and_apply(&mut b, &mut disk, Some(&path)).unwrap();
+        assert_eq!(b.maps[param].exact_value(bdf), Some(172));
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn fresh_rail_sm_fault_still_requires_explicit_recalibration() {
+        let bdf = "0000:03:00.0";
+        let mut b = MockBackend::with_v100(bdf, 33, 74, 172);
+        b.mode = ClockMode::Sxm2Rail;
+        let mut store = ProfileStore::new();
+        let sm = rail_event(bdf, FaultKind::SmFault { xid: 13 });
+        assert!(handle_fault_event(&mut b, &mut store, None, &sm, None).unwrap());
+        calibrate_gpus(&mut b, &mut store, None, None, false).unwrap();
+        assert_eq!(store.profiles[&b.gpus[0].id].status, ProfileStatus::Failed);
+        assert_eq!(b.maps["v100_p0_gpc_ndiv_map"].exact_value(bdf), Some(0));
+        assert!(b.probes.is_empty());
+    }
+
+    #[test]
     fn coverage_loss_persists_boot_recovery_even_when_live_sync_fails() {
         let bdf = "0000:03:00.0";
         let mut b = MockBackend::with_v100(bdf, 33, 74, 172);
@@ -5813,12 +5976,12 @@ mod tests {
         let mut saved = ProfileStore::load(&path).unwrap();
         assert!(!saved.profiles.contains_key(&id));
         assert_eq!(b.maps[param].exact_value(bdf), Some(172));
-        assert!(check_watch_scope(&saved, &b.gpus, Some(a)).is_err());
-        assert!(check_watch_scope(&saved, &b.gpus, None).is_ok());
+        assert!(check_watch_scope(&b, &saved, &b.gpus, Some(a)).is_err());
+        assert!(check_watch_scope(&b, &saved, &b.gpus, None).is_ok());
         reset_profiles(&mut b, &mut saved, Some(&path), Some(&id)).unwrap();
         let clean = ProfileStore::load(&path).unwrap();
         assert_eq!(b.maps[param].exact_value(bdf), None);
-        assert!(check_watch_scope(&clean, &b.gpus, Some(a)).is_ok());
+        assert!(check_watch_scope(&b, &clean, &b.gpus, Some(a)).is_ok());
         std::fs::remove_file(path).unwrap();
     }
 
@@ -5839,21 +6002,118 @@ mod tests {
             store.profiles.insert(p.id.clone(), p);
         }
         let filter = Some("0000:03:00.0");
-        assert!(check_watch_scope(&store, &b.gpus, filter).is_err());
-        assert!(check_watch_scope(&store, &b.gpus, None).is_ok());
+        assert!(check_watch_scope(&b, &store, &b.gpus, filter).is_err());
+        assert!(check_watch_scope(&b, &store, &b.gpus, None).is_ok());
         assert!(b.write_counts.is_empty());
         b.fail_next_write = Some(("v100_p0_gpc_ndiv_map".into(), true));
         assert!(
             reconcile_and_apply_filtered(&mut b, &mut store, None, Some("0000:04:00.0")).is_err()
         );
-        assert!(check_watch_scope(&store, &b.gpus, filter).is_err());
+        assert!(check_watch_scope(&b, &store, &b.gpus, filter).is_err());
         reconcile_and_apply_filtered(&mut b, &mut store, None, Some("0000:04:00.0")).unwrap();
         assert_eq!(store.profiles[&b.gpus[0].id].gpc_ndiv, 172);
         assert_eq!(
             b.maps["v100_p0_gpc_ndiv_map"].exact_value("0000:04:00.0"),
             Some(0)
         );
-        assert!(check_watch_scope(&store, &b.gpus, filter).is_ok());
+        assert!(check_watch_scope(&b, &store, &b.gpus, filter).is_ok());
+    }
+
+    #[test]
+    fn absent_rail_watch_releases_only_a_proven_empty_safe_slot() {
+        let live = "0000:03:00.0";
+        let old = "0000:04:00.0";
+        let param = "v100_p0_gpc_ndiv_map";
+        let path = std::env::temp_dir().join(format!("rail-absent-{}", sys::current_pid()));
+        let mut b = MockBackend::with_v100(live, 33, 74, 172);
+        b.mode = ClockMode::Sxm2Rail;
+        b.gpus.extend(MockBackend::with_v100(old, 44, 74, 172).gpus);
+        let mut store = ProfileStore::new();
+        arm_rail_watch(&mut store, &path, &b.gpus, None, true).unwrap();
+        let mut removed = b.gpus.pop().unwrap();
+        let id = removed.id.clone();
+        let sibling = store.profiles[&b.gpus[0].id].clone();
+        let p = store.profiles.get_mut(&id).unwrap();
+        p.status = ProfileStatus::Demoted;
+        p.gpc_ndiv = 160;
+        p.gpc_min_bad_ndiv = 164;
+        p.hbm_ndiv = 74;
+        p.hbm_min_bad_ndiv = 78;
+        p.demotions = 2;
+        store.save_atomic(&path).unwrap();
+        let target = Some(id.as_str());
+        let apply = |b: &mut MockBackend, closed: bool| {
+            let mut store = ProfileStore::load(&path).unwrap();
+            reconcile_and_apply_filtered(b, &mut store, Some(&path), target).unwrap();
+            let disk = ProfileStore::load(&path).unwrap();
+            let p = &disk.profiles[&id];
+            assert_eq!(p.rail_watch_open, !closed);
+            assert_eq!(
+                check_watch_scope(b, &disk, &b.gpus, Some(live)).is_ok(),
+                closed
+            );
+            assert_eq!(
+                (p.status, p.gpc_ndiv, p.gpc_min_bad_ndiv),
+                (ProfileStatus::Failed, 0, 164)
+            );
+            assert_eq!((p.hbm_ndiv, p.hbm_min_bad_ndiv, p.demotions), (74, 78, 2));
+            assert!(p.pending_sync_gpc);
+            assert_eq!(p.pending_restore_gpc, Some(RestoreTarget::Set(0)));
+            assert_eq!(disk.profiles[&sibling.id], sibling);
+            assert!(b.write_counts.is_empty());
+        };
+        b.unbound.push(old.into());
+        apply(&mut b, false);
+        b.unbound.clear();
+        b.gpus.extend(MockBackend::with_v100(old, 55, 74, 172).gpus);
+        apply(&mut b, false);
+        b.gpus.pop();
+        b.fail_read_param = Some(param.into());
+        apply(&mut b, false);
+        b.fail_read_param = None;
+        b.overrides
+            .mapped_bdfs
+            .insert(param.into(), BdfClockMap::parse("04:00.0=0"));
+        apply(&mut b, false);
+        b.overrides.mapped_bdfs.clear();
+        for raw in ["bad", "0000:04:00.0=160", "0000:04:00.0=0,04:00.0=152"] {
+            b.maps.insert(param.into(), BdfClockMap::parse(raw));
+            apply(&mut b, false);
+        }
+        let other = BdfClockMap::parse("0000:03:00.0=160");
+        b.maps.insert(param.into(), other.clone());
+        apply(&mut b, true);
+        assert_eq!(b.maps[param], other);
+        let mut disk = ProfileStore::load(&path).unwrap();
+        assert_eq!(disk.profiles[&id].rail_p0, RailP0::Deferred);
+        assert!(!arm_rail_watch(&mut disk, &path, &b.gpus, None, false).unwrap());
+        assert!(!disk.profiles[&id].rail_watch_open);
+        let absent = &disk.profiles[&id];
+        let mut invalid = absent.clone();
+        invalid.id = format!("pci:{old}");
+        assert!(!can_defer_rail_p0(&b, &b.gpus, &invalid, &[]));
+        invalid = absent.clone();
+        invalid.pending_retire_bdfs.push("0000:06:00.0".into());
+        assert!(!can_defer_rail_p0(&b, &b.gpus, &invalid, &[]));
+        let mut resetting = disk.clone();
+        resetting.record_pending_reset(GpuFamily::Gv100, old, target);
+        assert!(check_watch_scope(&b, &resetting, &b.gpus, Some(live)).is_err());
+        b.unbound.push(old.into());
+        assert!(check_watch_scope(&b, &disk, &b.gpus, Some(live)).is_err());
+        assert!(check_watch_scope(&b, &disk, &b.gpus, None).is_err());
+        b.unbound.clear();
+        removed.bdf = "0000:05:00.0".into();
+        b.gpus.push(removed);
+        assert!(check_watch_scope(&b, &disk, &b.gpus, Some(live)).is_err());
+        assert!(check_watch_scope(&b, &disk, &b.gpus, None).is_ok());
+        let mut just_removed = disk.clone();
+        just_removed.profiles.remove(&sibling.id);
+        assert!(check_watch_scope(&b, &just_removed, &b.gpus, Some(old)).is_err());
+        reconcile_and_apply_filtered(&mut b, &mut disk, Some(&path), target).unwrap();
+        assert_eq!(b.maps[param].exact_value("0000:05:00.0"), Some(0));
+        assert_eq!(b.maps[param].exact_value(live), Some(160));
+        assert!(!ProfileStore::load(&path).unwrap().profiles[&id].pending_sync_gpc);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
