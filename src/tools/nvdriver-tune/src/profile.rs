@@ -205,6 +205,14 @@ impl GpuProfile {
         !self.id.starts_with("bdf:")
     }
 
+    pub(crate) fn matches_rail_gpu(&self, gpu: &DiscoveredGpu) -> bool {
+        self.id == gpu.id
+            && self.last_bdf == gpu.bdf
+            && self.family == gpu.family
+            && self.pci_device == gpu.pci_device
+            && (self.uuid.is_none() || self.uuid == gpu.uuid)
+    }
+
     pub fn pending_rail_p0(&self) -> bool {
         self.family == GpuFamily::Gv100
             && self.pending_sync_gpc

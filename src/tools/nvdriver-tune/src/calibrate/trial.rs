@@ -301,13 +301,7 @@ fn candidates(g: &DiscoveredGpu, store: &ProfileStore, force: bool) -> io::Resul
                 || !p.pending_retire_bdfs.is_empty()
                 || (p.id != g.id && p.last_bdf == g.bdf)
         })
-        || saved.is_some_and(|p| {
-            p.last_bdf != g.bdf
-                || p.family != g.family
-                || p.pci_device != g.pci_device
-                || (p.uuid.is_some() && p.uuid != g.uuid)
-                || (p.hbm_ndiv != 0 && !force)
-        })
+        || saved.is_some_and(|p| !p.matches_rail_gpu(g) || (p.hbm_ndiv != 0 && !force))
     {
         return Err(io::Error::other(
             "existing selection, changed identity or unfinished recovery; inspect status",

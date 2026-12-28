@@ -815,11 +815,11 @@ fn restore_target_from_opt(val: Option<u16>) -> RestoreTarget {
 
 /// A GPC map write acknowledges a PCI address. Only acknowledge the
 /// corresponding Rail profiles when their unique recipients still match.
-fn deliver_rail_gpc<B: TuneBackend>(
+fn with_rail_recipients<B: TuneBackend, T>(
     backend: &mut B,
     recipients: &[&DiscoveredGpu],
-    write: impl FnOnce(&mut B) -> Result<(), SysfsWriteError>,
-) -> Result<(), SysfsWriteError> {
+    operation: impl FnOnce(&mut B) -> T,
+) -> Result<T, SysfsWriteError> {
     let verify = |backend: &B| -> io::Result<()> {
         check_owner(backend.clock_mode()?, ClockMode::Sxm2Rail)?;
         let current = backend.discover_gpus();
@@ -840,8 +840,17 @@ fn deliver_rail_gpc<B: TuneBackend>(
         Ok(())
     };
     verify(backend).map_err(SysfsWriteError::rejected)?;
-    write(backend)?;
-    verify(backend).map_err(SysfsWriteError::uncertain)
+    let result = operation(backend);
+    verify(backend).map_err(SysfsWriteError::uncertain)?;
+    Ok(result)
+}
+
+fn deliver_rail_gpc<B: TuneBackend>(
+    backend: &mut B,
+    recipients: &[&DiscoveredGpu],
+    write: impl FnOnce(&mut B) -> Result<(), SysfsWriteError>,
+) -> Result<(), SysfsWriteError> {
+    with_rail_recipients(backend, recipients, write)?
 }
 
 /// Reconciles any crash breadcrumbs left from an interrupted probe, retries pending restores,
@@ -2165,51 +2174,89 @@ fn non_probing_status(st: ProfileStatus) -> ProfileStatus {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn restore_after_interrupt<B: TuneBackend>(
-    backend: &mut B,
-    store: &mut ProfileStore,
-    state_path: Option<&Path>,
-    gpu: &DiscoveredGpu,
+/// One recipient for the whole ladder. A changed identity is not a failed
+/// rung and must not fall through to ordinary write-error cleanup.
+struct ProbeTarget<'a> {
+    gpu: &'a DiscoveredGpu,
     domain: ClockDomain,
-    param: &str,
-    prior_target: RestoreTarget,
-    prev_status: ProfileStatus,
-) -> io::Result<()> {
-    let saved_status = non_probing_status(prev_status);
-    match update_single_gpu_param(backend, param, &gpu.bdf, prior_target, true) {
-        Ok(()) => {
-            if let Some(prof) = store.profiles.get_mut(&gpu.id) {
-                prof.testing_domain = ClockDomain::None;
-                prof.testing_ndiv = 0;
-                match domain {
-                    ClockDomain::Hbm => prof.pending_restore_hbm = None,
-                    ClockDomain::Gpc => prof.pending_restore_gpc = None,
+    param: &'a str,
+    rail: bool,
+    path: Option<&'a Path>,
+    filter: Option<&'a str>,
+}
+
+impl ProbeTarget<'_> {
+    fn guarded<B: TuneBackend, T>(
+        &self,
+        backend: &mut B,
+        store: &mut ProfileStore,
+        operation: impl FnOnce(&mut B) -> T,
+    ) -> io::Result<T> {
+        if !self.rail {
+            return Ok(operation(backend));
+        }
+        match with_rail_recipients(backend, &[self.gpu], operation) {
+            Ok(result) => Ok(result),
+            Err(lost) => {
+                let p = store
+                    .profiles
+                    .get_mut(&self.gpu.id)
+                    .ok_or_else(|| io::Error::other("missing Rail trial profile"))?;
+                if p.testing_domain == ClockDomain::Gpc {
+                    p.testing_domain = ClockDomain::None;
+                    p.testing_ndiv = 0;
+                }
+                revoke_rail_gpc(p, RailRevocation::RecipientChanged);
+                p.rail_watch_open = true;
+                save_if_enabled(store, self.path)?;
+                Err(lost.io_error)
+            }
+        }
+    }
+
+    fn write<B: TuneBackend>(
+        &self,
+        backend: &mut B,
+        store: &mut ProfileStore,
+        target: RestoreTarget,
+        force: bool,
+    ) -> io::Result<Result<(), SysfsWriteError>> {
+        self.guarded(backend, store, |b| {
+            update_single_gpu_param_classified(b, self.param, &self.gpu.bdf, target, force)
+        })
+    }
+
+    fn restore_after_interrupt<B: TuneBackend>(
+        &self,
+        backend: &mut B,
+        store: &mut ProfileStore,
+        prior: RestoreTarget,
+        prev_status: ProfileStatus,
+    ) -> io::Result<()> {
+        // Both a pre-rung busy check and post-probe settling can see load
+        // after the last log drain. A late SM decision supersedes the prior.
+        let standalone = self.rail && !backend.watch_owns_faults();
+        if !standalone || !recover_unconfirmed_sm(backend, store, self.path, self.gpu)? {
+            let result = self.write(backend, store, prior, true)?;
+            if let Some(p) = store.profiles.get_mut(&self.gpu.id) {
+                p.testing_domain = ClockDomain::None;
+                p.testing_ndiv = 0;
+                let pending = result.is_err().then_some(prior);
+                match self.domain {
+                    ClockDomain::Hbm => p.pending_restore_hbm = pending,
+                    ClockDomain::Gpc => p.pending_restore_gpc = pending,
                     ClockDomain::None => {}
                 }
-                prof.status = saved_status;
-                prof.updated_epoch = now_epoch();
+                p.status = non_probing_status(prev_status);
+                p.updated_epoch = now_epoch();
             }
-            save_if_enabled(store, state_path)?;
-            Ok(())
+            save_if_enabled(store, self.path)?;
+            result.map_err(|e| e.io_error)?;
         }
-        Err(restore_err) => {
-            // Do NOT clear recovery state or treat workload arrival as a stability fault:
-            // record explicit pending restoration so startup/next tick retries the restore.
-            if let Some(prof) = store.profiles.get_mut(&gpu.id) {
-                prof.testing_domain = ClockDomain::None;
-                prof.testing_ndiv = 0;
-                match domain {
-                    ClockDomain::Hbm => prof.pending_restore_hbm = Some(prior_target),
-                    ClockDomain::Gpc => prof.pending_restore_gpc = Some(prior_target),
-                    ClockDomain::None => {}
-                }
-                prof.status = saved_status;
-                prof.updated_epoch = now_epoch();
-            }
-            let _ = save_if_enabled(store, state_path);
-            Err(restore_err)
+        if standalone {
+            flush_kmsg_before_probe(backend, store, self.path, self.filter)?;
         }
+        Ok(())
     }
 }
 
@@ -2296,6 +2343,22 @@ fn probe_domain_ladder<B: TuneBackend>(
     multi_gv100: bool,
     filter_gpu: Option<&str>,
 ) -> io::Result<LadderResult> {
+    let recipient = ProbeTarget {
+        gpu,
+        domain,
+        param,
+        rail: mode.is_rail(gpu.family) && domain == ClockDomain::Gpc,
+        path: state_path,
+        filter: filter_gpu,
+    };
+    if recipient.rail
+        && !store
+            .profiles
+            .get(&gpu.id)
+            .is_some_and(|p| p.matches_rail_gpu(gpu))
+    {
+        return Err(io::Error::other("Rail profile changed since application"));
+    }
     // Drain pre-existing kmsg events BEFORE taking eligibility and restoration baselines so a
     // queued fault that demotes this GPU/domain governs both candidate selection and restore.
     if !probe_log_ready(backend, store, state_path, filter_gpu)? {
@@ -2309,7 +2372,6 @@ fn probe_domain_ladder<B: TuneBackend>(
             .map_or(ProfileStatus::Unprofiled, |p| p.status),
     );
     let mut prior_entry = backend.read_sysfs_map(param)?.exact_value(&gpu.bdf);
-    let mut passed_rung: Option<(u16, f32)> = None;
     let mut failed_rung_active = false;
 
     for &ndiv in ladder {
@@ -2323,16 +2385,7 @@ fn probe_domain_ladder<B: TuneBackend>(
                     .get(&gpu.id)
                     .and_then(|p| p.pending_restore_gpc)
                 {
-                    restore_after_interrupt(
-                        backend,
-                        store,
-                        state_path,
-                        gpu,
-                        domain,
-                        param,
-                        target,
-                        prev_status,
-                    )?;
+                    recipient.restore_after_interrupt(backend, store, target, prev_status)?;
                 }
             }
             return Ok(LadderResult::AbortedNonFault);
@@ -2367,17 +2420,8 @@ fn probe_domain_ladder<B: TuneBackend>(
                 })
         }));
         let safe_prior = mode.recovery_target(gpu, domain, safe_prior, store.profiles.get(&gpu.id));
-        if backend.is_gpu_busy(gpu) {
-            restore_after_interrupt(
-                backend,
-                store,
-                state_path,
-                gpu,
-                domain,
-                param,
-                safe_prior,
-                prev_status,
-            )?;
+        if recipient.guarded(backend, store, |b| b.is_gpu_busy(gpu))? {
+            recipient.restore_after_interrupt(backend, store, safe_prior, prev_status)?;
             return Ok(LadderResult::YieldedBusy);
         }
 
@@ -2390,13 +2434,7 @@ fn probe_domain_ladder<B: TuneBackend>(
         }
         save_if_enabled(store, state_path)?;
 
-        if let Err(write_err) = update_single_gpu_param_classified(
-            backend,
-            param,
-            &gpu.bdf,
-            RestoreTarget::Set(ndiv),
-            true,
-        ) {
+        if let Err(write_err) = recipient.write(backend, store, RestoreTarget::Set(ndiv), true)? {
             if write_err.confirmed_not_applied {
                 // Candidate never reached the driver: clear breadcrumb so recovery does not
                 // falsely blacklist this untested rung. If an earlier rung ALREADY failed and
@@ -2431,14 +2469,20 @@ fn probe_domain_ladder<B: TuneBackend>(
 
         backend.settle_clock_change(gpu, domain, ndiv);
 
-        let outcome = match domain {
-            ClockDomain::Hbm => backend.probe_hbm(gpu, ndiv, multi_gv100),
-            ClockDomain::Gpc => backend.probe_gpc(gpu, ndiv, multi_gv100),
+        let outcome = recipient.guarded(backend, store, |b| match domain {
+            ClockDomain::Hbm => b.probe_hbm(gpu, ndiv, multi_gv100),
+            ClockDomain::Gpc => b.probe_gpc(gpu, ndiv, multi_gv100),
             ClockDomain::None => ProbeOutcome::Unavailable,
-        };
+        })?;
         match outcome {
             ProbeOutcome::Passed { metric } => {
-                passed_rung = Some((ndiv, metric));
+                // Rail must finish the final delivery check before storing
+                // any certification. Standard keeps its save-before-sync order.
+                if recipient.rail {
+                    recipient
+                        .write(backend, store, RestoreTarget::Set(ndiv), false)?
+                        .map_err(|e| e.io_error)?;
+                }
                 if let Some(prof) = store.profiles.get_mut(&gpu.id) {
                     prof.testing_domain = ClockDomain::None;
                     prof.testing_ndiv = 0;
@@ -2461,7 +2505,16 @@ fn probe_domain_ladder<B: TuneBackend>(
                     prof.updated_epoch = now_epoch();
                 }
                 save_if_enabled(store, state_path)?;
-                break;
+                if !recipient.rail {
+                    update_single_gpu_param(
+                        backend,
+                        param,
+                        &gpu.bdf,
+                        RestoreTarget::Set(ndiv),
+                        false,
+                    )?;
+                }
+                return Ok(LadderResult::Completed);
             }
             ProbeOutcome::Failed { reason } => {
                 let mhz = match domain {
@@ -2581,55 +2634,10 @@ fn probe_domain_ladder<B: TuneBackend>(
                     }
                     ProbeOutcome::Passed { .. } | ProbeOutcome::Failed { .. } => unreachable!(),
                 };
-                // Settling can yield to a client before the final fault
-                // poll. Drain on every inconclusive standalone exit.
-                let standalone_rail = mode.is_rail(gpu.family)
-                    && domain == ClockDomain::Gpc
-                    && !backend.watch_owns_faults();
-                // A durable SM demotion supersedes the pre-trial target.
-                if !standalone_rail || !recover_unconfirmed_sm(backend, store, state_path, gpu)? {
-                    restore_after_interrupt(
-                        backend,
-                        store,
-                        state_path,
-                        gpu,
-                        domain,
-                        param,
-                        safe_prior,
-                        prev_status,
-                    )?;
-                }
-                if standalone_rail {
-                    flush_kmsg_before_probe(backend, store, state_path, filter_gpu)?;
-                }
+                recipient.restore_after_interrupt(backend, store, safe_prior, prev_status)?;
                 return Ok(result);
             }
         }
-    }
-
-    if let Some((chosen, chosen_metric)) = passed_rung {
-        update_single_gpu_param(backend, param, &gpu.bdf, RestoreTarget::Set(chosen), false)?;
-        if let Some(prof) = store.profiles.get_mut(&gpu.id) {
-            match domain {
-                ClockDomain::Hbm => {
-                    prof.hbm_ndiv = chosen;
-                    prof.pending_restore_hbm = None;
-                    prof.clear_pending_confirm_hbm();
-                    if chosen_metric > 0.0 {
-                        prof.hbm_bw_gbps = chosen_metric;
-                    }
-                }
-                ClockDomain::Gpc => {
-                    prof.gpc_ndiv = chosen;
-                    prof.pending_restore_gpc = None;
-                    if chosen_metric > 0.0 {
-                        prof.sm_gflops = chosen_metric;
-                    }
-                }
-                ClockDomain::None => {}
-            }
-        }
-        return Ok(LadderResult::Completed);
     }
 
     // No rung passed (ladder exhausted or all rungs blacklisted): revert per-BDF override to
@@ -2640,7 +2648,9 @@ fn probe_domain_ladder<B: TuneBackend>(
         RestoreTarget::Remove,
         store.profiles.get(&gpu.id),
     );
-    let revert_res = update_single_gpu_param(backend, param, &gpu.bdf, revert, false);
+    let revert_res = recipient
+        .write(backend, store, revert, false)?
+        .map_err(|e| e.io_error);
     if let Some(prof) = store.profiles.get_mut(&gpu.id) {
         prof.testing_domain = ClockDomain::None;
         prof.testing_ndiv = 0;
@@ -3292,6 +3302,7 @@ impl FaultKind {
 enum RailRevocation {
     CoverageLost,
     SmFault,
+    RecipientChanged,
 }
 
 fn revoke_rail_gpc(p: &mut GpuProfile, reason: RailRevocation) {
@@ -3302,7 +3313,7 @@ fn revoke_rail_gpc(p: &mut GpuProfile, reason: RailRevocation) {
     }
     // A watcher also arms brand-new profiles. A gap alone is not a
     // failed first calibration. An observed SM fault still blocks retry.
-    if matches!(reason, RailRevocation::SmFault)
+    if !matches!(reason, RailRevocation::CoverageLost)
         || p.status != ProfileStatus::Unprofiled
         || p.gpc_ndiv != 0
         || p.gpc_min_bad_ndiv != 0
@@ -4246,6 +4257,12 @@ pub fn watch_in_mode(
 mod tests {
     use super::*;
 
+    enum SwapAt {
+        Settle,
+        Probe,
+        FollowingWrite,
+    }
+
     struct MockBackend {
         unbound: Vec<String>,
         deliveries: BTreeSet<String>,
@@ -4282,6 +4299,9 @@ mod tests {
         after_last_poll: Vec<FaultEvent>,
         yield_gpc: bool,
         inventory_on_write: Option<Vec<DiscoveredGpu>>,
+        swap: Option<(SwapAt, Vec<DiscoveredGpu>)>,
+        busy_after_unconfirmed: bool,
+        late_busy_event: Option<FaultEvent>,
         reject_sm_recovery: bool,
         block_save_on_fault: Option<PathBuf>,
         gap_on_delivery: bool,
@@ -4331,6 +4351,9 @@ mod tests {
                 after_last_poll: Vec::new(),
                 yield_gpc: false,
                 inventory_on_write: None,
+                swap: None,
+                busy_after_unconfirmed: false,
+                late_busy_event: None,
                 reject_sm_recovery: false,
                 block_save_on_fault: None,
                 gap_on_delivery: false,
@@ -4420,7 +4443,12 @@ mod tests {
                 self.gap = true;
                 self.gap_on_delivery = false;
             }
-            std::mem::take(&mut self.kmsg)
+            let events = std::mem::take(&mut self.kmsg);
+            if !self.probes.is_empty() {
+                // Arrives after the between-rung drain, before the busy exit.
+                self.kmsg.extend(self.late_busy_event.take());
+            }
+            events
         }
         fn kmsg_gap(&self) -> bool {
             self.gap
@@ -4444,7 +4472,11 @@ mod tests {
         fn current_kmsg_ts_us(&self) -> Option<u64> {
             self.kmsg_clock_us
         }
-        fn settle_clock_change(&mut self, _gpu: &DiscoveredGpu, _domain: ClockDomain, _ndiv: u16) {}
+        fn settle_clock_change(&mut self, _gpu: &DiscoveredGpu, _domain: ClockDomain, _ndiv: u16) {
+            if matches!(self.swap, Some((SwapAt::Settle, _))) {
+                self.gpus = self.swap.take().unwrap().1;
+            }
+        }
         fn probe_hbm(
             &mut self,
             gpu: &DiscoveredGpu,
@@ -4476,6 +4508,13 @@ mod tests {
             _multi_gv100: bool,
         ) -> ProbeOutcome {
             self.probes.push((ClockDomain::Gpc, ndiv));
+            if let Some((at, replacement)) = self.swap.take() {
+                match at {
+                    SwapAt::Probe => self.gpus = replacement,
+                    SwapAt::FollowingWrite => self.inventory_on_write = Some(replacement),
+                    SwapAt::Settle => unreachable!(),
+                }
+            }
             if self.late_sm || self.yield_gpc || !self.after_last_poll.is_empty() {
                 self.block_fault_save();
                 if self.reject_sm_recovery {
@@ -4494,6 +4533,12 @@ mod tests {
                 };
             }
             if let Some(cap) = self.gpc_applied_cap.filter(|&cap| ndiv > cap) {
+                if self.busy_after_unconfirmed {
+                    self.busy_bdfs.push(gpu.bdf.clone());
+                    if self.reject_sm_recovery {
+                        self.fail_next_write = Some(("v100_p0_gpc_ndiv_map".into(), true));
+                    }
+                }
                 return ProbeOutcome::ClockNotApplied {
                     requested_mhz: gpu.family.gpc_ndiv_to_mhz(ndiv),
                     observed_mhz: Some(gpu.family.gpc_ndiv_to_mhz(cap) as u32),
@@ -5420,9 +5465,18 @@ mod tests {
 
     #[test]
     fn busy_yield_keeps_late_sm_but_load_alone_restores_the_prior() {
+        rail_busy_yield(false);
+    }
+
+    #[test]
+    fn early_busy_after_unconfirmed_rung_accounts_for_the_last_sm_record() {
+        rail_busy_yield(true);
+    }
+
+    fn rail_busy_yield(early: bool) {
         let bdf = "0000:03:00.0";
         let param = "v100_p0_gpc_ndiv_map";
-        let path = std::env::temp_dir().join(format!("rail-yield-{}", sys::current_pid()));
+        let path = std::env::temp_dir().join(format!("rail-yield-{early}-{}", sys::current_pid()));
         for (sm, reject) in [(false, false), (true, false), (true, true)] {
             let mut b = MockBackend::with_v100(bdf, 33, 74, 172);
             b.mode = ClockMode::Sxm2Rail;
@@ -5433,16 +5487,21 @@ mod tests {
             p.status = ProfileStatus::Calibrated;
             store.profiles.insert(id.clone(), p);
             b.reject_sm_recovery = reject;
-            b.yield_gpc = true;
-            if sm {
-                b.after_last_poll
-                    .push(rail_event(bdf, FaultKind::SmFault { xid: 13 }));
+            let event = sm.then(|| rail_event(bdf, FaultKind::SmFault { xid: 13 }));
+            if early {
+                b.busy_after_unconfirmed = true;
+                b.gpc_applied_cap = Some(160);
+                b.late_busy_event = event;
+            } else {
+                b.yield_gpc = true;
+                b.after_last_poll.extend(event);
             }
             let result = calibrate_gpus(&mut b, &mut store, Some(&path), None, true);
             assert_eq!(result.is_err(), reject);
             if !reject {
                 assert_eq!(result.unwrap().skipped_busy, 1);
             }
+            assert_eq!(b.probes, [(ClockDomain::Gpc, 172)]);
             let mut disk = ProfileStore::load(&path).unwrap();
             let p = &disk.profiles[&id];
             let expected = if sm { (152, 160) } else { (160, 0) };
@@ -6234,6 +6293,59 @@ mod tests {
         assert_eq!(disk.profiles[&previous.id], previous);
         assert!(b.write_counts.is_empty());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn rail_ladder_rejects_replacement_during_delivery_settle_probe_restore_and_revert() {
+        let bdf = "0000:03:00.0";
+        let param = "v100_p0_gpc_ndiv_map";
+        let path = std::env::temp_dir().join(format!("rail-ladder-swap-{}", sys::current_pid()));
+        for stage in ["candidate", "settle", "pass", "busy", "restore", "revert"] {
+            let mut b =
+                MockBackend::with_v100(bdf, 33, 74, if stage == "revert" { 0 } else { 172 });
+            b.mode = ClockMode::Sxm2Rail;
+            let gpu = b.gpus[0].clone();
+            let mut store = ProfileStore::new();
+            let mut p = GpuProfile::new_for_gpu(&gpu);
+            p.status = ProfileStatus::Calibrated;
+            p.gpc_ndiv = 160;
+            p.hbm_ndiv = 74;
+            store.profiles.insert(gpu.id.clone(), p);
+            b.maps
+                .insert(param.into(), BdfClockMap::parse("0000:03:00.0=160"));
+            let replacement = MockBackend::with_v100(bdf, 44, 74, 172).gpus;
+            b.yield_gpc = matches!(stage, "busy" | "restore");
+            match stage {
+                "candidate" => b.inventory_on_write = Some(replacement),
+                "settle" => b.swap = Some((SwapAt::Settle, replacement)),
+                "pass" | "busy" => b.swap = Some((SwapAt::Probe, replacement)),
+                _ => b.swap = Some((SwapAt::FollowingWrite, replacement)),
+            }
+            let r = probe_domain_ladder(
+                &mut b,
+                &mut store,
+                Some(&path),
+                &gpu,
+                ClockDomain::Gpc,
+                param,
+                &[172],
+                ClockMode::Sxm2Rail,
+                false,
+                None,
+            );
+            assert!(r.is_err(), "{stage}");
+            let disk = ProfileStore::load(&path).unwrap();
+            let p = &disk.profiles[&gpu.id];
+            assert!(p.pending_rail_p0() && p.rail_watch_open, "{stage}");
+            assert_eq!(p.status, ProfileStatus::Failed);
+            assert_eq!((p.hbm_ndiv, p.sm_gflops), (74, 0.0));
+            assert_eq!(p.gpc_min_bad_ndiv, if stage == "revert" { 172 } else { 0 });
+            assert_eq!(disk.profiles.len(), 1);
+            assert_eq!(b.probes.is_empty(), matches!(stage, "candidate" | "settle"));
+            let writes = 1 + usize::from(matches!(stage, "restore" | "revert"));
+            assert_eq!(b.write_counts[param], writes);
+            std::fs::remove_file(&path).unwrap();
+        }
     }
 
     #[test]
