@@ -10344,6 +10344,11 @@ struct HbmInstabilitySlot {
 }
 
 impl HbmInstabilitySlot {
+    fn clear_instability(&self) {
+        self.epoch.store(0, Ordering::Relaxed);
+        self.reason_mask.store(0, Ordering::Relaxed);
+    }
+
     const fn empty() -> Self {
         Self {
             key: AtomicU32::new(0),
@@ -10445,22 +10450,33 @@ fn release_hbm_slot_locked(_guard: &HbmSlotGuard, slot: &HbmInstabilitySlot, die
     slot.key.store(0, Ordering::Release);
 }
 
-fn reset_hbm_instability_slot(gpu_id: u32) {
+fn reset_hbm_instability_slot(gpu_id: u32, report_only: bool) {
     let Some(key) = hbm_instability_key(gpu_id) else { return };
     let guard = lock_hbm_slots();
     let Some(slot) = hbm_slot_locked(&guard, key) else { return };
     let die = sxm2_die_by_key(&guard, key);
-    slot.epoch.store(0, Ordering::Relaxed);
-    slot.reason_mask.store(0, Ordering::Relaxed);
-    // Ordinary removal must preserve unfinished restoration and fault holds.
+    if report_only {
+        // stock divergence SD-271: the PCI worker has joined. A cancelled
+        // trial with no hardware obligations owes only a new boot PERF.
+        // Leave the mailbox pending on the UUID, even while unbound.
+        if !die.is_some_and(|d| d.boot.spent() && d.trials.awaiting_recovery()) {
+            return;
+        }
+    } else {
+        slot.clear_instability();
+        if die.is_some_and(|d| d.trials.status() != 0) { return; }
+    }
+    // Both phases preserve unfinished restoration and fault holds.
     if slot.clock_unknown.load(Ordering::Acquire)
         || slot.sxm2_factory.load(Ordering::Acquire) != 0
-        || die.is_some_and(|d| d.trials.status() != 0)
         || slot.sched_pause_mask.load(Ordering::Acquire) != 0
         || slot.sched_guard_mask.load(Ordering::Acquire) != 0
         || slot.sched_fault_mask.load(Ordering::Acquire) != 0
     {
         return;
+    }
+    if report_only {
+        slot.clear_instability();
     }
     release_hbm_slot_locked(&guard, slot, die);
 }
@@ -10515,8 +10531,7 @@ pub(crate) fn retire_sxm2_guards(gpu: u32, uuid: &[u8; 16], factory: u32) -> boo
     {
         return false;
     }
-    slot.epoch.store(0, Ordering::Relaxed);
-    slot.reason_mask.store(0, Ordering::Relaxed);
+    slot.clear_instability();
     release_hbm_slot_locked(&guard, slot, Some(die));
     true
 }
@@ -13115,22 +13130,23 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_remove(
     }
 }
 
-/// Reclaims a removed GPU's retained HBM instability/PFIFO-pause slot ONLY AFTER
-/// `nv_rs_gpu_owner_runtime_stop` has completed cleanly AND teardown verified both
-/// the HBM clock and PFIFO scheduler restoration (`clock_unknown == false` and
-/// `sched_pause_mask == 0 && sched_guard_mask == 0`). If either remains unverified,
-/// the slot is preserved for the next probe of the same GPU.
+/// Ordinary reclaim requires a successful runtime stop. The final PCI join
+/// also permits detaching an otherwise clean, cancelled SXM2 trial whose
+/// PERF acknowledgement is still owed by the original die. Neither path
+/// may discard hardware recovery state or another owner's scheduler hold.
 ///
 /// # Safety
 /// Caller holds `nv_rs_rmapi_lock` and `node` is either null or the live RMAPI node.
+/// `report_only` is reserved for PCI removal after the final worker join.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_rmapi_hbm_slot_reclaim(node: *mut Node, gpu_id: u32) {
+pub unsafe extern "C" fn nv_rs_rmapi_hbm_slot_reclaim(node: *mut Node, gpu_id: u32, report_only: bool) {
+    if report_only && !valid(node) { return; }
     // SAFETY: the caller holds the node lock and valid() guards the node access.
     unsafe {
         if valid(node) && (&*node).gpus.facts(gpu_id).is_some() {
             return;
         }
-        reset_hbm_instability_slot(gpu_id);
+        reset_hbm_instability_slot(gpu_id, report_only);
     }
 }
 

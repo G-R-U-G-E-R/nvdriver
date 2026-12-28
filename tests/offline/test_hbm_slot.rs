@@ -73,31 +73,31 @@ fn a_zero_pci_key_owns_a_slot_and_reclaims_it_on_removal() {
     assert!(!reserve_hbm_instability_slot(HBM_INSTABILITY_SLOTS as u32));
     let mut node = Node { gpus: Gpus { live: Some(0) } };
     // SAFETY: the fixture owns the node and all test operations use one thread.
-    unsafe { nv_rs_rmapi_hbm_slot_reclaim(&mut node, 0) };
+    unsafe { nv_rs_rmapi_hbm_slot_reclaim(&mut node, 0, false) };
     assert_eq!(hbm_instability_epoch(0), 1);
     assert!(!reserve_hbm_instability_slot(HBM_INSTABILITY_SLOTS as u32));
 
     set_hbm_clock_unknown(0, true);
     // SAFETY: the fixture owns the node and all test operations use one thread.
-    unsafe { nv_rs_rmapi_hbm_slot_reclaim(&mut node, 0) };
+    unsafe { nv_rs_rmapi_hbm_slot_reclaim(&mut node, 0, false) };
     assert!(hbm_clock_unknown(0));
     assert_eq!(hbm_instability_epoch(0), 1);
 
     node.gpus.live = None;
     // SAFETY: the fixture owns the node and all test operations use one thread.
-    unsafe { nv_rs_rmapi_hbm_slot_reclaim(&mut node, 0) };
+    unsafe { nv_rs_rmapi_hbm_slot_reclaim(&mut node, 0, false) };
     assert!(hbm_clock_unknown(0));
     assert_eq!(hbm_instability_epoch(0), 0);
     assert!(!reserve_hbm_instability_slot(HBM_INSTABILITY_SLOTS as u32));
 
     set_hbm_clock_unknown(0, false);
     // SAFETY: the fixture owns the node and all test operations use one thread.
-    unsafe { nv_rs_rmapi_hbm_slot_reclaim(&mut node, 0) };
+    unsafe { nv_rs_rmapi_hbm_slot_reclaim(&mut node, 0, false) };
     assert_eq!(hbm_instability_epoch(0), 0);
     assert!(reserve_hbm_instability_slot(HBM_INSTABILITY_SLOTS as u32));
     assert!(!reserve_hbm_instability_slot(0));
     for id in 1..=HBM_INSTABILITY_SLOTS as u32 {
-        reset_hbm_instability_slot(id);
+        reset_hbm_instability_slot(id, false);
     }
 }
 
@@ -132,11 +132,12 @@ fn permit_and_mailbox_follow_the_die_but_not_its_old_pci_slot() {
     let lease = Lease::open(trial_slot(a).unwrap(), 1 << 16).unwrap();
     let next = (1 << 16) | (2 << 8) | 65;
     assert_eq!(nv_rs_sxm2_trial(a, next), 1);
-    reset_hbm_instability_slot(a);
+    reset_hbm_instability_slot(a, false);
+    reset_hbm_instability_slot(a, true); // NEXT is not a cancelled report.
     assert!(sxm2_boot(a, &second).is_none());
     assert!(sxm2_boot(b, &first).is_none());
     lease.close();
-    reset_hbm_instability_slot(a);
+    reset_hbm_instability_slot(a, false);
     assert!(!has_hbm_instability_slot(a));
     assert!(trial_slot(a).is_none());
     assert!(reserve_hbm_instability_slot(a));
@@ -146,8 +147,61 @@ fn permit_and_mailbox_follow_the_die_but_not_its_old_pci_slot() {
     assert!(sxm2_boot(b, &first).unwrap().spent());
     assert!(Lease::open(trial_slot(b).unwrap(), 3 << 16).is_none());
     replacement.close();
-    reset_hbm_instability_slot(a);
-    reset_hbm_instability_slot(b);
+    reset_hbm_instability_slot(a, false);
+    reset_hbm_instability_slot(b, false);
+}
+
+#[test]
+fn cancelled_report_follows_the_original_die_after_the_final_pci_join() {
+    use nv_rs_core::gpu::gv100_sxm2::trial::Lease;
+    let (a, b) = (4000, 4001);
+    let original = [9; 16];
+    let replacement = [10; 16];
+    let mut node = Node { gpus: Gpus { live: Some(a) } };
+    assert!(reserve_hbm_instability_slot(a) && reserve_hbm_instability_slot(b));
+    let boot = sxm2_boot(a, &original).unwrap();
+    let rp = Sxm2Precharge::for_start(true).unwrap();
+    let mem = Sxm2Memory::survey(&mut MockGv100::new(65), boot, &rp).unwrap();
+    let base = mem.factory().unwrap().0;
+    let slot = trial_slot(a).unwrap();
+    let trial = Lease::open(slot, 11 << 16).unwrap();
+    let next = (11 << 16) | (2 << 8) | 65;
+    assert_eq!(nv_rs_sxm2_trial(a, next), 1);
+    trial.retain_recovery(70);
+    let recovery = slot.status();
+    // SAFETY: this fixture owns the node and runs the removal phases serially.
+    let reclaim = |node: &mut Node| unsafe { nv_rs_rmapi_hbm_slot_reclaim(node, a, true) };
+    reclaim(&mut node);
+    assert!(has_hbm_instability_slot(a));
+    node.gpus.live = None;
+    assert!(sxm2_factory_guard(a, 0, base));
+    reclaim(&mut node);
+    assert!(sxm2_boot(a, &replacement).is_none());
+    assert!(sxm2_factory_guard(a, base, 0));
+    assert!(hold_sched_for_fault(a));
+    reclaim(&mut node);
+    assert!(clear_sched_fault_hold(a));
+    assert!(sxm2_boot(b, &original).is_none());
+    reset_hbm_instability_slot(a, false); // The earlier remove phase cannot detach this mailbox.
+    assert!(has_hbm_instability_slot(a));
+    reclaim(&mut node);
+    assert!(!has_hbm_instability_slot(a));
+    assert_eq!(slot.status(), recovery);
+    assert!(slot.pending() && trial_slot(a).is_none());
+    assert!(reserve_hbm_instability_slot(a));
+    assert!(!sxm2_boot(a, &replacement).unwrap().spent());
+    let peer = Lease::open(trial_slot(a).unwrap(), 12 << 16).unwrap();
+    let request = (12 << 16) | (2 << 8) | 65;
+    assert_eq!(nv_rs_sxm2_trial(a, request), 0);
+    assert!(sxm2_boot(b, &original).unwrap().spent());
+    assert_eq!(nv_rs_sxm2_trial(b, 0), recovery);
+    assert_eq!(nv_rs_sxm2_trial(b, next), 0);
+    assert_eq!(nv_rs_sxm2_trial(a, request), 0);
+    // Only the original die's successor closes this after its own boot PERF.
+    trial_slot(b).unwrap().close();
+    assert_eq!(nv_rs_sxm2_trial(a, request), 1);
+    peer.close();
+    for gpu in [a, b] { reset_hbm_instability_slot(gpu, false); }
 }
 
 #[test]
@@ -180,7 +234,8 @@ fn only_a_verified_reset_of_the_checkpoint_die_retires_its_hbm_guards() {
     );
     assert!(!retire(true, uuid, 41)); // Active owner.
     handoff_gv100_recovery_payload_at_removal_with_hooks(40, None, None, None, put);
-    reset_hbm_instability_slot(a);
+    reset_hbm_instability_slot(a, false);
+    reset_hbm_instability_slot(a, true);
     assert!(!retire(false, uuid, 41));
     assert!(!retire(true, other, 41));
     assert!(!retire(true, uuid, 40)); // A stale reset latch from the same probe.
@@ -204,7 +259,7 @@ fn only_a_verified_reset_of_the_checkpoint_die_retires_its_hbm_guards() {
     assert!(trial_slot(a).unwrap().pending()); // Still owes boot PERF.
     trial_slot(a).unwrap().close();
     assert!(!sxm2_boot(b, &other).unwrap().spent());
-    for gpu in [a, b] { reset_hbm_instability_slot(gpu); }
+    for gpu in [a, b] { reset_hbm_instability_slot(gpu, false); }
 }
 
 #[test]
@@ -231,7 +286,8 @@ fn cancelled_trial_owns_scheduler_until_a_verified_successor_clears_it() {
     assert!(release_scheduler(&mut regs, a, base).is_none());
     assert_eq!((regs.attempts, hbm_sched_held_mask(a)), (4, 3));
     let saved = mem.recovery(70, true).unwrap();
-    reset_hbm_instability_slot(a);
+    reset_hbm_instability_slot(a, false);
+    reset_hbm_instability_slot(a, true);
     assert_eq!(next(b), 0);
     let mut resumed = saved.resume(&mut regs, &Sxm2Precharge::for_start(true).unwrap()).unwrap();
     assert!(resumed.verified() && !resumed.restore_due() && !resumed.cleanup_due());
@@ -252,5 +308,5 @@ fn cancelled_trial_owns_scheduler_until_a_verified_successor_clears_it() {
     assert_eq!(next(b), 1);
     peer.close();
     assert!(!regs.gpu.read_forbidden);
-    for gpu in [a, b] { reset_hbm_instability_slot(gpu); }
+    for gpu in [a, b] { reset_hbm_instability_slot(gpu, false); }
 }

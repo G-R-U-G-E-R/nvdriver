@@ -48,6 +48,17 @@ class HbmFailedFanStartTests(unittest.TestCase):
         )
 
     def test_slot_reservation_and_reuse(self):
+        # A failed PERF report can skip the successful-stop reclaim in
+        # rmapi_node_gpu_remove_dev. The PCI join still runs in that case.
+        pci_driver = (ROOT / "kernel-open/nvidia/pci_driver.c").read_text(encoding="utf-8")
+        remove = item(pci_driver, "static void nv_rs_remove(")
+        self.assertLess(remove.index("nv_rs_gpu_owner_runtime_stop(owner)"),
+                        remove.index("nv_rs_rmapi_node_release_power_slot(gpu_id)"))
+        rm = (ROOT / "kernel-open/nvidia/rmapi_node.c").read_text(encoding="utf-8")
+        joined = item(rm, "void nv_rs_rmapi_node_release_power_slot(")
+        report = joined.index("nv_rs_rmapi_hbm_slot_reclaim(nv_rs_rmapi_state, gpu_id, true);")
+        self.assertLess(joined.index("nv_rs_rmapi_lock_acquire();"), report)
+        self.assertLess(report, joined.index("mutex_unlock(&nv_rs_rmapi_lock);"))
         source = (ROOT / "src/nvidia/kernel/rmapi_node.rs").read_text(encoding="utf-8")
         start = source.index("struct HbmInstabilitySlot")
         end = source.index("#[inline]\npub(crate) fn take_hbm_instability_reasons", start)

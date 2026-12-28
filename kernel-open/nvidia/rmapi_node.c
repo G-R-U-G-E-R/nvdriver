@@ -241,7 +241,7 @@ extern void nv_rs_rmapi_rc_abandon_pgraph_fault(u32 gpu_id, u64 runtime_gen, u64
                                                 u32 xid_code);
 extern void nv_rs_rmapi_mmu_fault_text(u32 gpu_id, u64 va, u32 info, char *out, size_t len);
 extern void nv_rs_rmapi_service_interrupts_for_gpu(u32 gpu_id);
-extern void nv_rs_rmapi_hbm_slot_reclaim(void *node, u32 gpu_id);
+extern void nv_rs_rmapi_hbm_slot_reclaim(void *node, u32 gpu_id, bool report_only);
 extern bool nv_rs_modeset_register_gpu(u32 gpu_id, u32 domain, u8 bus, u8 slot, u8 function,
                                        void *os_device_ptr);
 extern bool nv_rs_modeset_unregister_gpu(u32 gpu_id);
@@ -15315,7 +15315,7 @@ static void nv_rs_rmapi_node_gpu_remove_dev(u32 domain, u8 bus, u8 slot, struct 
     if (!pdev)
         nv_rs_rmapi_gpu_release_power_slot(remove_gpu_id);
     if (stop_err == 0)
-        nv_rs_rmapi_hbm_slot_reclaim(nv_rs_rmapi_state, remove_gpu_id);
+        nv_rs_rmapi_hbm_slot_reclaim(nv_rs_rmapi_state, remove_gpu_id, false);
     mutex_unlock(&nv_rs_rmapi_lock);
     if (dev) {
 #ifndef NV_RS_PCI_TEST_EDU
@@ -15352,6 +15352,9 @@ void nv_rs_rmapi_node_release_power_slot(u32 gpu_id)
 {
     nv_rs_rmapi_lock_acquire();
     nv_rs_rmapi_gpu_release_power_slot(gpu_id);
+    /* A failed PERF retirement can make runtime_stop report an error even
+     * after the join. Rust checks for a cancelled, report-only trial. */
+    nv_rs_rmapi_hbm_slot_reclaim(nv_rs_rmapi_state, gpu_id, true);
     mutex_unlock(&nv_rs_rmapi_lock);
 }
 
