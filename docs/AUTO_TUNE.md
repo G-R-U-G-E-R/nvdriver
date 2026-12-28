@@ -56,7 +56,7 @@ stop tuning. Drivers without these switches retain the standard policy.
   modes. Rail commands take a host-local read/write lock at
   `/run/nvdriver-tune/.rail-owner/owner.lock` (0600 in a private 0700
   directory) before the selected profile lock. Share `/run` across instances.
-  The first clock-writing Rail command pins the profile path in that lock for
+  The first Rail writer (including `ack-hbm-recovery`) pins the profile path for
   the boot. Use the same path for recovery, including after a service stop.
   Do not remove the lock or replace the state file to switch stores while
   clocks remain live. Migrate only after recovery at the original path and
@@ -107,7 +107,8 @@ stop tuning. Drivers without these switches retain the standard policy.
   SM records already readable at a successful or uncertain map write
   also require boot P0: they cannot prove the new rung failed.
 - **Rollback:** Retain the Rail-aware executable and original state file.
-  An open watch or a `rail_p0` selection requires schema 3; this tuner also
+  An unfinished HBM trial with a saved session requires schema 4. An open
+  watch or a `rail_p0` selection requires at least schema 3; this tuner also
   reads earlier schema 2 files with the watch marker. Older binaries that
   do not recognize `rail_p0` cannot perform that recovery.
   Stop watch, finish pending resets, and use the Rail-aware `apply` on the
@@ -222,6 +223,46 @@ an interrupted candidate. `--force` never clears that marker or a blacklist.
 The last passed point is not necessarily active. Only the final confirmation
 keeps a selection for this runtime. Neither `watch` nor `apply` replays memory
 points. `reset` changes saved state, not the live PLL or the one-shot permit.
+
+### Acknowledge factory recovery of one SXM2 card
+
+An unfinished HBM marker blocks further HBM trials in this store, including
+on peers. `status` shows `interrupted_hbm_ndiv` (zero if absent). After
+diagnosis, use the original state file, the same card and slot, and a fresh
+driver session, normally after a planned clean boot. Check the kernel log,
+stop watch and GPU clients and confirm the worker is healthy first. Run each
+command separately and check its result:
+
+```sh
+sudo timeout 15s nvdriver-tune ack-hbm-recovery --gpu 0000:03:00.0 --dry-run
+sudo timeout 20s nvdriver-tune ack-hbm-recovery --gpu 0000:03:00.0
+```
+
+This operation only updates the profile. It cannot change clocks, cancel a
+trial, confirm a candidate, renew a permit or start calibration. `--gpu all`,
+`--hbm-only` and `--force` are refused. The preview skips the NVML check
+and does not acknowledge recovery. The live command holds the Rail session,
+owner and profile locks. It requires an opted-in, uniquely identified idle
+card, GPU temperature above zero and below 70 °C, valid clock readings,
+continuous fault monitoring and zero volatile corrected and uncorrected ECC
+from an isolated NVML worker. It rechecks identity, selection, idle state,
+log and factory session after worker exit and just before profile rename.
+Keep the system isolated; the file rename cannot exclude external hotplug.
+
+The endpoint must report READY/65 with a different nonce from the one saved
+before the probe (`rail_hbm_nonce`), and hwmon must show 877 or 878 MHz.
+DONE, ABORT, a missing endpoint or the old READY do not qualify. A legacy
+Rail marker without a nonce needs two distinct factory sessions: the first
+valid live invocation records only a baseline and exits with an error. Leave
+the marker intact until a fresh session. Do not edit the file or reset the GPU.
+
+`recovery=acknowledged` retires only that HBM marker and conservatively
+excludes the interrupted step and higher steps, including after a lost DONE
+save. An interruption at 65 or 70 leaves no promotion on that card. This is
+a safety limit, not a diagnosis of bad memory. The last saved HBM measurement,
+stricter limits, GPC history, watch and recovery obligations and peer profiles
+are retained. Other pending work still blocks trials. On a timeout or unknown
+outcome, stop and inspect the driver and profile before any further operation.
 
 ## CLI commands
 

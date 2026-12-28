@@ -206,6 +206,23 @@ pub struct DiscoveredGpu {
 }
 
 impl DiscoveredGpu {
+    /// A `/proc` placeholder must never identify the recipient of a trial.
+    pub(crate) fn has_trial_identity(&self) -> bool {
+        let Some(uuid) = &self.uuid else {
+            return self.dsn.is_some();
+        };
+        let Some(hex) = uuid.strip_prefix("GPU-") else {
+            return false;
+        };
+        hex.len() == 36
+            && hex.bytes().enumerate().all(|(i, c)| match i {
+                8 | 13 | 18 | 23 => c == b'-',
+                _ => c.is_ascii_hexdigit(),
+            })
+            && hex.bytes().any(|c| c != b'0' && c != b'-')
+            && hex.bytes().any(|c| !matches!(c, b'f' | b'F' | b'-'))
+    }
+
     /// SD-271: the PCI ID selects the supported protocol, not the memory bin.
     /// Per-device fault history trims this ascending list in trial::candidates.
     pub fn sxm2_points(&self) -> &'static [u16] {

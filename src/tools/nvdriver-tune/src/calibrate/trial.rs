@@ -84,9 +84,20 @@ fn selected(b: &LinuxBackend, target: &str) -> io::Result<DiscoveredGpu> {
         .next()
         .ok_or_else(|| io::Error::other("GPU not found"))?;
     if found.next().is_some()
-        || !g.has_stable_identity()
+        || !g.has_trial_identity()
         || g.sxm2_points().is_empty()
-        || gpus.iter().filter(|other| other.id == g.id).count() != 1
+        || gpus
+            .iter()
+            .filter(|other| {
+                other.id == g.id
+                    || other.bdf == g.bdf
+                    || g.uuid
+                        .as_deref()
+                        .zip(other.uuid.as_deref())
+                        .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+            })
+            .count()
+            != 1
         || b.manual_overrides().is_locked(
             g.family.hbm_global_param(),
             g.family.hbm_map_param(),
@@ -116,17 +127,15 @@ fn quiet(b: &mut LinuxBackend, g: &DiscoveredGpu, n: u16) -> io::Result<()> {
     Ok(())
 }
 
-/// Internal read-only child. The parent keeps its own uninterrupted kmsg cursor.
-pub fn probe_worker(args: Vec<String>) -> io::Result<f32> {
-    let [id, bdf, status] = args.as_slice() else {
+fn worker_target(b: &mut LinuxBackend, args: &[String]) -> io::Result<(DiscoveredGpu, u64)> {
+    let [id, bdf, status] = args else {
         return Err(io::Error::other("invalid probe arguments"));
     };
     let status = status.parse::<u64>().map_err(io::Error::other)?;
     let n = u16::from(status as u8);
-    let mut b = LinuxBackend::new(false);
     b.ensure_kmsg()?;
-    let g = selected(&b, id)?;
-    let path = endpoint(&b, &g)?;
+    let g = selected(b, id)?;
+    let path = endpoint(b, &g)?;
     if &g.bdf != bdf
         || !g.sxm2_points().contains(&n)
         || read(&path)? != status
@@ -134,7 +143,16 @@ pub fn probe_worker(args: Vec<String>) -> io::Result<f32> {
     {
         return Err(io::Error::other("stale probe request"));
     }
-    quiet(&mut b, &g, n)?;
+    quiet(b, &g, n)?;
+    Ok((g, status))
+}
+
+/// Internal read-only child. The parent keeps its own uninterrupted kmsg cursor.
+pub fn probe_worker(args: Vec<String>) -> io::Result<f32> {
+    let mut b = LinuxBackend::new(false);
+    let (g, status) = worker_target(&mut b, &args)?;
+    let n = u16::from(status as u8);
+    let path = endpoint(&b, &g)?;
     let multi = b
         .discover_gpus()
         .iter()
@@ -153,10 +171,25 @@ pub fn probe_worker(args: Vec<String>) -> io::Result<f32> {
     }
 }
 
-fn child_probe(session: &mut Session<'_>, status: u64) -> io::Result<f32> {
+/// Separate NVML-only worker: no CUDA workload or mailbox command.
+pub fn ecc_worker(args: Vec<String>) -> io::Result<()> {
+    let mut b = LinuxBackend::new(false);
+    let (g, status) = worker_target(&mut b, &args)?;
+    if status as u8 != 65
+        || !bench::NvmlApi::open().is_some_and(|nvml| nvml.ecc_clean(&g.bdf))
+        || read(&endpoint(&b, &g)?)? != status
+    {
+        return Err(io::Error::other(
+            "missing or nonzero ECC, or lost factory session",
+        ));
+    }
+    quiet(&mut b, &g, 65)
+}
+
+fn child_output(session: &mut Session<'_>, status: u64, worker: &str) -> io::Result<Vec<u8>> {
     let g = session.gpu;
     let mut child = Command::new("/proc/self/exe")
-        .args(["__sxm2_probe", &g.id, &g.bdf, &status.to_string()])
+        .args([worker, &g.id, &g.bdf, &status.to_string()])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .spawn()?;
@@ -165,7 +198,11 @@ fn child_probe(session: &mut Session<'_>, status: u64) -> io::Result<f32> {
     if !output.status.success() {
         return Err(io::Error::other("HBM worker failed"));
     }
-    String::from_utf8_lossy(&output.stdout)
+    Ok(output.stdout)
+}
+
+fn child_probe(session: &mut Session<'_>, status: u64) -> io::Result<f32> {
+    String::from_utf8_lossy(&child_output(session, status, "__sxm2_probe")?)
         .trim()
         .parse()
         .map_err(io::Error::other)
@@ -193,7 +230,17 @@ impl Drop for Session<'_> {
     }
 }
 
-impl Session<'_> {
+impl<'a> Session<'a> {
+    fn from_ready(gpu: &'a DiscoveredGpu, path: PathBuf, ready: u64) -> Self {
+        Self {
+            path,
+            token: ready & !0xffff,
+            armed: false,
+            confirmed: None,
+            gpu,
+        }
+    }
+
     /// Once the probe owns device handles, even ABORT must wait for reaping.
     /// A signal delivery alone is not proof that the worker has exited.
     fn await_exit(
@@ -212,7 +259,7 @@ impl Session<'_> {
                 }
                 Err(e) => break e,
                 Ok(None) if start.elapsed() >= timeout => {
-                    break io::Error::new(io::ErrorKind::TimedOut, "CUDA probe timed out");
+                    break io::Error::new(io::ErrorKind::TimedOut, "HBM worker timed out");
                 }
                 Ok(None) => thread::sleep(Duration::from_millis(25)),
             }
@@ -230,7 +277,7 @@ impl Session<'_> {
                 return Err(io::Error::new(
                     error.kind(),
                     format!(
-                        "{error}; CUDA worker {} exit unconfirmed (kill error: {kill_error:?}); no ABORT sent; stop GPU operations and check driver recovery",
+                        "{error}; HBM worker {} exit unconfirmed (kill error: {kill_error:?}); no ABORT sent; stop GPU operations and check driver recovery",
                         child.id()
                     ),
                 ));
@@ -319,8 +366,31 @@ fn candidates(g: &DiscoveredGpu, store: &ProfileStore, force: bool) -> io::Resul
     Ok(points)
 }
 
+fn save_hbm_progress(
+    original: &ProfileStore,
+    completed: &ProfileStore,
+    path: &Path,
+    check: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    if let Err(failure) = completed.save_atomic_checked(path, check) {
+        // The new file is visible but the directory sync failed. Restore
+        // only the marker, never repeat a hardware command.
+        if failure.committed_rename
+            && let Err(marker) = original.save_atomic(path)
+        {
+            return Err(io::Error::other(format!(
+                "profile sync failed: {}; recovery marker persistence uncertain: {marker}",
+                failure.io_error
+            )));
+        }
+        return Err(failure.io_error);
+    }
+    Ok(())
+}
+
 fn run_ladder(
     g: &DiscoveredGpu,
+    token: u64,
     store: &mut ProfileStore,
     path: &Path,
     points: &[u16],
@@ -334,6 +404,8 @@ fn run_ladder(
             .or_insert_with(|| GpuProfile::new_for_gpu(g));
         p.testing_domain = ClockDomain::Hbm;
         p.testing_ndiv = n;
+        p.rail_hbm_nonce = Some(token >> 16);
+        p.uuid.clone_from(&g.uuid);
         store.save_atomic(path)?;
         let bw = probe(store, previous, n, Some(&n) == points.last())?;
         if !bw.is_finite() || bw <= 0.0 {
@@ -348,27 +420,153 @@ fn run_ladder(
             .expect("inserted hardware profile");
         p.hbm_ndiv = n;
         p.hbm_bw_gbps = bw;
-        p.testing_domain = ClockDomain::None;
-        p.testing_ndiv = 0;
+        clear_hbm_marker(p);
         p.updated_epoch = now_epoch();
         // Keep the independent GPC calibration state and manual ceiling intact.
-        if let Err(failure) = completed.save_atomic_classified(path) {
-            if failure.committed_rename {
-                // The new file is visible but the directory sync failed.
-                // Restore only the marker, never repeat a hardware command.
-                if let Err(marker) = store.save_atomic(path) {
-                    return Err(io::Error::other(format!(
-                        "profile sync failed: {}; recovery marker persistence uncertain: {marker}",
-                        failure.io_error
-                    )));
-                }
-            }
-            return Err(failure.io_error);
-        }
+        save_hbm_progress(store, &completed, path, || Ok(()))?;
         *store = completed;
         println!("{} verified_hbm_ndiv={n} hbm_gbps={bw:.1}", g.bdf);
         previous = n;
     }
+    Ok(())
+}
+
+fn clear_hbm_marker(p: &mut GpuProfile) {
+    p.testing_domain = ClockDomain::None;
+    p.testing_ndiv = 0;
+    p.rail_hbm_nonce = None;
+}
+
+/// A READY word can still belong to the interrupted verifier at factory,
+/// before its first NEXT. Never infer a new session from the clock alone.
+struct FactoryEvidence {
+    card: DiscoveredGpu,
+    list: Vec<String>,
+    endpoint: PathBuf,
+    ready: u64,
+}
+
+impl FactoryEvidence {
+    fn check(&self, b: &mut LinuxBackend) -> io::Result<()> {
+        if selectors(b)? != self.list {
+            return Err(io::Error::other("trial selection changed"));
+        }
+        // A nonce must identify one driver endpoint. A peer can already be
+        // DONE; do not require a complete batch of factory-ready cards.
+        for g in b.discover_gpus() {
+            if g.bdf != self.card.bdf
+                && self.list.contains(&g.bdf)
+                && read(&endpoint(b, &g)?)? >> 16 == self.ready >> 16
+            {
+                return Err(io::Error::other("duplicate HBM session nonce"));
+            }
+        }
+        quiet(b, &self.card, 65)?;
+        if endpoint(b, &self.card)? != self.endpoint || read(&self.endpoint)? != self.ready {
+            return Err(io::Error::other("factory HBM session changed"));
+        }
+        Ok(())
+    }
+
+    fn admit(b: &mut LinuxBackend, store: &ProfileStore, target: &str) -> io::Result<Self> {
+        check_rail_takeover(b, None, store)?;
+        let card = selected(b, target)?;
+        let p = store
+            .profiles
+            .get(&card.id)
+            .filter(|p| {
+                p.matches_rail_gpu(&card)
+                    && p.testing_domain == ClockDomain::Hbm
+                    && card.sxm2_points().contains(&p.testing_ndiv)
+                    // Standard probes set Probing and own map-based recovery.
+                    && p.status != ProfileStatus::Probing
+                    && !p.pending_sync_hbm
+                    && !p.pending_confirm_hbm
+                    && p.pending_restore_hbm.is_none()
+            })
+            .ok_or_else(|| io::Error::other("no matching interrupted Rail HBM trial"))?;
+        let (endpoint, ready) = factory_ready(b, &card)?;
+        if p.rail_hbm_nonce == Some(ready >> 16) {
+            return Err(io::Error::other(
+                "original HBM session; need a fresh factory READY",
+            ));
+        }
+        let evidence = Self {
+            card,
+            list: selectors(b)?,
+            endpoint,
+            ready,
+        };
+        b.ensure_kmsg()?;
+        evidence.check(b)?;
+        Ok(evidence)
+    }
+}
+
+/// Acknowledge one recovered card. The driver owns the rollback and the
+/// one-shot permit. Neither this command nor its ECC child submits a step.
+pub fn acknowledge_hbm(b: &mut LinuxBackend, path: &Path, target: &str) -> io::Result<()> {
+    if b.dry_run {
+        let evidence = FactoryEvidence::admit(b, &ProfileStore::load(path)?, target)?;
+        println!(
+            "{} dry-run: factory READY; no ECC worker or acknowledgement",
+            evidence.card.bdf
+        );
+        return Ok(());
+    }
+    let _session = StateLock::rail_session()?;
+    let (owner, _profile) = lock_verification(path, ClockMode::Sxm2Rail)?;
+    let owner = owner.ok_or_else(|| io::Error::other("missing Rail owner"))?;
+    acknowledge_locked(b, path, target, &owner, |e| {
+        let mut session = Session::from_ready(&e.card, e.endpoint.clone(), e.ready);
+        child_output(&mut session, e.ready, "__sxm2_ecc").map(|_| ())
+    })
+}
+
+fn acknowledge_locked(
+    b: &mut LinuxBackend,
+    path: &Path,
+    target: &str,
+    owner: &StateLock,
+    check_ecc: impl FnOnce(&FactoryEvidence) -> io::Result<()>,
+) -> io::Result<()> {
+    let (original, evidence) = owner.bind_rail_store(path, |store| {
+        let evidence = FactoryEvidence::admit(b, store, target)?;
+        check_ecc(&evidence)?;
+        evidence.check(b)?;
+        Ok((store.clone(), evidence))
+    })?;
+    let mut completed = original.clone();
+    let p = completed
+        .profiles
+        .get_mut(&evidence.card.id)
+        .expect("admitted profile");
+    let interrupted = p.testing_ndiv;
+    let legacy = p.rail_hbm_nonce.is_none();
+    if legacy {
+        // Establish a baseline only. A second call on this lease must fail.
+        p.rail_hbm_nonce = Some(evidence.ready >> 16);
+    } else {
+        // Quarantine the unknown step, even if a terminal DONE once reached
+        // hardware. Never promote it or discard the last saved measurement.
+        p.record_bad_hbm(interrupted);
+        clear_hbm_marker(p);
+    }
+    save_hbm_progress(&original, &completed, path, || {
+        if ProfileStore::load(path)? != original {
+            return Err(io::Error::other("profile changed during HBM recovery"));
+        }
+        evidence.check(b)
+    })?;
+    if legacy {
+        return Err(io::Error::other(
+            "legacy HBM session baseline saved; marker retained until a fresh factory READY",
+        ));
+    }
+    println!(
+        "{} factory_hbm_ndiv=65 interrupted_ndiv={interrupted} recovery=acknowledged",
+        evidence.card.bdf
+    );
     Ok(())
 }
 
@@ -470,7 +668,12 @@ fn ready_card(
     let g = selected(b, target)?;
     let points = candidates(&g, store, force)?;
     check_deferred_peers(b, store)?;
-    let path = endpoint(b, &g)?;
+    let (path, ready) = factory_ready(b, &g)?;
+    Ok((g, points, path, ready))
+}
+
+fn factory_ready(b: &LinuxBackend, g: &DiscoveredGpu) -> io::Result<(PathBuf, u64)> {
+    let path = endpoint(b, g)?;
     let ready = read(&path)?;
     if ready != word(ready & !0xffff, READY, 65) {
         return Err(io::Error::other(format!(
@@ -478,7 +681,7 @@ fn ready_card(
             g.bdf
         )));
     }
-    Ok((g, points, path, ready))
+    Ok((path, ready))
 }
 
 fn ready_batch(
@@ -581,31 +784,32 @@ fn calibrate_with_probe(
     }
     b.ensure_kmsg()?;
     quiet(b, &g, 65)?;
-    let mut session = Session {
-        path: endpoint,
+    let mut session = Session::from_ready(&g, endpoint, ready);
+    run_ladder(
+        &g,
         token,
-        gpu: &g,
-        armed: false,
-        confirmed: None,
-    };
-    run_ladder(&g, store, path, &points, |snapshot, previous, n, last| {
-        check_deferred_peers(b, snapshot)?;
-        let status = if n == 65 {
-            ready
-        } else {
-            session.exchange(b, previous, n)?
-        };
-        let bw = probe(&mut session, status)?;
-        quiet(b, &g, n)?;
-        if read(&session.path)? != status || !bw.is_finite() || bw <= 0.0 {
-            return Err(io::Error::other("unconfirmed HBM result"));
-        }
-        if last {
+        store,
+        path,
+        &points,
+        |snapshot, previous, n, last| {
             check_deferred_peers(b, snapshot)?;
-            session.exchange(b, n, n)?;
-        }
-        Ok(bw)
-    })
+            let status = if n == 65 {
+                ready
+            } else {
+                session.exchange(b, previous, n)?
+            };
+            let bw = probe(&mut session, status)?;
+            quiet(b, &g, n)?;
+            if read(&session.path)? != status || !bw.is_finite() || bw <= 0.0 {
+                return Err(io::Error::other("unconfirmed HBM result"));
+            }
+            if last {
+                check_deferred_peers(b, snapshot)?;
+                session.exchange(b, n, n)?;
+            }
+            Ok(bw)
+        },
+    )
     .map_err(|error| match session.confirmed {
         Some(ndiv) => confirmed_error(&g, ndiv, error),
         None => error,
@@ -663,6 +867,274 @@ mod tests {
             fs::write(hw.join(file), value).unwrap();
         }
         hw
+    }
+
+    fn interrupted_card(b: &LinuxBackend, path: &Path) -> (DiscoveredGpu, PathBuf) {
+        let bdf = "0000:01:00.0";
+        let hw = add_card(b, bdf, 0x1db1, 0);
+        fs::write(b.params_dir.join("gv100_hbm_trial_bdf"), bdf).unwrap();
+        fs::write(b.params_dir.join("v100_p0_gpc_ndiv_map"), "").unwrap();
+        let g = selected(b, bdf).unwrap();
+        let mut store = ProfileStore::new();
+        let mut p = GpuProfile::new_for_gpu(&g);
+        p.rail_hbm_nonce = Some(1);
+        p.testing_domain = ClockDomain::Hbm;
+        p.testing_ndiv = 78;
+        p.hbm_ndiv = 74;
+        p.hbm_bw_gbps = 712.5;
+        p.hbm_min_bad_ndiv = 82;
+        p.gpc_ndiv = 152;
+        p.sm_gflops = 9555.0;
+        p.gpc_min_bad_ndiv = 160;
+        p.status = ProfileStatus::Demoted;
+        p.demotions = 2;
+        store.profiles.insert(g.id.clone(), p);
+        store.save_atomic(path).unwrap();
+        fs::write(
+            hw.join("sxm2_hbm_trial"),
+            word(2 << 16, READY, 65).to_string(),
+        )
+        .unwrap();
+        (g, hw)
+    }
+
+    #[test]
+    fn sxm2_acknowledgement_unblocks_peers_without_certifying_an_interrupted_step() {
+        let dir = std::env::temp_dir().join(format!("sxm2-ack-{}", sys::current_pid()));
+        let (mut b, _tx) = backend(&dir);
+        let path = dir.join("profile");
+        let (g, hw) = interrupted_card(&b, &path);
+        let peer = "0000:02:00.0";
+        let other = add_card(&b, peer, 0x1db5, 1);
+        fs::write(
+            b.params_dir.join("gv100_hbm_trial_bdf"),
+            format!("{},{peer}", g.bdf),
+        )
+        .unwrap();
+        let sibling = selected(&b, peer).unwrap();
+        let mut store = ProfileStore::load(&path).unwrap();
+        store
+            .profiles
+            .insert(sibling.id.clone(), GpuProfile::new_for_gpu(&sibling));
+        store.save_atomic(&path).unwrap();
+        assert!(candidates(&sibling, &store, true).is_err());
+        let mailbox = hw.join("sxm2_hbm_trial");
+        let ready = read(&mailbox).unwrap();
+        let other_file = other.join("sxm2_hbm_trial");
+        fs::write(&other_file, ready.to_string()).unwrap();
+        assert!(FactoryEvidence::admit(&mut b, &store, &g.id).is_err());
+        fs::write(&other_file, word(3 << 16, READY, 65).to_string()).unwrap();
+        b.dry_run = true;
+        acknowledge_hbm(&mut b, &path, &g.id).unwrap();
+        assert_eq!(ProfileStore::load(&path).unwrap(), store);
+        b.dry_run = false;
+        let owner = StateLock::owner_in(&dir).unwrap();
+        let _profile = StateLock::acquire(&path).unwrap();
+        acknowledge_locked(&mut b, &path, &g.id, &owner, |e| {
+            assert_eq!(e.card, g);
+            assert_eq!(e.ready, ready);
+            Ok(())
+        })
+        .unwrap();
+        let disk = ProfileStore::load(&path).unwrap();
+        let p = store.profiles.get_mut(&g.id).unwrap();
+        p.testing_domain = ClockDomain::None;
+        p.testing_ndiv = 0;
+        p.rail_hbm_nonce = None;
+        p.hbm_min_bad_ndiv = 78;
+        store.schema_version = crate::profile::SCHEMA_VERSION;
+        assert_eq!(disk, store);
+        assert_eq!(candidates(&g, &disk, true).unwrap(), [65, 70, 74]);
+        assert_eq!(
+            candidates(&sibling, &disk, false).unwrap(),
+            sibling.sxm2_points()
+        );
+        assert!(FactoryEvidence::admit(&mut b, &disk, &g.bdf).is_err());
+        assert_eq!(read(&mailbox).unwrap(), ready);
+        assert_eq!(read(&other_file).unwrap(), word(3 << 16, READY, 65));
+        assert_eq!(
+            read_param(&b.params_dir, "v100_p0_gpc_ndiv_map").unwrap(),
+            ""
+        );
+        assert!(!b.params_dir.join("v100_hbm_ndiv_map").exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn sxm2_legacy_marker_needs_two_distinct_factory_sessions_and_preserves_pending_work() {
+        let dir = std::env::temp_dir().join(format!("sxm2-legacy-{}", sys::current_pid()));
+        let (mut b, _tx) = backend(&dir);
+        let path = dir.join("profile");
+        let (g, hw) = interrupted_card(&b, &path);
+        let mut store = ProfileStore::load(&path).unwrap();
+        let p = store.profiles.get_mut(&g.id).unwrap();
+        p.rail_hbm_nonce = None;
+        p.testing_ndiv = 65;
+        p.rail_watch_open = true;
+        p.gpc_ndiv = 0;
+        p.rail_p0 = RailP0::Required;
+        p.pending_restore_gpc = Some(RestoreTarget::Set(0));
+        p.pending_sync_gpc = true;
+        p.pending_retire_bdfs.push("0000:03:00.0".into());
+        store.record_pending_reset(g.family, "0000:04:00.0", None);
+        store.save_atomic(&path).unwrap();
+        let ack = |b: &mut LinuxBackend| {
+            let owner = StateLock::owner_in(&dir)?;
+            let _profile = StateLock::acquire(&path)?;
+            acknowledge_locked(b, &path, &g.bdf, &owner, |_| Ok(()))
+        };
+        assert!(ack(&mut b)
+            .unwrap_err()
+            .to_string()
+            .contains("baseline saved"));
+        assert!(ack(&mut b).is_err());
+        let before = ProfileStore::load(&path).unwrap();
+        assert_eq!(before.profiles[&g.id].rail_hbm_nonce, Some(2));
+        assert_eq!(before.profiles[&g.id].testing_ndiv, 65);
+        fs::write(
+            hw.join("sxm2_hbm_trial"),
+            word(3 << 16, READY, 65).to_string(),
+        )
+        .unwrap();
+        ack(&mut b).unwrap();
+        let p = store.profiles.get_mut(&g.id).unwrap();
+        p.testing_domain = ClockDomain::None;
+        p.testing_ndiv = 0;
+        p.hbm_min_bad_ndiv = 65;
+        store.schema_version = 3;
+        assert_eq!(ProfileStore::load(&path).unwrap(), store);
+        assert!(candidates(&g, &store, true).is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn sxm2_recovery_refuses_stale_or_missing_factory_evidence_before_ecc() {
+        let dir = std::env::temp_dir().join(format!("sxm2-stale-{}", sys::current_pid()));
+        let (mut b, _tx) = backend(&dir);
+        let path = dir.join("profile");
+        let (g, hw) = interrupted_card(&b, &path);
+        let original = fs::read(&path).unwrap();
+        let reject = |b: &mut LinuxBackend| {
+            let owner = StateLock::owner_in(&dir).unwrap();
+            let _profile = StateLock::acquire(&path).unwrap();
+            assert!(
+                acknowledge_locked(b, &path, &g.bdf, &owner, |_| panic!("started ECC")).is_err()
+            );
+            assert_eq!(fs::read(&path).unwrap(), original);
+        };
+        let file = hw.join("sxm2_hbm_trial");
+        fs::remove_file(&file).unwrap();
+        reject(&mut b);
+        for value in [
+            0,
+            word(1 << 16, READY, 65),
+            word(2 << 16, READY, 70),
+            word(2 << 16, NEXT, 65),
+            word(2 << 16, PROBE, 70),
+            word(2 << 16, COMMIT, 78),
+            word(2 << 16, DONE, 78),
+            word(2 << 16, ABORT, 65),
+        ] {
+            fs::write(&file, value.to_string()).unwrap();
+            reject(&mut b);
+            assert_eq!(fs::read_to_string(&file).unwrap(), value.to_string());
+        }
+        fs::write(&file, word(2 << 16, READY, 65).to_string()).unwrap();
+        for (attr, bad) in [
+            (hw.join("mem_clock_mhz"), "999"),
+            (hw.join("temp1_input"), "70000"),
+            (hw.join("temp1_input"), "0"),
+            (hw.join("gpu_util_pct"), "6"),
+            (hw.join("gpc_clock_mhz"), ""),
+            (b.params_dir.join("gv100_native_pmgr"), "N"),
+            (b.params_dir.join("gv100_hbm_trial_bdf"), "0000:02:00.0"),
+            (
+                b.modprobe_dir.join("gpu.conf"),
+                "options nvidia_rs v100_hbm_ndiv=0",
+            ),
+        ] {
+            let saved = fs::read(&attr).unwrap();
+            fs::write(&attr, bad).unwrap();
+            reject(&mut b);
+            fs::write(&attr, saved).unwrap();
+        }
+        let mut invalid = g.clone();
+        for uuid in [
+            "GPU-unknown".to_owned(),
+            format!("GPU-{:08}-0000-0000-0000-{:012}", 0, 0),
+        ] {
+            invalid.uuid = Some(uuid);
+            assert!(!invalid.has_trial_identity());
+        }
+        // A later DSN must not silently adopt a UUID-keyed trial.
+        let mut cfg = vec![0u8; 0x10c];
+        cfg[0x100] = 3;
+        cfg[0x104] = 1;
+        fs::write(b.sys_pci_root.join(&g.bdf).join("config"), cfg).unwrap();
+        reject(&mut b);
+        StateLock::owner_in(&dir)
+            .unwrap()
+            .bind_rail_store(&dir.join("other"), |_| Ok(()))
+            .unwrap();
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn sxm2_recovery_rechecks_after_ecc_and_before_rename() {
+        let dir = std::env::temp_dir().join(format!("sxm2-recheck-{}", sys::current_pid()));
+        for failure in ["ecc", "swap", "token", "log", "gap", "save", "rename"] {
+            let (mut b, tx) = backend(&dir);
+            let path = dir.join("profile");
+            let (g, hw) = interrupted_card(&b, &path);
+            let original = fs::read(&path).unwrap();
+            let owner = StateLock::owner_in(&dir).unwrap();
+            let _profile = StateLock::acquire(&path).unwrap();
+            let tmp = dir.join(format!("profile.tmp.{}", sys::current_pid()));
+            let change = || {
+                fs::write(
+                    hw.join("sxm2_hbm_trial"),
+                    word(3 << 16, READY, 65).to_string(),
+                )
+            };
+            if failure == "rename" {
+                let store = ProfileStore::load(&path).unwrap();
+                let e = FactoryEvidence::admit(&mut b, &store, &g.id).unwrap();
+                assert!(save_hbm_progress(&store, &ProfileStore::new(), &path, || {
+                    assert!(tmp.is_file());
+                    change()?;
+                    e.check(&mut b)
+                })
+                .is_err());
+                assert!(!tmp.exists());
+            } else {
+                let info = b
+                    .proc_root
+                    .join("driver/nvidia/gpus")
+                    .join(&g.bdf)
+                    .join("information");
+                let mut called = false;
+                let result = acknowledge_locked(&mut b, &path, &g.id, &owner, |_| {
+                    called = true;
+                    match failure {
+                        "ecc" => Err(io::Error::other("unknown ECC")),
+                        "swap" => fs::write(
+                            info,
+                            "GPU UUID: GPU-01234567-0123-4567-89ab-012345678901\nDevice Minor: 0\n",
+                        ),
+                        "token" => change(),
+                        "log" => tx
+                            .send(b"3,10,5,-;NVRM: Xid (PCI:0000:01:00.0): 13, test")
+                            .map(|_| ()),
+                        "gap" => tx.send(b"\xff").map(|_| ()),
+                        "save" => fs::create_dir(&tmp),
+                        _ => unreachable!(),
+                    }
+                });
+                assert!(called && result.is_err(), "{failure}");
+            }
+            assert_eq!(fs::read(&path).unwrap(), original);
+            fs::remove_dir_all(&dir).unwrap();
+        }
     }
 
     #[test]
@@ -1083,6 +1555,13 @@ mod tests {
             });
             let saved = ProfileStore::load(&state).unwrap();
             let p = &saved.profiles[&g.id];
+            if fail_save || hot_after_done || abort {
+                assert_eq!(p.rail_hbm_nonce, Some(0xfedc_ba98_7654));
+                fs::write(b.params_dir.join("v100_p0_gpc_ndiv_map"), "").unwrap();
+                assert!(FactoryEvidence::admit(&mut b, &saved, bdf).is_err());
+            } else {
+                assert_eq!(p.rail_hbm_nonce, None);
+            }
             if fail_save || hot_after_done {
                 assert_eq!(p, &store.profiles[&g.id]);
                 assert_eq!((p.hbm_ndiv, p.testing_ndiv), (80, 82));
@@ -1124,9 +1603,10 @@ mod tests {
         let path = std::env::temp_dir().join(format!("trial-crash-{}", sys::current_pid()));
         let points = candidates(&g, &store, false).unwrap();
         assert_eq!(points, [65, 70, 74, 78, 80, 82]);
-        let result = run_ladder(&g, &mut store, &path, &points, |_, _, n, _| {
+        let result = run_ladder(&g, 1 << 16, &mut store, &path, &points, |_, _, n, _| {
             let disk = ProfileStore::load(&path).unwrap();
             assert_eq!(disk.profiles[&g.id].testing_ndiv, n);
+            assert_eq!(disk.profiles[&g.id].rail_hbm_nonce, Some(1));
             if n == 78 {
                 return Err(io::Error::other("interrupted"));
             }
@@ -1173,7 +1653,7 @@ mod tests {
         let path = std::env::temp_dir().join(format!("trial-good-{}", sys::current_pid()));
         let points = candidates(&g, &store, true).unwrap();
         assert_eq!(points, [65, 70, 74, 78, 80]);
-        run_ladder(&g, &mut store, &path, &points, |_, _, n, last| {
+        run_ladder(&g, 1 << 16, &mut store, &path, &points, |_, _, n, last| {
             assert_eq!(last, n == 80);
             Ok(f32::from(n) * 10.0)
         })

@@ -11,7 +11,9 @@ use nvdriver_tune::calibrate::{
     verify_current, watch_in_mode, LinuxBackend, TuneBackend,
 };
 use nvdriver_tune::gpu::normalize_bdf;
-use nvdriver_tune::profile::{ProfileStore, StateLock, DEFAULT_STATE_PATH, SXM2_STATE_PATH};
+use nvdriver_tune::profile::{
+    ClockDomain, ProfileStore, StateLock, DEFAULT_STATE_PATH, SXM2_STATE_PATH,
+};
 use nvdriver_tune::sysfs::{ClockMode, SYSFS_PARAMS_DIR};
 
 const DEFAULT_POLICY_PATH: &str = "/etc/default/nvdriver-tune";
@@ -23,6 +25,7 @@ fn print_usage() {
          Commands:\n\
            apply      Reconcile crash breadcrumbs and apply saved per-GPU ceilings to sysfs\n\
            calibrate  Apply saved profiles and calibrate unprofiled idle GPUs\n\
+           ack-hbm-recovery  Verify a fresh factory session for one --gpu and retire its HBM marker\n\
            verify     Check current SXM2 clocks under load; requires --gpu, no clock writes\n\
            watch      Apply saved profiles, calibrate idle GPUs, and live-ratchet on /dev/kmsg faults\n\
            status     Show discovered GPUs, live telemetry, and saved profiles\n\
@@ -121,8 +124,11 @@ fn cmd_status(state_path: &Path, mode: ClockMode, filter: Option<&str>) -> ExitC
                 &gpu.bdf,
             );
             let policy = trial::policy_name(&backend, gpu);
+            let interrupted = prof
+                .filter(|p| p.testing_domain == ClockDomain::Hbm)
+                .map_or(0, |p| p.testing_ndiv);
             extra = format!(
-                " mode=sxm2-rail hbm_policy={policy} live_hbm_ndiv={} gpc_max_ndiv={} gpc_policy={}",
+                " mode=sxm2-rail hbm_policy={policy} live_hbm_ndiv={} gpc_max_ndiv={} gpc_policy={} interrupted_hbm_ndiv={interrupted}",
                 observed.map_or("-".into(), |n| n.to_string()),
                 gpu.family.safe_gpc_ndiv(),
                 if locked { "manual" } else { "auto" },
@@ -208,9 +214,18 @@ fn main() -> ExitCode {
     let mut dry_run = false;
     let mut hbm_only = false;
 
-    if cmd == "__sxm2_probe" {
+    if matches!(cmd.as_str(), "__sxm2_probe" | "__sxm2_ecc") {
         if auto_tune_disabled() {
             return ExitCode::FAILURE;
+        }
+        if cmd == "__sxm2_ecc" {
+            return match trial::ecc_worker(args.collect()) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("nvdriver-tune: HBM ECC: {e}");
+                    ExitCode::FAILURE
+                }
+            };
         }
         return match trial::probe_worker(args.collect()) {
             Ok(metric) => {
@@ -224,16 +239,17 @@ fn main() -> ExitCode {
         };
     }
 
+    let acknowledge = cmd == "ack-hbm-recovery";
     while let Some(arg) = args.next() {
         match arg.as_str() {
-            "--state-file" => {
+            "--state-file" if !acknowledge || state_path.is_none() => {
                 let Some(p) = args.next().filter(|s| !s.trim().is_empty()) else {
                     eprintln!("nvdriver-tune: --state-file requires a path");
                     return ExitCode::from(2);
                 };
                 state_path = Some(PathBuf::from(p));
             }
-            "--gpu" => {
+            "--gpu" if !acknowledge || filter_gpu.is_none() => {
                 let Some(g) = args.next() else {
                     eprintln!("nvdriver-tune: --gpu requires a BDF or GPU ID");
                     return ExitCode::from(2);
@@ -255,15 +271,21 @@ fn main() -> ExitCode {
         }
     }
 
+    if acknowledge && (force || hbm_only || matches!(filter_gpu.as_deref(), None | Some("all"))) {
+        eprintln!("nvdriver-tune: use ack-hbm-recovery --gpu BDF|ID without --force or --hbm-only");
+        return ExitCode::from(2);
+    }
     if (hbm_only && (cmd != "calibrate" || filter_gpu.is_none()))
         || (!hbm_only && filter_gpu.as_deref() == Some("all"))
     {
         eprintln!("nvdriver-tune: use calibrate --hbm-only --gpu BDF|ID|all");
         return ExitCode::from(2);
     }
-    if auto_tune_disabled() && matches!(cmd.as_str(), "apply" | "calibrate" | "watch" | "verify") {
+    if auto_tune_disabled()
+        && (acknowledge || matches!(cmd.as_str(), "apply" | "calibrate" | "watch" | "verify"))
+    {
         eprintln!("nvdriver-tune: disabled via NVDRIVER_AUTO_TUNE=0");
-        if cmd == "verify" {
+        if cmd == "verify" || acknowledge {
             return ExitCode::FAILURE;
         }
         return ExitCode::SUCCESS;
@@ -280,9 +302,19 @@ fn main() -> ExitCode {
         Some(path) if path.to_str().is_none() => PathBuf::from(path),
         value => default_state_path_from(value.as_deref().and_then(|v| v.to_str()), mode),
     });
-    if hbm_only && mode != ClockMode::Sxm2Rail {
-        eprintln!("nvdriver-tune: --hbm-only requires Native PMGR");
+    if (hbm_only || acknowledge) && mode != ClockMode::Sxm2Rail {
+        eprintln!("nvdriver-tune: HBM trials and recovery require Native PMGR");
         return ExitCode::FAILURE;
+    }
+    if acknowledge {
+        let target = filter_gpu.as_deref().expect("validated recovery target");
+        return match trial::acknowledge_hbm(&mut LinuxBackend::new(dry_run), &state_path, target) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("nvdriver-tune: HBM recovery not acknowledged: {e}");
+                ExitCode::FAILURE
+            }
+        };
     }
     if cmd == "verify" && (filter_gpu.is_none() || force) {
         eprintln!("nvdriver-tune: verify requires --gpu BDF|ID and rejects --force");

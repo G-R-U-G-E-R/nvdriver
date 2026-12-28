@@ -328,11 +328,8 @@ impl TuneBackend for LinuxBackend {
             return true;
         }
         let hw = self.read_hwmon(&gpu.bdf);
-        let Some(temp_c) = hw.temp_c else {
-            return true;
-        };
         if !self.clock_mode().is_ok_and(|mode| {
-            temp_c < mode.temperature_limit(gpu.family)
+            mode.probe_temperature_ok(gpu.family, hw.temp_c)
                 && (!mode.is_rail(gpu.family) || rail_clocks(gpu, hw).is_some())
         }) {
             return true;
@@ -443,8 +440,7 @@ fn probe_busy_guard(
         return true;
     }
     let hw = read_hwmon_sample(sys_pci, &gpu.bdf);
-    hw.temp_c
-        .is_none_or(|t| t >= mode.temperature_limit(gpu.family))
+    !mode.probe_temperature_ok(gpu.family, hw.temp_c)
         || (mode.is_rail(gpu.family) && rail_clocks(gpu, hw).map(|p| p.0) != initial_hbm)
 }
 
@@ -659,11 +655,11 @@ impl ClockMode {
         }
     }
 
-    fn temperature_limit(self, family: GpuFamily) -> u32 {
+    fn probe_temperature_ok(self, family: GpuFamily, temp_c: Option<u32>) -> bool {
         if self.is_rail(family) {
-            70
+            matches!(temp_c, Some(1..70))
         } else {
-            MAX_PROBE_TEMP_C
+            temp_c.is_some_and(|t| t < MAX_PROBE_TEMP_C)
         }
     }
 }
@@ -894,6 +890,23 @@ pub fn reconcile_and_apply_filtered<B: TuneBackend>(
     let gpus = backend.discover_gpus();
     let (mode, overrides, pmu_volt) = policy(backend)?;
 
+    // Applying a profile may update its slot and UUID. Never rewrite the
+    // identity evidence needed for a later Rail HBM acknowledgement.
+    for p in store.profiles.values() {
+        if p.rail_hbm_nonce.is_some() && !mode.is_rail(p.family) {
+            return Err(io::Error::other(
+                "unfinished Rail HBM trial in Standard store",
+            ));
+        }
+        if mode.is_rail(p.family)
+            && p.testing_domain == ClockDomain::Hbm
+            && gpus.iter().any(|g| {
+                g.id == p.id && matches_gpu_filter(g, filter_gpu) && !p.matches_rail_gpu(g)
+            })
+        {
+            return Err(io::Error::other("unfinished HBM trial recipient changed"));
+        }
+    }
     let (mut dirty, interrupted) = recover_rail_state(backend, mode, store, &gpus, filter_gpu);
     report.reconciled_crashes = interrupted;
     for prof in store.profiles.values_mut() {
@@ -4755,6 +4768,25 @@ mod tests {
         b.maps.clear();
         reconcile_and_apply(&mut b, &mut store, None).unwrap();
         assert_eq!(b.maps["v100_p0_gpc_ndiv_map"].exact_value(bdf), Some(0));
+    }
+
+    #[test]
+    fn sxm2_recovery_preserves_original_card_identity() {
+        let mut b = MockBackend::with_v100("0000:01:00.0", 17, 82, 172);
+        let mut p = GpuProfile::new_for_gpu(&b.gpus[0]);
+        p.rail_hbm_nonce = Some(42);
+        p.testing_domain = ClockDomain::Hbm;
+        p.testing_ndiv = 78;
+        let mut store = ProfileStore::new();
+        store.profiles.insert(p.id.clone(), p);
+        let before = store.clone();
+        // A Standard owner cannot consume a Rail marker through its map.
+        assert!(reconcile_and_apply(&mut b, &mut store, None).is_err());
+        b.mode = ClockMode::Sxm2Rail;
+        b.gpus[0].bdf = "0000:02:00.0".into();
+        assert!(reconcile_and_apply(&mut b, &mut store, None).is_err());
+        assert_eq!(store, before);
+        assert!(b.write_counts.is_empty());
     }
 
     #[test]
