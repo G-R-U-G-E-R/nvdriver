@@ -89,7 +89,7 @@ class HbmFailedFanStartTests(unittest.TestCase):
         self.assertLess(runtime.index("let verified = sxm2::ready_for_clients(io);"),
                          runtime.index("hold(io, &mut |regs, _| tick(regs), verified,"))
         self.assertIn("&& io.registers.retained_gv100_hbm().is_none();", runtime)
-        self.assertIn("let precharged = goes_on && io.registers.device_id().is_ok_and(|id| runtime_hbm_precharge(io, id));", BRINGUP_RS.read_text(encoding="utf-8"))
+        self.assertIn("let precharged = goes_on && io.registers.device_id().is_ok_and(|id| runtime_hbm_precharge(io, id, true));", BRINGUP_RS.read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

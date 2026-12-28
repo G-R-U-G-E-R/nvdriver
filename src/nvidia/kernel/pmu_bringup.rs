@@ -5398,7 +5398,7 @@ fn runtime_init_tick_aux(
     live_volt_uv: Option<u32>,
     goes_on: bool,
 ) {
-    let precharged = goes_on && io.registers.device_id().is_ok_and(|id| runtime_hbm_precharge(io, id));
+    let precharged = goes_on && io.registers.device_id().is_ok_and(|id| runtime_hbm_precharge(io, id, true));
     // A fault during the first clock raise must be visible to the first tick.
     let history = init_hbm_ecc(field!(io, hbm_ecc));
     poll_and_publish_ecc(io.registers, history, true);
@@ -5671,7 +5671,7 @@ fn run_pmu_sequence(io: &mut PmuIo<'_, '_>, words: &[u32], variable_bytes: u8) -
 /// with success and the time reads back.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
-fn runtime_hbm_precharge(io: &mut PmuIo<'_, '_>, device_id: u16) -> bool {
+fn runtime_hbm_precharge(io: &mut PmuIo<'_, '_>, device_id: u16, allow_sequence: bool) -> bool {
     use nv_rs_core::gpu::hbm_precharge as rp;
     if !rp::stock_sets_precharge(device_id) {
         return true;
@@ -5679,6 +5679,10 @@ fn runtime_hbm_precharge(io: &mut PmuIo<'_, '_>, device_id: u16) -> bool {
     let config0 = io.registers.read32(rp::FBPA_CONFIG0).unwrap_or(u32::MAX);
     if !rp::needs_stock_precharge(config0) {
         return rp::precharge_confirmed(true, config0);
+    }
+    // SD-193: a retained SXM2 transaction can only verify existing timing.
+    if !allow_sequence {
+        return false;
     }
     let done = run_pmu_sequence(io, &rp::PRECHARGE_SEQUENCE, rp::PRECHARGE_VARIABLE_BYTES);
     let after = io.registers.read32(rp::FBPA_CONFIG0).unwrap_or(u32::MAX);

@@ -289,7 +289,10 @@ Existing entries keep their original numbers.
 - **Stock [A/O]:** `_nv050960rm` reads a 31-bit count and resets it with bit 31.
   The GV100 capture has an FB-only mask (`0x80`) at `0x10a544`. Stock stays
   within its qualified memory timings; this is not evidence of stock overclocking.
-- **nvdriver:** the caller retains one `Sxm2Boot` per GPU for the lifetime
+- **nvdriver:** before creating a session the caller must supply this GPU's
+  current `runtime_hbm_precharge` result (SD-193). A refusal blocks both
+  promotion and rollback for that start, regardless of PLL or ECC readings.
+  The caller retains one `Sxm2Boot` per GPU for the lifetime
   of the loaded driver. Its first valid survey takes the only promotion
   permit (one boot raise or one SD-271 sequence). Re-survey never renews it. Under RM admission with
   every runlist paused, `Sxm2IdleWindow` in `pmu_pmgr.rs` borrows slot 4 only
@@ -508,6 +511,9 @@ Existing entries keep their original numbers.
   reserves ten for every script (`_nv056273rm`). When the precharge time is not confirmed (the PMU answers with an
   error or not in time, or the time does not read back), nvdriver leaves the memory clock alone until the next start:
   `v100_hbm_ndiv` is ignored, an ECC error lowers nothing, and the teardown writes no clock. The kernel log says so.
+  An SXM2 successor with a retained checkpoint checks the existing timing before it can restore a clock. It does
+  not run the script over an unresolved transaction. If a board requiring RP 20 does not already report it,
+  the checkpoint stays pending and this start fails before any PLL or scheduler write.
 - **Why:** nothing else can start before the script is through, so there is no use for a callback. The start of a GV100
   has no display object. The PMU answers only after the script has ended, and its stop waits for the memory without a
   limit. An error in a script halts the PMU, and nothing on that path lets the traffic go on. So after a missing answer

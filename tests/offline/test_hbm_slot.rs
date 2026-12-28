@@ -129,7 +129,8 @@ fn cancelled_trial_owns_scheduler_until_a_verified_successor_clears_it() {
     assert_eq!(nv_rs_sxm2_trial(a, 1 << 16 | 6 << 8 | 70), 1);
     trial.retain_recovery(70);
     let mut regs = LockedGpuRegisters { gpu: MockGv100::new(65), pgraph: Ok(0), disabled: 7, refuse: true, attempts: 0 };
-    let mem = Sxm2Memory::survey(&mut regs, &Sxm2Boot::new()).unwrap();
+    let precharge = Sxm2Precharge::for_start(true).unwrap();
+    let mem = Sxm2Memory::survey(&mut regs, &Sxm2Boot::new(), &precharge).unwrap();
     let base = mem.factory().unwrap();
     assert!(sxm2_factory_guard(a, 0, base.0));
     assert!(or_hbm_sched_pause_mask(a, 5) && or_hbm_sched_pause_mask(a, 2));
@@ -139,7 +140,7 @@ fn cancelled_trial_owns_scheduler_until_a_verified_successor_clears_it() {
     let saved = mem.recovery(70, true).unwrap();
     reset_hbm_instability_slot(a);
     assert_eq!(next(b), 0);
-    let mut resumed = saved.resume(&mut regs).unwrap();
+    let mut resumed = saved.resume(&mut regs, &Sxm2Precharge::for_start(true).unwrap()).unwrap();
     assert!(resumed.verified() && !resumed.restore_due() && !resumed.cleanup_due());
     resumed.retry_cleanup(&mut regs).unwrap();
     regs.refuse = false;

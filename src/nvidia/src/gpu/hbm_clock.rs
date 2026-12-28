@@ -1625,6 +1625,18 @@ impl Sxm2Boot {
     }
 }
 
+/// Stock divergence SD-193: one runtime start's precharge decision. This
+/// is not part of the retained boot permit. A new owner must check again.
+pub struct Sxm2Precharge(());
+
+impl Sxm2Precharge {
+    /// Pass the current GPU's runtime_hbm_precharge result. Never infer
+    /// permission from a PLL survey or retry a refusal during this start.
+    pub fn for_start(confirmed: bool) -> Option<Self> {
+        confirmed.then_some(Self(()))
+    }
+}
+
 /// SD-134/SD-271: a single boot permit buys either a manual raise or one
 /// strictly ascending trial sequence. No renewal after failure or return.
 pub struct Sxm2Memory {
@@ -1668,7 +1680,11 @@ impl Sxm2Recovery {
 
     /// Require a fresh, complete survey before inheriting the obligation.
     /// A mixed or unlocked PLL is not permission for a blind write.
-    pub fn resume(self, io: &mut impl RegisterIo) -> Option<Sxm2Memory> {
+    pub fn resume(
+        self,
+        io: &mut impl RegisterIo,
+        _precharge: &Sxm2Precharge,
+    ) -> Option<Sxm2Memory> {
         let (mut session, _) = HbmSession::begin(io, 0, |_| {});
         let observed = session.baseline?;
         if session.write_inhibited()
@@ -1703,7 +1719,13 @@ impl Sxm2Memory {
         })
     }
 
-    pub fn survey(io: &mut impl RegisterIo, boot: &Sxm2Boot) -> Option<Self> {
+    /// A session authorizes both promotion and factory return. Discard it
+    /// at owner exit; neither operation is allowed without SD-193 admission.
+    pub fn survey(
+        io: &mut impl RegisterIo,
+        boot: &Sxm2Boot,
+        _precharge: &Sxm2Precharge,
+    ) -> Option<Self> {
         let (session, _) = HbmSession::begin(io, 0, |_| {});
         if session.write_inhibited()
             || session.enabled_fbpa_mask != Some(u16::MAX)
@@ -3751,6 +3773,23 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn sxm2_unconfirmed_precharge_grants_no_session_or_boot_permit() {
+        let mut gpu = MockGv100::new(65);
+        let boot = Sxm2Boot::new();
+        for (answered, word) in [(false, 0x1440_f72d), (true, 0x0e40_f72d), (true, u32::MAX)] {
+            let confirmed = crate::gpu::hbm_precharge::precharge_confirmed(answered, word);
+            let session = Sxm2Precharge::for_start(confirmed)
+                .and_then(|rp| Sxm2Memory::survey(&mut gpu, &boot, &rp));
+            assert!(session.is_none() && !boot.spent());
+            assert_eq!((gpu.writes, gpu.resets), (0, 0));
+        }
+    }
+
+    fn precharged() -> Sxm2Precharge {
+        Sxm2Precharge::for_start(true).unwrap()
+    }
+
+    #[test]
     fn sxm2_setup_and_release_failures_do_not_strand_rollback() {
         for fault in [
             (0x10_a544, 0x80),
@@ -3760,7 +3799,7 @@ pub(crate) mod tests {
         ] {
             let mut gpu = MockGv100::new(65);
             let boot = Sxm2Boot::new();
-            let mut mem = Sxm2Memory::survey(&mut gpu, &boot).unwrap();
+            let mut mem = Sxm2Memory::survey(&mut gpu, &boot, &precharged()).unwrap();
             let base = mem.factory().unwrap();
             let high = base.with_ndiv(74);
             mem.change(&mut gpu, high, |_, _| true, |_| {}).unwrap();
@@ -3776,7 +3815,7 @@ pub(crate) mod tests {
             }
             assert_eq!((gpu.mask4, gpu.ctrl4, gpu.writes), (0, 0, 2));
             assert!(!mem.cleanup_due() && !mem.restore_due() && mem.verified());
-            let mut fresh = Sxm2Memory::survey(&mut gpu, &boot).unwrap();
+            let mut fresh = Sxm2Memory::survey(&mut gpu, &boot, &precharged()).unwrap();
             assert!(fresh.change(&mut gpu, high, |_, _| true, |_| {}).is_none());
             assert_eq!(gpu.writes, 2);
         }
@@ -3785,7 +3824,7 @@ pub(crate) mod tests {
     #[test]
     fn sxm2_release_does_not_take_a_changed_slot() {
         let mut gpu = MockGv100::new(65);
-        let mut mem = Sxm2Memory::survey(&mut gpu, &Sxm2Boot::new()).unwrap();
+        let mut mem = Sxm2Memory::survey(&mut gpu, &Sxm2Boot::new(), &precharged()).unwrap();
         let base = mem.factory().unwrap();
         gpu.fail_after = Some((0x10_a54c, 0));
         mem.change(&mut gpu, base.with_ndiv(74), |_, _| true, |_| {})
@@ -3803,7 +3842,7 @@ pub(crate) mod tests {
     fn sxm2_successor_resumes_only_the_saved_return_or_cleanup() {
         for restored in [false, true] {
             let mut gpu = MockGv100::new(65);
-            let mut mem = Sxm2Memory::survey(&mut gpu, &Sxm2Boot::new()).unwrap();
+            let mut mem = Sxm2Memory::survey(&mut gpu, &Sxm2Boot::new(), &precharged()).unwrap();
             let base = mem.factory().unwrap();
             let high = base.with_ndiv(74);
             mem.change(&mut gpu, high, |_, _| true, |_| {}).unwrap();
@@ -3815,9 +3854,9 @@ pub(crate) mod tests {
             let saved = mem.recovery(74, false).unwrap();
             let first = gpu.coeff[0];
             gpu.coeff[0] = base.with_ndiv(78).0;
-            assert!(saved.resume(&mut gpu).is_none());
+            assert!(saved.resume(&mut gpu, &precharged()).is_none());
             gpu.coeff[0] = first;
-            let mut next = saved.resume(&mut gpu).unwrap();
+            let mut next = saved.resume(&mut gpu, &precharged()).unwrap();
             assert!(next.cleanup_due());
             assert_eq!(next.restore_due(), !restored);
             next.retry_cleanup(&mut gpu).unwrap();
@@ -3873,12 +3912,12 @@ pub(crate) mod tests {
             gpu.reference = start;
             gpu.reference_step = delta;
             let boot = Sxm2Boot::new();
-            let mut mem = Sxm2Memory::survey(&mut gpu, &boot).unwrap();
+            let mut mem = Sxm2Memory::survey(&mut gpu, &boot, &precharged()).unwrap();
             let high = mem.factory().unwrap().with_ndiv(74);
             assert!(mem.change(&mut gpu, high, |_, _| true, |_| {}).is_none());
             assert_eq!((gpu.mask4, gpu.ctrl4, gpu.writes), (0, 0, 0));
             gpu.reference_step = 100_000;
-            let mut again = Sxm2Memory::survey(&mut gpu, &boot).unwrap();
+            let mut again = Sxm2Memory::survey(&mut gpu, &boot, &precharged()).unwrap();
             assert!(again.change(&mut gpu, high, |_, _| true, |_| {}).is_none());
             assert_eq!(gpu.writes, 0);
         }
@@ -3891,7 +3930,7 @@ pub(crate) mod tests {
             gpu.mask4 = mask;
             gpu.raw_gr = gr;
             gpu.fb_after_start = fb;
-            let mut mem = Sxm2Memory::survey(&mut gpu, &Sxm2Boot::new()).unwrap();
+            let mut mem = Sxm2Memory::survey(&mut gpu, &Sxm2Boot::new(), &precharged()).unwrap();
             let high = mem.factory().unwrap().with_ndiv(74);
             assert!(mem.change(&mut gpu, high, |_, _| true, |_| {}).is_none());
             assert_eq!(mem.busy_mask(), reason);
@@ -3904,7 +3943,7 @@ pub(crate) mod tests {
     fn sxm2_hbm_busy_before_raise_distinguishes_traffic_from_loss_of_contact() {
         for raw in [1, 0xbad0_0000, u32::MAX] {
             let mut gpu = MockGv100::new(65);
-            let mut mem = Sxm2Memory::survey(&mut gpu, &Sxm2Boot::new()).unwrap();
+            let mut mem = Sxm2Memory::survey(&mut gpu, &Sxm2Boot::new(), &precharged()).unwrap();
             let high = mem.factory().unwrap().with_ndiv(74);
             gpu.fb_after_start = raw;
             assert!(mem.change(&mut gpu, high, |_, _| true, |_| {}).is_none());
@@ -3922,7 +3961,7 @@ pub(crate) mod tests {
         let bios = sxm2_profile_rom();
         let clk = ClkTables::parse(&bios, 0, u32::MAX, 0).unwrap();
         let mut gpu = MockGv100::new(65);
-        let mut mem = Sxm2Memory::survey(&mut gpu, &Sxm2Boot::new()).unwrap();
+        let mut mem = Sxm2Memory::survey(&mut gpu, &Sxm2Boot::new(), &precharged()).unwrap();
         let base = mem.factory().unwrap();
         let layout = clk.sxm2_hbm_layout(base, 82).unwrap().for_tuning().unwrap();
         mem.begin_trials(layout).unwrap();
@@ -3943,10 +3982,10 @@ pub(crate) mod tests {
         for n in [65, 70, 74, 78, 82] {
             let mut observed = MockGv100::new(n);
             if n > 74 {
-                assert!(saved.resume(&mut observed).is_none());
+                assert!(saved.resume(&mut observed, &precharged()).is_none());
                 continue;
             }
-            let mut next = saved.resume(&mut observed).unwrap();
+            let mut next = saved.resume(&mut observed, &precharged()).unwrap();
             assert_eq!(next.restore_due(), n != 65);
             assert!(next.begin_trials(layout).is_none());
             if next.restore_due() {
@@ -3958,7 +3997,7 @@ pub(crate) mod tests {
         }
         let mut mixed = MockGv100::new(70);
         mixed.coeff[15] = target.0;
-        assert!(saved.resume(&mut mixed).is_none());
+        assert!(saved.resume(&mut mixed, &precharged()).is_none());
     }
 
     #[test]
@@ -3968,7 +4007,7 @@ pub(crate) mod tests {
         let clk = ClkTables::parse(&bios, 0, u32::MAX, 0).unwrap();
         for fail in [false, true] {
             let mut gpu = MockGv100::new(65);
-            let mut mem = Sxm2Memory::survey(&mut gpu, &Sxm2Boot::new()).unwrap();
+            let mut mem = Sxm2Memory::survey(&mut gpu, &Sxm2Boot::new(), &precharged()).unwrap();
             let base = mem.factory().unwrap();
             let layout = clk.sxm2_hbm_layout(base, 74).unwrap().for_tuning().unwrap();
             mem.begin_trials(layout).unwrap();
@@ -3997,7 +4036,7 @@ pub(crate) mod tests {
     #[test]
     fn sxm2_hbm_busy_rollback_stays_pending_and_cannot_promote_twice() {
         let mut gpu = MockGv100::new(65);
-        let mut mem = Sxm2Memory::survey(&mut gpu, &Sxm2Boot::new()).unwrap();
+        let mut mem = Sxm2Memory::survey(&mut gpu, &Sxm2Boot::new(), &precharged()).unwrap();
         let base = mem.factory().unwrap();
         let high = base.with_ndiv(82);
         gpu.raw_combined = 2085; // BAR0 survey while FB-only is idle
