@@ -292,8 +292,11 @@ Existing entries keep their original numbers.
 - **nvdriver:** before creating a session the caller must supply this GPU's
   current `runtime_hbm_precharge` result (SD-193). A refusal blocks both
   promotion and rollback for that start, regardless of PLL or ECC readings.
-  The caller retains one `Sxm2Boot` per GPU for the lifetime
-  of the loaded driver. Its first valid survey takes the only promotion
+  The caller retains one `Sxm2Boot` and mailbox per verified silicon UUID
+  for the lifetime of the loaded driver. A clean removal releases the PCI
+  binding, not the history. An unfinished recovery blocks reuse of the address.
+  The 32-entry history never evicts a die; exhaustion refuses a new identity.
+  Its first valid survey takes the only promotion
   permit (one boot raise or one SD-271 sequence). Re-survey never renews it. Under RM admission with
   every runlist paused, `Sxm2IdleWindow` in `pmu_pmgr.rs` borrows slot 4 only
   if clear. Each write guard requires 100 new reference cycles, intact masks and

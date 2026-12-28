@@ -117,10 +117,45 @@ fn a_pgraph_fault_is_not_a_busy_timeout() {
 }
 
 #[test]
+fn permit_and_mailbox_follow_the_die_but_not_its_old_pci_slot() {
+    use nv_rs_core::gpu::gv100_sxm2::trial::Lease;
+    let (a, b) = (2000, 2001);
+    let first = [1; 16];
+    let mut second = first;
+    second[15] = 2;
+    assert!(reserve_hbm_instability_slot(a) && reserve_hbm_instability_slot(b));
+    assert!(sxm2_boot(a, &[0; 16]).is_none());
+    let boot = sxm2_boot(a, &first).unwrap();
+    let rp = Sxm2Precharge::for_start(true).unwrap();
+    Sxm2Memory::survey(&mut MockGv100::new(65), boot, &rp).unwrap();
+    let lease = Lease::open(trial_slot(a).unwrap(), 1 << 16).unwrap();
+    let next = (1 << 16) | (2 << 8) | 65;
+    assert_eq!(nv_rs_sxm2_trial(a, next), 1);
+    reset_hbm_instability_slot(a);
+    assert!(sxm2_boot(a, &second).is_none());
+    assert!(sxm2_boot(b, &first).is_none());
+    lease.close();
+    reset_hbm_instability_slot(a);
+    assert!(!has_hbm_instability_slot(a));
+    assert!(trial_slot(a).is_none());
+    assert!(reserve_hbm_instability_slot(a));
+    assert!(!sxm2_boot(a, &second).unwrap().spent());
+    let replacement = Lease::open(trial_slot(a).unwrap(), 2 << 16).unwrap();
+    assert_eq!(nv_rs_sxm2_trial(a, next), 0);
+    assert!(sxm2_boot(b, &first).unwrap().spent());
+    assert!(Lease::open(trial_slot(b).unwrap(), 3 << 16).is_none());
+    replacement.close();
+    reset_hbm_instability_slot(a);
+    reset_hbm_instability_slot(b);
+}
+
+#[test]
 fn cancelled_trial_owns_scheduler_until_a_verified_successor_clears_it() {
     use nv_rs_core::gpu::gv100_sxm2::trial::Lease;
     let (a, b) = (1000, 1001);
     assert!(reserve_hbm_instability_slot(a) && reserve_hbm_instability_slot(b));
+    sxm2_boot(a, &[3; 16]).unwrap();
+    sxm2_boot(b, &[4; 16]).unwrap();
     let mut trial = Lease::open(trial_slot(a).unwrap(), 1 << 16).unwrap();
     let peer = Lease::open(trial_slot(b).unwrap(), 2 << 16).unwrap();
     let next = |gpu| nv_rs_sxm2_trial(gpu, (nv_rs_sxm2_trial(gpu, 0) & !0xff00) | 2 << 8);

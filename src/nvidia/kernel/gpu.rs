@@ -1638,7 +1638,7 @@ impl LockedGpuRegisters {
     #[cfg(not(nv_rs_edu_guest))]
     pub(crate) fn sxm2_recovery<T>(
         &mut self,
-        f: impl FnOnce(&mut Option<(u32, nv_rs_core::gpu::hbm_clock::Sxm2Recovery)>) -> T,
+        f: impl FnOnce(&[u8; 16], &mut Option<(u32, nv_rs_core::gpu::hbm_clock::Sxm2Recovery)>) -> T,
     ) -> Option<T> {
         // SAFETY: this operation guard pins the GPU and its immutable generation.
         let generation = unsafe { (*self.registers.gpu.raw.as_ptr()).gv100_owner_gen };
@@ -2910,7 +2910,7 @@ fn retire_waiting_gv100_recovery_after_verified_reset(
 #[cfg(not(nv_rs_edu_guest))]
 fn with_sxm2_recovery<T>(
     generation: u64,
-    f: impl FnOnce(&mut Option<(u32, nv_rs_core::gpu::hbm_clock::Sxm2Recovery)>) -> T,
+    f: impl FnOnce(&[u8; 16], &mut Option<(u32, nv_rs_core::gpu::hbm_clock::Sxm2Recovery)>) -> T,
 ) -> Option<T> {
     let _guard = Gv100RetentionGuard::lock();
     // SAFETY: the retention guard serializes table access; callbacks only
@@ -2919,7 +2919,7 @@ fn with_sxm2_recovery<T>(
     let slot = slots.iter_mut().find(|s| {
         s.occupied && s.reserved && s.module_pinned && s.owner_gen == generation
     })?;
-    Some(f(&mut slot.sxm2))
+    Some(f(&slot.silicon_uuid, &mut slot.sxm2))
 }
 
 fn is_gv100_slot_owned_by(owner_gen: u64) -> bool {
