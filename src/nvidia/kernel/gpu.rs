@@ -1638,7 +1638,7 @@ impl LockedGpuRegisters {
     #[cfg(not(nv_rs_edu_guest))]
     pub(crate) fn sxm2_recovery<T>(
         &mut self,
-        f: impl FnOnce(&[u8; 16], &mut Option<(u32, nv_rs_core::gpu::hbm_clock::Sxm2Recovery)>) -> T,
+        f: impl FnOnce(&[u8; 16], &mut Option<Sxm2Checkpoint>) -> T,
     ) -> Option<T> {
         // SAFETY: this operation guard pins the GPU and its immutable generation.
         let generation = unsafe { (*self.registers.gpu.raw.as_ptr()).gv100_owner_gen };
@@ -1684,6 +1684,11 @@ impl LockedGpuRegisters {
                     (*gpu).boot.boot0,
                     (*gpu).gv100_owner_gen,
                 );
+                return;
+            }
+            // This probe may already have claimed the previous owner's slot
+            // before pre-Devinit verified the reset. Retire only our generation.
+            if self.sxm2_recovery(retire_sxm2_checkpoint) != Some(true) {
                 return;
             }
             (*gpu).retained_gv100_p0.set(None);
@@ -2654,6 +2659,27 @@ fn clear_retained_gp100_baseline(id: PciIdentity) {
     }
 }
 
+/// Keep the RM guard retirement with the checkpoint it protects. The
+/// generic PCI owner is also built in fixtures without an RM node.
+#[derive(Clone, Copy)]
+pub(crate) struct Sxm2Checkpoint {
+    pub gpu: u32,
+    pub saved: nv_rs_core::gpu::hbm_clock::Sxm2Recovery,
+    pub retire: fn(u32, &[u8; 16], u32) -> bool,
+}
+
+/// Only after a verified cold reset, under Gv100RetentionGuard. The hook
+/// takes only the HBM slot lock and never performs register or device I/O.
+fn retire_sxm2_checkpoint(uuid: &[u8; 16], checkpoint: &mut Option<Sxm2Checkpoint>) -> bool {
+    if let Some(record) = checkpoint {
+        if !(record.retire)(record.gpu, uuid, record.saved.factory().0) {
+            return false;
+        }
+        *checkpoint = None;
+    }
+    true
+}
+
 #[derive(Clone, Copy)]
 struct RetainedGv100Slot {
     occupied: bool,
@@ -2665,7 +2691,7 @@ struct RetainedGv100Slot {
     p0_baseline: Option<nv_rs_core::gpu::gv100_p0_boost::SavedP0State>,
     pmu_volt: Option<PendingPmuVoltRestore>,
     idle_pcie_gen: Option<nv_rs_core::gpu::pcie_bif::PcieSpeed>,
-    sxm2: Option<(u32, nv_rs_core::gpu::hbm_clock::Sxm2Recovery)>,
+    sxm2: Option<Sxm2Checkpoint>,
 }
 
 const EMPTY_RETAINED_GV100: RetainedGv100Slot = RetainedGv100Slot {
@@ -2878,7 +2904,12 @@ fn retire_waiting_gv100_recovery_after_verified_reset_with_hooks(
         let mut outcome = (false, false);
         for slot in slots.iter_mut() {
             if slot.occupied && !slot.reserved && slot.silicon_uuid == uuid && slot.boot0 == boot0 {
-                if slot.owner_gen <= owner_gen {
+                // A latched reset from probe cannot supersede a later HBM
+                // handoff from that very same binding. Never orphan its guards.
+                if slot.owner_gen <= owner_gen
+                    && (slot.sxm2.is_none() || (slot.module_pinned && slot.owner_gen < owner_gen))
+                    && retire_sxm2_checkpoint(&uuid, &mut slot.sxm2)
+                {
                     let was_pinned = slot.module_pinned;
                     *slot = EMPTY_RETAINED_GV100;
                     outcome = (true, was_pinned);
@@ -2910,7 +2941,7 @@ fn retire_waiting_gv100_recovery_after_verified_reset(
 #[cfg(not(nv_rs_edu_guest))]
 fn with_sxm2_recovery<T>(
     generation: u64,
-    f: impl FnOnce(&[u8; 16], &mut Option<(u32, nv_rs_core::gpu::hbm_clock::Sxm2Recovery)>) -> T,
+    f: impl FnOnce(&[u8; 16], &mut Option<Sxm2Checkpoint>) -> T,
 ) -> Option<T> {
     let _guard = Gv100RetentionGuard::lock();
     // SAFETY: the retention guard serializes table access; callbacks only

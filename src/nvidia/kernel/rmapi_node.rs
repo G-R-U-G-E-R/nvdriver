@@ -10347,6 +10347,12 @@ struct Sxm2Die {
     trials: nv_rs_core::gpu::gv100_sxm2::trial::Mailbox,
 }
 
+impl Sxm2Die {
+    fn matches_die(&self, lo: u64, hi: u64) -> bool {
+        self.uuid[0].load(Ordering::Relaxed) == lo && self.uuid[1].load(Ordering::Relaxed) == hi
+    }
+}
+
 static SXM2_DIES: [Sxm2Die; 32] = [const { Sxm2Die {
     uuid: [const { core::sync::atomic::AtomicU64::new(0) }; 2],
     key: AtomicU32::new(0),
@@ -10382,13 +10388,15 @@ fn hbm_instability_key(gpu_id: u32) -> Option<u32> {
     gpu_id.checked_add(1)
 }
 
+fn hbm_slot_locked(_guard: &HbmSlotGuard, key: u32) -> Option<&'static HbmInstabilitySlot> {
+    HBM_INSTABILITY_EPOCHS.iter().find(|s| s.key.load(Ordering::Acquire) == key)
+}
+
 fn hbm_instability_slot(gpu_id: u32, allocate: bool) -> Option<&'static HbmInstabilitySlot> {
     let key = hbm_instability_key(gpu_id)?;
-    let _guard = lock_hbm_slots();
-    for slot in &HBM_INSTABILITY_EPOCHS {
-        if slot.key.load(Ordering::Acquire) == key {
-            return Some(slot);
-        }
+    let guard = lock_hbm_slots();
+    if let Some(slot) = hbm_slot_locked(&guard, key) {
+        return Some(slot);
     }
     if !allocate {
         return None;
@@ -10402,41 +10410,34 @@ fn hbm_instability_slot(gpu_id: u32, allocate: bool) -> Option<&'static HbmInsta
     None
 }
 
-fn reset_hbm_instability_slot(gpu_id: u32) {
-    let Some(key) = hbm_instability_key(gpu_id) else {
-        return;
-    };
-    let guard = lock_hbm_slots();
-    for slot in &HBM_INSTABILITY_EPOCHS {
-        if slot.key.load(Ordering::Acquire) == key {
-            // Preserve the slot whenever teardown left the HBM clock unverified or
-            // PFIFO scheduler bits unrestored: without a verified restore or hardware
-            // reset between removal and re-probe, the next probe must inherit these
-            // guards and resurvey/restore before permitting workloads or reclocking.
-            let die = sxm2_die_by_key(&guard, key);
-            if slot.clock_unknown.load(Ordering::Acquire)
-                || slot.sxm2_factory.load(Ordering::Acquire) != 0
-                || die.is_some_and(|d| d.trials.status() != 0)
-                || slot.sched_pause_mask.load(Ordering::Acquire) != 0
-                || slot.sched_guard_mask.load(Ordering::Acquire) != 0
-                || slot.sched_fault_mask.load(Ordering::Acquire) != 0
-            {
-                slot.epoch.store(0, Ordering::Relaxed);
-                slot.reason_mask.store(0, Ordering::Relaxed);
-                return;
-            }
-            if let Some(die) = die {
-                die.key.store(0, Ordering::Relaxed);
-            }
-            slot.epoch.store(0, Ordering::Relaxed);
-            slot.reason_mask.store(0, Ordering::Relaxed);
-            slot.sched_pause_mask.store(0, Ordering::Relaxed);
-            slot.sched_guard_mask.store(0, Ordering::Relaxed);
-            slot.clock_unknown.store(false, Ordering::Relaxed);
-            slot.key.store(0, Ordering::Release);
-            return;
-        }
+fn release_hbm_slot_locked(_guard: &HbmSlotGuard, slot: &HbmInstabilitySlot, die: Option<&Sxm2Die>) {
+    if let Some(die) = die {
+        die.key.store(0, Ordering::Relaxed);
     }
+    slot.sched_pause_mask.store(0, Ordering::Release);
+    slot.sched_guard_mask.store(0, Ordering::Release);
+    slot.clock_unknown.store(false, Ordering::Release);
+    slot.key.store(0, Ordering::Release);
+}
+
+fn reset_hbm_instability_slot(gpu_id: u32) {
+    let Some(key) = hbm_instability_key(gpu_id) else { return };
+    let guard = lock_hbm_slots();
+    let Some(slot) = hbm_slot_locked(&guard, key) else { return };
+    let die = sxm2_die_by_key(&guard, key);
+    slot.epoch.store(0, Ordering::Relaxed);
+    slot.reason_mask.store(0, Ordering::Relaxed);
+    // Ordinary removal must preserve unfinished restoration and fault holds.
+    if slot.clock_unknown.load(Ordering::Acquire)
+        || slot.sxm2_factory.load(Ordering::Acquire) != 0
+        || die.is_some_and(|d| d.trials.status() != 0)
+        || slot.sched_pause_mask.load(Ordering::Acquire) != 0
+        || slot.sched_guard_mask.load(Ordering::Acquire) != 0
+        || slot.sched_fault_mask.load(Ordering::Acquire) != 0
+    {
+        return;
+    }
+    release_hbm_slot_locked(&guard, slot, die);
 }
 
 /// Holds per-GPU back-off and restore state before a startup override or PFIFO pause.
@@ -10454,16 +10455,13 @@ pub(crate) fn sxm2_boot(gpu_id: u32, uuid: &[u8; 16]) -> Option<&'static nv_rs_c
     let key = hbm_instability_key(gpu_id)?;
     let (lo, hi) = (idx::u64(uuid, 0), idx::u64(uuid, 8));
     let guard = lock_hbm_slots();
-    if lo | hi == 0 || !HBM_INSTABILITY_EPOCHS.iter().any(|s| s.key.load(Ordering::Acquire) == key) {
+    if lo | hi == 0 || hbm_slot_locked(&guard, key).is_none() {
         return None;
     }
-    let matches = |die: &Sxm2Die| {
-        die.uuid[0].load(Ordering::Relaxed) == lo && die.uuid[1].load(Ordering::Relaxed) == hi
-    };
     if let Some(die) = sxm2_die_by_key(&guard, key) {
-        return matches(die).then_some(&die.boot);
+        return die.matches_die(lo, hi).then_some(&die.boot);
     }
-    let die = if let Some(die) = SXM2_DIES.iter().find(|d| matches(d)) {
+    let die = if let Some(die) = SXM2_DIES.iter().find(|d| d.matches_die(lo, hi)) {
         if die.key.load(Ordering::Relaxed) != 0 { return None; }
         die
     } else {
@@ -10474,6 +10472,28 @@ pub(crate) fn sxm2_boot(gpu_id: u32, uuid: &[u8; 16]) -> Option<&'static nv_rs_c
     };
     die.key.store(key, Ordering::Relaxed);
     Some(&die.boot)
+}
+
+/// SD-271: the PCI retention owner verified a cold reset of this exact die.
+/// Forget only its pre-reset HBM obligations, never another owner's fault
+/// hold, the spent permit, or a cancelled trial awaiting the new boot PERF.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn retire_sxm2_guards(gpu: u32, uuid: &[u8; 16], factory: u32) -> bool {
+    use nv_rs_core::le::idx;
+    let Some(key) = hbm_instability_key(gpu) else { return false };
+    let guard = lock_hbm_slots();
+    let Some(die) = sxm2_die_by_key(&guard, key) else { return false };
+    let Some(slot) = hbm_slot_locked(&guard, key) else { return false };
+    if !die.matches_die(idx::u64(uuid, 0), idx::u64(uuid, 8)) || !die.boot.spent()
+        || factory == 0 || slot.sched_fault_mask.load(Ordering::Acquire) != 0
+        || slot.sxm2_factory.compare_exchange(factory, 0, Ordering::AcqRel, Ordering::Acquire).is_err()
+    {
+        return false;
+    }
+    slot.epoch.store(0, Ordering::Relaxed);
+    slot.reason_mask.store(0, Ordering::Relaxed);
+    release_hbm_slot_locked(&guard, slot, Some(die));
+    true
 }
 
 pub(crate) fn trial_slot(gpu: u32) -> Option<&'static nv_rs_core::gpu::gv100_sxm2::trial::Mailbox> {
