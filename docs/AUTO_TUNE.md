@@ -99,8 +99,11 @@ stop tuning. Drivers without these switches retain the standard policy.
   absence. If the card returns, include it in recovery before narrowing
   the scope again. An unfinished HBM trial still blocks HBM calibration.
   The GPC map uses PCI addresses. The tuner checks the recipient's identity
-  before and after delivery. If it changes, the write may have reached the
-  old slot; inspect both cards and the map before resuming recovery.
+  around each calibration write and probe. A detected swap stops the ladder
+  and queues P0 for the original card without certifying the replacement.
+  The checks are not atomic with hotplug. An accepted write (including zero)
+  can remain at the old slot. Inspect both cards and the effective map before
+  recovery. Do not remove an entry blindly: doing so can enable auto boost.
   SM records already readable at a successful or uncertain map write
   also require boot P0: they cannot prove the new rung failed.
 - **Rollback:** Retain the Rail-aware executable and original state file.
