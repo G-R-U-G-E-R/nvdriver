@@ -328,11 +328,8 @@ impl TuneBackend for LinuxBackend {
             return true;
         }
         let hw = self.read_hwmon(&gpu.bdf);
-        let Some(temp_c) = hw.temp_c else {
-            return true;
-        };
         if !self.clock_mode().is_ok_and(|mode| {
-            temp_c < mode.temperature_limit(gpu.family)
+            mode.probe_temperature_ok(gpu.family, hw.temp_c)
                 && (!mode.is_rail(gpu.family) || rail_clocks(gpu, hw).is_some())
         }) {
             return true;
@@ -443,8 +440,7 @@ fn probe_busy_guard(
         return true;
     }
     let hw = read_hwmon_sample(sys_pci, &gpu.bdf);
-    hw.temp_c
-        .is_none_or(|t| t >= mode.temperature_limit(gpu.family))
+    !mode.probe_temperature_ok(gpu.family, hw.temp_c)
         || (mode.is_rail(gpu.family) && rail_clocks(gpu, hw).map(|p| p.0) != initial_hbm)
 }
 
@@ -659,11 +655,11 @@ impl ClockMode {
         }
     }
 
-    fn temperature_limit(self, family: GpuFamily) -> u32 {
+    fn probe_temperature_ok(self, family: GpuFamily, temp_c: Option<u32>) -> bool {
         if self.is_rail(family) {
-            70
+            matches!(temp_c, Some(1..70))
         } else {
-            MAX_PROBE_TEMP_C
+            temp_c.is_some_and(|t| t < MAX_PROBE_TEMP_C)
         }
     }
 }
@@ -757,6 +753,23 @@ fn save_if_enabled(store: &ProfileStore, state_path: Option<&Path>) -> io::Resul
         store.save_atomic(p)?;
     }
     Ok(())
+}
+
+/// A failed delivery and a failed save require different operator actions.
+/// Keep the delivery error (including its kind) even if both failed.
+fn save_after_delivery<T>(
+    store: &ProfileStore,
+    path: Option<&Path>,
+    delivery: io::Result<T>,
+) -> io::Result<T> {
+    match (delivery, save_if_enabled(store, path)) {
+        (Err(err), Err(save)) => Err(io::Error::new(
+            err.kind(),
+            format!("{err}; additionally failed to save partial sysfs acknowledgment: {save}"),
+        )),
+        (result, Ok(())) => result,
+        (Ok(_), Err(save)) => Err(save),
+    }
 }
 
 fn save_if_enabled_classified(
@@ -877,6 +890,23 @@ pub fn reconcile_and_apply_filtered<B: TuneBackend>(
     let gpus = backend.discover_gpus();
     let (mode, overrides, pmu_volt) = policy(backend)?;
 
+    // Applying a profile may update its slot and UUID. Never rewrite the
+    // identity evidence needed for a later Rail HBM acknowledgement.
+    for p in store.profiles.values() {
+        if p.rail_hbm_nonce.is_some() && !mode.is_rail(p.family) {
+            return Err(io::Error::other(
+                "unfinished Rail HBM trial in Standard store",
+            ));
+        }
+        if mode.is_rail(p.family)
+            && p.testing_domain == ClockDomain::Hbm
+            && gpus.iter().any(|g| {
+                g.id == p.id && matches_gpu_filter(g, filter_gpu) && !p.matches_rail_gpu(g)
+            })
+        {
+            return Err(io::Error::other("unfinished HBM trial recipient changed"));
+        }
+    }
     let (mut dirty, interrupted) = recover_rail_state(backend, mode, store, &gpus, filter_gpu);
     report.reconciled_crashes = interrupted;
     for prof in store.profiles.values_mut() {
@@ -1850,17 +1880,7 @@ fn apply_profiles_to_sysfs_inner<B: TuneBackend>(
         // Persist any partial progress (e.g. HBM succeeded before GPC failed) before returning
         // the write error so retry does not re-issue already-acknowledged map requests; if that
         // save also fails, report both errors.
-        if store_dirty {
-            if let Err(save_err) = save_if_enabled(store, state_path) {
-                return Err(io::Error::new(
-                    err.kind(),
-                    format!(
-                        "{err}; additionally failed to save partial sysfs acknowledgment: {save_err}"
-                    ),
-                ));
-            }
-        }
-        return Err(err);
+        return save_after_delivery(store, state_path.filter(|_| store_dirty), Err(err));
     }
 
     Ok((applied, store_dirty))
@@ -2208,8 +2228,7 @@ impl ProbeTarget<'_> {
                 }
                 revoke_rail_gpc(p, RailRevocation::RecipientChanged);
                 p.rail_watch_open = true;
-                save_if_enabled(store, self.path)?;
-                Err(lost.io_error)
+                save_after_delivery(store, self.path, Err(lost.io_error))
             }
         }
     }
@@ -2250,10 +2269,15 @@ impl ProbeTarget<'_> {
                 p.status = non_probing_status(prev_status);
                 p.updated_epoch = now_epoch();
             }
-            save_if_enabled(store, self.path)?;
-            result.map_err(|e| e.io_error)?;
-        }
-        if standalone {
+            if standalone && result.is_ok() {
+                // Keep the on-disk fence until the restore and its last drain.
+                flush_kmsg_before_probe(backend, store, self.path, self.filter)?;
+                if let Some(p) = store.profiles.get_mut(&self.gpu.id) {
+                    p.rail_watch_open = false;
+                }
+            }
+            save_after_delivery(store, self.path, result.map_err(|e| e.io_error))?;
+        } else {
             flush_kmsg_before_probe(backend, store, self.path, self.filter)?;
         }
         Ok(())
@@ -2427,6 +2451,10 @@ fn probe_domain_ladder<B: TuneBackend>(
 
         // Persist crash breadcrumb BEFORE applying the candidate clock rung.
         if let Some(prof) = store.profiles.get_mut(&gpu.id) {
+            if recipient.rail && !backend.watch_owns_faults() {
+                // The new breadcrumb takes over the between-rung fence.
+                prof.rail_watch_open = false;
+            }
             prof.status = ProfileStatus::Probing;
             prof.testing_domain = domain;
             prof.testing_ndiv = ndiv;
@@ -2452,7 +2480,7 @@ fn probe_domain_ladder<B: TuneBackend>(
                     }
                     prof.updated_epoch = now_epoch();
                 }
-                let _ = save_if_enabled(store, state_path);
+                return save_after_delivery(store, state_path, Err(write_err.io_error));
             }
             return Err(write_err.io_error);
         }
@@ -2563,7 +2591,6 @@ fn probe_domain_ladder<B: TuneBackend>(
                     }
                     prof.updated_epoch = now_epoch();
                 }
-                save_if_enabled(store, state_path)?;
             }
             // The driver can hold GPC at a lower rung (the #1676 1290 MHz cap), which can still be
             // confirmed. Rail can also return an intermediate divider. Only
@@ -2594,7 +2621,6 @@ fn probe_domain_ladder<B: TuneBackend>(
                     prof.pending_restore_gpc = Some(safe_prior);
                     prof.updated_epoch = now_epoch();
                 }
-                save_if_enabled(store, state_path)?;
             }
             other => {
                 let result = match other {
@@ -2638,6 +2664,15 @@ fn probe_domain_ladder<B: TuneBackend>(
                 return Ok(result);
             }
         }
+        // Only a failed or unconfirmed step falls through. The old request
+        // is still live. Fence late SM records like a watcher, without leaving
+        // a crash breadcrumb that would blacklist an unconfirmed request.
+        if recipient.rail
+            && let Some(p) = store.profiles.get_mut(&gpu.id)
+        {
+            p.rail_watch_open = true;
+        }
+        save_if_enabled(store, state_path)?;
     }
 
     // No rung passed (ladder exhausted or all rungs blacklisted): revert per-BDF override to
@@ -2664,13 +2699,15 @@ fn probe_domain_ladder<B: TuneBackend>(
             ClockDomain::Gpc => {
                 prof.gpc_ndiv = 0;
                 prof.pending_restore_gpc = revert_res.is_err().then_some(revert);
+                if recipient.rail && !backend.watch_owns_faults() && revert_res.is_ok() {
+                    prof.rail_watch_open = false;
+                }
             }
             ClockDomain::None => {}
         }
         prof.updated_epoch = now_epoch();
     }
-    save_if_enabled(store, state_path)?;
-    revert_res?;
+    save_after_delivery(store, state_path, revert_res)?;
     Ok(LadderResult::Exhausted)
 }
 
@@ -3317,6 +3354,9 @@ fn revoke_rail_gpc(p: &mut GpuProfile, reason: RailRevocation) {
         || p.status != ProfileStatus::Unprofiled
         || p.gpc_ndiv != 0
         || p.gpc_min_bad_ndiv != 0
+        // A between-rung restore is an interrupted probe, even on a
+        // previously fresh card. A pending P0 delivery alone is not.
+        || (p.pending_restore_gpc.is_some() && !p.pending_sync_gpc)
     {
         p.status = ProfileStatus::Failed;
     }
@@ -3376,6 +3416,9 @@ fn recover_unconfirmed_sm<B: TuneBackend>(
         .ok_or_else(|| io::Error::other("missing Rail trial profile"))?;
     p.testing_domain = ClockDomain::None;
     p.testing_ndiv = 0;
+    // Replace the standalone fence atomically with the SM decision. A
+    // successful demotion must not look like a lost watch on the next apply.
+    p.rail_watch_open = false;
     demote_sm(p, ClockMode::Sxm2Rail, false, &fault.kind)
         .ok_or_else(|| io::Error::other("no Rail SM recovery target"))?;
     p.pending_sync_gpc = true;
@@ -4444,8 +4487,9 @@ mod tests {
                 self.gap_on_delivery = false;
             }
             let events = std::mem::take(&mut self.kmsg);
-            if !self.probes.is_empty() {
+            if !self.probes.is_empty() && self.late_busy_event.is_some() {
                 // Arrives after the between-rung drain, before the busy exit.
+                self.block_fault_save();
                 self.kmsg.extend(self.late_busy_event.take());
             }
             events
@@ -4644,6 +4688,7 @@ mod tests {
         let id = b.gpus[0].id.clone();
         let p = &store.profiles[&id];
         assert_eq!((p.gpc_ndiv, p.gpc_min_bad_ndiv, p.hbm_ndiv), (160, 0, 0));
+        assert!(!p.rail_watch_open);
         let fault = FaultEvent {
             bdf: Some(bdf.into()),
             gpu_id: None,
@@ -4723,6 +4768,25 @@ mod tests {
         b.maps.clear();
         reconcile_and_apply(&mut b, &mut store, None).unwrap();
         assert_eq!(b.maps["v100_p0_gpc_ndiv_map"].exact_value(bdf), Some(0));
+    }
+
+    #[test]
+    fn sxm2_recovery_preserves_original_card_identity() {
+        let mut b = MockBackend::with_v100("0000:01:00.0", 17, 82, 172);
+        let mut p = GpuProfile::new_for_gpu(&b.gpus[0]);
+        p.rail_hbm_nonce = Some(42);
+        p.testing_domain = ClockDomain::Hbm;
+        p.testing_ndiv = 78;
+        let mut store = ProfileStore::new();
+        store.profiles.insert(p.id.clone(), p);
+        let before = store.clone();
+        // A Standard owner cannot consume a Rail marker through its map.
+        assert!(reconcile_and_apply(&mut b, &mut store, None).is_err());
+        b.mode = ClockMode::Sxm2Rail;
+        b.gpus[0].bdf = "0000:02:00.0".into();
+        assert!(reconcile_and_apply(&mut b, &mut store, None).is_err());
+        assert_eq!(store, before);
+        assert!(b.write_counts.is_empty());
     }
 
     #[test]
@@ -5507,6 +5571,7 @@ mod tests {
             let expected = if sm { (152, 160) } else { (160, 0) };
             assert_eq!((p.gpc_ndiv, p.gpc_min_bad_ndiv), expected);
             assert_eq!(p.pending_sync_gpc, reject);
+            assert!(!p.rail_watch_open);
             reconcile_and_apply(&mut b, &mut disk, Some(&path)).unwrap();
             assert_eq!(b.maps[param].exact_value(bdf), Some(expected.0));
             std::fs::remove_file(&path).unwrap();
@@ -5515,10 +5580,20 @@ mod tests {
 
     #[test]
     fn failed_sm_intent_save_leaves_only_boot_p0_eligible_on_restart() {
+        failed_sm_intent_save(false);
+    }
+
+    #[test]
+    fn early_busy_sm_save_failure_cannot_replay_or_blacklist_an_unconfirmed_rung() {
+        failed_sm_intent_save(true);
+    }
+
+    fn failed_sm_intent_save(early: bool) {
         let bdf = "0000:03:00.0";
         let param = "v100_p0_gpc_ndiv_map";
-        for prior in [0, 160] {
-            let dir = std::env::temp_dir().join(format!("sm-save-{}-{prior}", sys::current_pid()));
+        for prior in [160, 0] {
+            let dir =
+                std::env::temp_dir().join(format!("sm-{early}-{}-{prior}", sys::current_pid()));
             std::fs::create_dir(&dir).unwrap();
             let path = dir.join("profile");
             let blocked = dir.join(format!("profile.tmp.{}", sys::current_pid()));
@@ -5532,16 +5607,26 @@ mod tests {
                 p.status = ProfileStatus::Calibrated;
             }
             store.profiles.insert(gpu.id.clone(), p);
-            b.late_sm = true;
+            if early {
+                b.gpc_applied_cap = Some(160);
+                b.busy_after_unconfirmed = true;
+                b.late_busy_event = Some(rail_event(bdf, FaultKind::SmFault { xid: 13 }));
+            } else {
+                b.late_sm = true;
+            }
             b.block_save_on_fault = Some(blocked.clone());
             assert!(calibrate_gpus(&mut b, &mut store, Some(&path), None, true).is_err());
             assert_eq!(b.maps[param].exact_value(bdf), Some(172));
+            assert_eq!(b.probes, [(ClockDomain::Gpc, 172)]);
+            assert_eq!(store.profiles[&gpu.id].gpc_min_bad_ndiv, prior);
             let mut saved = ProfileStore::load(&path).unwrap();
             let p = &saved.profiles[&gpu.id];
-            assert_eq!(
-                (p.testing_domain, p.testing_ndiv, p.gpc_ndiv),
-                (ClockDomain::Gpc, 172, prior)
-            );
+            if !early {
+                assert_eq!(
+                    (p.testing_domain, p.testing_ndiv, p.gpc_ndiv),
+                    (ClockDomain::Gpc, 172, prior)
+                );
+            }
             std::fs::remove_dir(blocked).unwrap();
             let mut fresh = MockBackend::with_v100(bdf, 33, 74, 172);
             fresh.mode = ClockMode::Sxm2Rail;
@@ -5552,9 +5637,38 @@ mod tests {
             let disk = ProfileStore::load(&path).unwrap();
             let p = &disk.profiles[&gpu.id];
             assert_eq!((p.gpc_ndiv, p.status), (0, ProfileStatus::Failed));
+            if early {
+                assert_eq!((p.gpc_min_bad_ndiv, p.demotions), (0, 0));
+            }
             assert_eq!(p.testing_domain, ClockDomain::None);
-            assert!(!p.pending_sync_gpc);
+            assert!(!p.pending_sync_gpc && !p.rail_watch_open);
             std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn failed_profile_save_reports_the_restore_or_identity_error_too() {
+        let dir = std::env::temp_dir().join(format!("rail-double-{}", sys::current_pid()));
+        let path = dir.join("profile");
+        for swap in [false, true] {
+            std::fs::create_dir(&dir).unwrap();
+            let mut b = MockBackend::with_v100("0000:03:00.0", 33, 74, 172);
+            b.mode = ClockMode::Sxm2Rail;
+            b.yield_gpc = true;
+            b.block_save_on_fault = Some(dir.join(format!("profile.tmp.{}", sys::current_pid())));
+            let expected = if swap {
+                b.swap = Some((SwapAt::FollowingWrite, Vec::new()));
+                "recipient changed"
+            } else {
+                b.reject_sm_recovery = true;
+                "simulated write error"
+            };
+            let mut store = ProfileStore::new();
+            let err = calibrate_gpus(&mut b, &mut store, Some(&path), None, true).unwrap_err();
+            assert!(err.to_string().contains(expected), "{err}");
+            assert!(err.to_string().contains("failed to save"), "{err}");
+            assert_eq!(err.kind(), io::ErrorKind::Other);
+            std::fs::remove_dir_all(&dir).unwrap();
         }
     }
 

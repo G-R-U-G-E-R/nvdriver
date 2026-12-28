@@ -17,6 +17,7 @@ pub const SXM2_STATE_PATH: &str = "/var/lib/nvdriver/profiles-sxm2.conf";
 pub const SCHEMA_VERSION: u32 = 2;
 // Only Rail-specific recovery state needs the incompatible keys.
 const RAIL_WATCH_SCHEMA: u32 = 3;
+const RAIL_TRIAL_SCHEMA: u32 = 4;
 
 /// A lost watch cannot authorize automatic boost. This selection is
 /// independent of calibration status and of the sysfs delivery markers.
@@ -137,6 +138,9 @@ pub struct GpuProfile {
     /// Crash breadcrumb written before probing a candidate rung; cleared once the rung finishes.
     pub testing_domain: ClockDomain,
     pub testing_ndiv: u16,
+    /// Driver session (bits 63:16) of an unfinished SD-271 trial. Older
+    /// breadcrumbs lack it and need a baseline before proving a new lease.
+    pub rail_hbm_nonce: Option<u64>,
     /// Pending HBM map restoration after an interrupted probe or failed restore write.
     pub pending_restore_hbm: Option<RestoreTarget>,
     /// Pending GPC map restoration after an interrupted probe or failed restore write.
@@ -184,6 +188,7 @@ impl GpuProfile {
             sm_gflops: 0.0,
             testing_domain: ClockDomain::None,
             testing_ndiv: 0,
+            rail_hbm_nonce: None,
             pending_restore_hbm: None,
             pending_restore_gpc: None,
             pending_sync_hbm: false,
@@ -304,7 +309,10 @@ impl GpuProfile {
     }
 
     pub(crate) fn reconcile_with_gpc_ladder(&mut self, ladder: &[u16]) -> bool {
-        if self.testing_domain == ClockDomain::None || self.testing_ndiv == 0 {
+        if self.testing_domain == ClockDomain::None
+            || self.testing_ndiv == 0
+            || self.rail_hbm_nonce.is_some()
+        {
             return false;
         }
         let bad = self.testing_ndiv;
@@ -776,6 +784,7 @@ impl ProfileStore {
                         sm_gflops: 0.0,
                         testing_domain: ClockDomain::None,
                         testing_ndiv: 0,
+                        rail_hbm_nonce: None,
                         pending_restore_hbm: None,
                         pending_restore_gpc: None,
                         pending_sync_hbm: false,
@@ -802,11 +811,11 @@ impl ProfileStore {
                     let ver = val.parse::<u32>().map_err(|_| {
                         parse_err(line_no, format!("invalid schema_version: {val:?}"))
                     })?;
-                    if !(1..=RAIL_WATCH_SCHEMA).contains(&ver) {
+                    if !(1..=RAIL_TRIAL_SCHEMA).contains(&ver) {
                         return Err(parse_err(
                             line_no,
                             format!(
-                                "unsupported schema_version {ver} (supported: 1..={RAIL_WATCH_SCHEMA})"
+                                "unsupported schema_version {ver} (supported: 1..={RAIL_TRIAL_SCHEMA})"
                             ),
                         ));
                     }
@@ -1030,6 +1039,16 @@ impl ProfileStore {
                         parse_err(line_no, format!("invalid testing_ndiv: {val:?}"))
                     })?;
                 }
+                "rail_hbm_nonce" => {
+                    let nonce = val
+                        .parse::<u64>()
+                        .ok()
+                        .filter(|&n| n != 0 && n < 1 << 48)
+                        .ok_or_else(|| parse_err(line_no, "invalid Rail HBM nonce"))?;
+                    if prof.rail_hbm_nonce.replace(nonce).is_some() {
+                        return Err(parse_err(line_no, "duplicate Rail HBM nonce"));
+                    }
+                }
                 "pending_restore_hbm" => {
                     prof.pending_restore_hbm =
                         parse_restore_target(val, line_no, "pending_restore_hbm")?;
@@ -1115,6 +1134,16 @@ impl ProfileStore {
         // legacy schema-1 `status=probing` records with empty breadcrumbs to `Unprofiled` so
         // rewriting the store as schema 2 never emits an unparseable file.
         for prof in store.profiles.values_mut() {
+            if prof.rail_hbm_nonce.is_some()
+                && (store.schema_version != RAIL_TRIAL_SCHEMA
+                    || prof.family != GpuFamily::Gv100
+                    || prof.testing_domain != ClockDomain::Hbm)
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Rail HBM nonce requires a schema 4 GV100 HBM breadcrumb",
+                ));
+            }
             if prof.rail_p0 == RailP0::Deferred
                 && (prof.rail_watch_open
                     || !prof.pending_rail_p0()
@@ -1157,7 +1186,9 @@ impl ProfileStore {
     pub fn serialize(&self) -> String {
         let mut out = String::new();
         out.push_str("# Managed by nvdriver-tune (per-GPU silicon capability store)\n");
-        let version = if self
+        let version = if self.profiles.values().any(|p| p.rail_hbm_nonce.is_some()) {
+            RAIL_TRIAL_SCHEMA
+        } else if self
             .profiles
             .values()
             .any(|p| p.rail_watch_open || p.rail_p0 != RailP0::Unset)
@@ -1251,6 +1282,9 @@ impl ProfileStore {
             out.push_str(&format!("sm_gflops = {:.1}\n", p.sm_gflops));
             out.push_str(&format!("testing_domain = {}\n", p.testing_domain.as_str()));
             out.push_str(&format!("testing_ndiv = {}\n", p.testing_ndiv));
+            if let Some(nonce) = p.rail_hbm_nonce {
+                out.push_str(&format!("rail_hbm_nonce = {nonce}\n"));
+            }
             if let Some(v) = p.pending_restore_hbm {
                 out.push_str(&format!("pending_restore_hbm = {}\n", v.format()));
             }
@@ -1302,6 +1336,16 @@ impl ProfileStore {
     /// Writes `profiles.conf` durably, classifying whether any failure occurred BEFORE or AFTER
     /// the atomic `rename` so fault-demotion callers never replay an already-committed decision.
     pub fn save_atomic_classified(&self, path: &Path) -> Result<(), SaveAtomicError> {
+        self.save_atomic_checked(path, || Ok(()))
+    }
+
+    /// Revalidate live evidence after the potentially slow data sync, just
+    /// before making a recovery acknowledgement visible.
+    pub(crate) fn save_atomic_checked(
+        &self,
+        path: &Path,
+        check: impl FnOnce() -> io::Result<()>,
+    ) -> Result<(), SaveAtomicError> {
         let pre = |io_error| SaveAtomicError {
             committed_rename: false,
             io_error,
@@ -1328,6 +1372,7 @@ impl ProfileStore {
             f.write_all(self.serialize().as_bytes()).map_err(pre)?;
             f.sync_all().map_err(pre)?;
         }
+        check().map_err(pre)?;
         fs::rename(&tmp, path).map_err(pre)?;
         cleanup.armed = false;
         dir.sync_all().map_err(|io_error| SaveAtomicError {
@@ -1395,11 +1440,11 @@ impl StateLock {
 
     /// The kernel map outlives a watcher. Pin the recovery path for this
     /// boot in the private, host-local lock, not in the selectable store.
-    pub(crate) fn bind_rail_store(
+    pub(crate) fn bind_rail_store<T>(
         &self,
         path: &Path,
-        validate: impl FnOnce(&ProfileStore) -> io::Result<()>,
-    ) -> io::Result<()> {
+        validate: impl FnOnce(&ProfileStore) -> io::Result<T>,
+    ) -> io::Result<T> {
         let parent = path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
@@ -1429,12 +1474,12 @@ impl StateLock {
                 "Rail recovery belongs to another state file; use the original path for this boot",
             ));
         }
-        validate(&ProfileStore::load(&canonical)?)?;
+        let admission = validate(&ProfileStore::load(&canonical)?)?;
         if saved.len() < key.len() {
             file.write_all(&key[saved.len()..])?;
         }
         file.sync_all()?;
-        Ok(())
+        Ok(admission)
     }
 
     fn private_lock(dir: &Path, name: &str, flags: i32) -> io::Result<Self> {
@@ -1533,7 +1578,7 @@ mod tests {
         assert!(bind(&dir.join("bad")).is_err());
         assert!(StateLock::owner_in(&dir)
             .unwrap()
-            .bind_rail_store(&dir.join("other"), |_| Err(io::Error::other("invalid map")))
+            .bind_rail_store::<()>(&dir.join("other"), |_| Err(io::Error::other("invalid map")))
             .is_err());
         let interrupted = StateLock::owner_in(&dir).unwrap();
         let first = dir.canonicalize().unwrap().join("first");
@@ -1676,6 +1721,17 @@ mod tests {
 
     #[test]
     fn parse_rejects_malformed_recovery_fields_and_incomplete_breadcrumbs() {
+        let marker = "schema_version = 4\n[dsn:1]\nfamily = gv100\ntesting_domain = hbm\ntesting_ndiv = 70\nrail_hbm_nonce = 1\n";
+        for invalid in [
+            marker.replace("nonce = 1", "nonce = 0"),
+            marker.replace("nonce = 1", "nonce = 281474976710656"),
+            marker.replace("hbm\n", "gpc\n"),
+            marker.replace("version = 4", "version = 3"),
+            format!("{marker}rail_hbm_nonce = 2\n"),
+        ] {
+            assert!(ProfileStore::parse(&invalid).is_err());
+        }
+        assert!(ProfileStore::parse(marker).is_ok());
         for value in ["unknown", "deferred"] {
             let bad_p0 = format!("schema_version = 3\n[dsn:1]\nrail_p0 = {value}\n");
             assert_eq!(
