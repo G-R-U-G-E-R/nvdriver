@@ -14,7 +14,7 @@ import sys
 import tarfile
 import tempfile
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
 
@@ -42,6 +42,52 @@ def failed(code, count):
 
 
 class DriverBenchTest(unittest.TestCase):
+    def test_managed_untouched_times_allocation_and_free_separately(self):
+        probe, size, metrics = bench.CASES["managed_untouched"]
+        self.assertEqual(size, 64 * cuda.MIB)
+        cu = Mock()
+        cu.context.return_value = nullcontext()
+        cu.get.return_value = 123
+        samples = Mock()
+        trial = Mock(side_effect=lambda **_: nullcontext(samples))
+
+        with patch.object(cuda.time, "perf_counter_ns",
+                          side_effect=[0, 20_000, 30_000, 45_000] * 2) as clock:
+            cu.attach_mock(clock, "clock")
+            probe(cu, 1, trial, size)
+
+        self.assertEqual(trial.call_args_list, [call(warmup=True), call(warmup=False)])
+        operations = [
+            call.clock(),
+            call.get(cuda.DEVICE_PTR, "cuMemAllocManaged", size, cuda.MEM_ATTACH_GLOBAL),
+            call.clock(),
+            call.clock(),
+            call("cuMemFree_v2", 123),
+            call.clock(),
+        ]
+        self.assertEqual(cu.mock_calls, [call.context()] + operations * 2)
+        self.assertEqual(samples.call_args_list,
+                         [call(metrics[0], 20, size), call(metrics[1], 15, size)] * 2)
+
+    def test_managed_untouched_worker_keeps_allocation_on_free_failure(self):
+        _, size, (alloc, free) = bench.CASES["managed_untouched"]
+        cu = Mock()
+        cu.context.return_value = nullcontext()
+        cu.get.return_value = 123
+        failure = cuda.ProbeError("free_failed", "cuMemFree_v2")
+        cu.side_effect = [None, failure]
+        output = io.StringIO()
+
+        with patch.object(cuda, "Cuda", return_value=cu), patch.object(
+                cuda.time, "perf_counter_ns", side_effect=[0, 20_000, 30_000, 45_000,
+                                                           50_000, 70_000, 80_000]):
+            bench.worker("managed_untouched", 0, None, 1, output)
+
+        self.assertEqual(json.loads(output.getvalue())["trial"], {
+            alloc: {"value": 20, "bytes": size},
+            free: {"error": cuda.error_record(failure)},
+        })
+
     def setUp(self):
         patcher = patch.object(bench, "command_output", return_value=None)
         patcher.start()

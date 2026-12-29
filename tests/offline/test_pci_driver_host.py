@@ -603,6 +603,23 @@ void nv_rs_gpu_owner_remove(struct nv_rs_gpu_owner *o)
         o->lease = NULL;
     }
 }
+int nv_rs_dmabuf_register_block_pdev(struct pci_dev *pdev) { (void)pdev; return 0; }
+void nv_rs_dmabuf_unregister_block_pdev(struct pci_dev *pdev) { (void)pdev; }
+void nv_rs_dmabuf_block_pdev_reason(struct pci_dev *pdev, u32 reason, bool blocked) { (void)pdev; (void)reason; (void)blocked; }
+int nv_rs_dmabuf_quiesce_pdev_bounded(struct pci_dev *pdev, unsigned long dl, bool perm) { (void)pdev; (void)dl; (void)perm; return 0; }
+int nv_rs_dmabuf_commit_pdev_suspend_bounded(struct pci_dev *pdev, unsigned long dl) { (void)pdev; (void)dl; return 0; }
+void nv_rs_dmabuf_invalidate_pdev_nowait(struct pci_dev *pdev) { (void)pdev; }
+void nv_rs_dmabuf_restore_aer_pdev(struct pci_dev *pdev) { (void)pdev; }
+void nv_rs_gpu_owner_set_aer_drain_ok(struct nv_rs_gpu_owner *o, bool ok) { (void)o; (void)ok; }
+bool nv_rs_gpu_owner_aer_drain_ok(struct nv_rs_gpu_owner *o) { (void)o; return true; }
+bool nv_rs_gpu_owner_take_modeset_resume_pending(struct nv_rs_gpu_owner *o) { (void)o; return false; }
+void nv_rs_rmapi_block_pm_bar1_admission(u32 gpu_id) { (void)gpu_id; }
+void nv_rs_rmapi_restore_bar1_suspend(u32 gpu_id) { (void)gpu_id; }
+void nv_rs_rmapi_schedule_revoke_lost(u32 gpu_id) { (void)gpu_id; }
+void nv_rs_rmapi_runtime_userd_ready(u32 gpu_id, bool verified_pm_resume) { (void)gpu_id; (void)verified_pm_resume; }
+bool nv_rs_rmapi_runtime_retirement_pending(u32 gpu_id) { (void)gpu_id; return false; }
+int nv_rs_rmapi_revoke_runtime_userd_bounded(u32 gpu_id, bool pm_lost, unsigned long dl) { (void)gpu_id; (void)pm_lost; (void)dl; return 0; }
+int nv_rs_rmapi_commit_pm_bar1_suspend_bounded(u32 gpu_id, unsigned long dl) { (void)gpu_id; (void)dl; return 0; }
 void *nv_rs_gpu_owner_state(struct nv_rs_gpu_owner *o) { return &o->state_tok; }
 struct nv_rs_pci *nv_rs_gpu_owner_pci_get(struct nv_rs_gpu_owner *o)
 {
@@ -1006,6 +1023,14 @@ def _write_mock_headers(inc_dir: Path) -> None:
     (inc_dir / "linux").mkdir(parents=True)
     headers = {
         "linux/types.h": MOCK_TYPES_H,
+        "linux/mm_types.h": (
+            "#ifndef _MOCK_LINUX_MM_TYPES_H\n"
+            "#define _MOCK_LINUX_MM_TYPES_H\n"
+            "#include <linux/types.h>\n"
+            "typedef unsigned int vm_fault_t;\n"
+            "struct mm_struct { int dummy; };\n"
+            "#endif\n"
+        ),
         "linux/list.h": MOCK_LIST_H,
         "linux/mutex.h": MOCK_MUTEX_H,
         "linux/slab.h": MOCK_SLAB_H,
@@ -1016,7 +1041,13 @@ def _write_mock_headers(inc_dir: Path) -> None:
         "linux/workqueue.h": MOCK_WORKQUEUE_H,
         "linux/pci.h": MOCK_PCI_H,
         "linux/delay.h": MOCK_DELAY_H,
-        "linux/jiffies.h": MOCK_EMPTY_H,
+        "linux/jiffies.h": (
+            "#ifndef _MOCK_LINUX_JIFFIES_H\n"
+            "#define _MOCK_LINUX_JIFFIES_H\n"
+            "#define HZ 250UL\n"
+            "static const unsigned long jiffies = 100UL;\n"
+            "#endif\n"
+        ),
         "linux/limits.h": MOCK_EMPTY_H,
         "linux/pm.h": MOCK_EMPTY_H,
         "linux/pm_runtime.h": MOCK_EMPTY_H,

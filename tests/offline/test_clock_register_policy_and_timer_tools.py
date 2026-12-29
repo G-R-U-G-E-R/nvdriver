@@ -210,7 +210,7 @@ class ClockRegisterPolicyAndTimerToolsTest(unittest.TestCase):
         )
 
         # Verify all 4 ELF readers parse sections and resolve SHN_XINDEX -> section 1 (.text).
-        for mod, parse_fn, sym_fn in (
+        for _mod, parse_fn, sym_fn in (
             (clk, clk.parse_elf64, clk.load_symbols),
             (vgx, vgx._parse_elf64, vgx._load_symbols),
             (alarm, alarm._parse_elf64, alarm._load_symbols),

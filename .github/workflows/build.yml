@@ -56,7 +56,11 @@ jobs:
           test -n "$pin"
           rustup toolchain install "$pin" --profile minimal \
             --component rustfmt --component clippy --target x86_64-unknown-none
-          rustc --version | grep -q "^rustc $pin" || { echo "unexpected rustc: $(rustc --version)"; exit 2; }
+          version=$(rustc --version) || { echo "could not query rustc version"; exit 2; }
+          case "$version" in
+            "rustc $pin"|"rustc $pin "*) ;;
+            *) echo "unexpected rustc: $version"; exit 2 ;;
+          esac
           cargo --version
           rustfmt --version
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -92,7 +96,11 @@ jobs:
           test -n "$pin"
           rustup toolchain install "$pin" --profile minimal \
             --component rustfmt --component clippy --target x86_64-unknown-none
-          rustc --version | grep -q "^rustc $pin" || { echo "unexpected rustc: $(rustc --version)"; exit 2; }
+          version=$(rustc --version) || { echo "could not query rustc version"; exit 2; }
+          case "$version" in
+            "rustc $pin"|"rustc $pin "*) ;;
+            *) echo "unexpected rustc: $version"; exit 2 ;;
+          esac
       - name: Install python dependencies of the offline checks
         run: python3 -m pip install --disable-pip-version-check -r requirements-ci.txt
       - name: Check workflow security policy
@@ -133,7 +141,11 @@ jobs:
           test -n "$pin"
           rustup toolchain install "$pin" --profile minimal \
             --component rustfmt --component clippy --target x86_64-unknown-none
-          rustc --version | grep -q "^rustc $pin" || { echo "unexpected rustc: $(rustc --version)"; exit 2; }
+          version=$(rustc --version) || { echo "could not query rustc version"; exit 2; }
+          case "$version" in
+            "rustc $pin"|"rustc $pin "*) ;;
+            *) echo "unexpected rustc: $version"; exit 2 ;;
+          esac
       - name: make modules
         run: make modules
       - name: IBT rule status of this module
@@ -179,24 +191,17 @@ jobs:
         env:
           SHELLCHECK_OPTS: -e SC2012
         run: actionlint
-      # Only syntax errors and undefined names (E9, F63, F7, F82); no style
-      # rules and no ruff format. reports/ and analysis/ hold recorded evidence.
+      # Syntax errors, undefined names and selected correctness checks only.
+      # No style rules or formatting. reports/ and analysis/ hold recorded evidence.
       # The 12 tools/ files below still fail F821 on master (baseline reduced
       # after fixing hbm_gate.py and perf_bench.py). They are a baseline, not
       # an endorsement: fix a file, then delete its line here.
       - name: ruff check (error subset)
         run: |
           set -euo pipefail
-          ruff check --select E9,F63,F7,F82 \
+          ruff check --select E9,F63,F7,F82,B006,B012,B025,PLE0704 \
             --extend-exclude reports --extend-exclude analysis \
             --extend-exclude tools/check_gpu_bar1_setup_binary.py \
-            --extend-exclude tools/check_gpu_falcon_ls_start_binary.py \
-            --extend-exclude tools/check_gpu_falcon_vaspace_binary.py \
-            --extend-exclude tools/check_gpu_pmu_fbq_binary.py \
-            --extend-exclude tools/check_gpu_pmu_level_binary.py \
-            --extend-exclude tools/check_gpu_pmu_ls_start_binary.py \
-            --extend-exclude tools/check_gpu_pmu_service_binary.py \
-            --extend-exclude tools/check_gpu_pmu_unbind_binary.py \
             --extend-exclude tools/pmu_original_environment.py
 
   build-gate:

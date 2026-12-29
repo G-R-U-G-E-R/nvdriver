@@ -5156,6 +5156,280 @@ pub fn pmgr_pwr_policy_info(params: &mut [u8]) -> NvStatus {
     status::OK
 }
 
+/// Decoded VBIOS Power Topology Table 2.0 (`BIT 'P'` v2 slot `0x3c`, `_nv013045rm`).
+/// `masks = [ch, tgp, rel]`, `hdr_idx = [tgp, e02..=e06]`, `ch_meta = [rm_type, rail, mode]`,
+/// `ch_words = [volt_uv, slope, off, p0, p1]`, `rel_meta = [rm_type, ch_idx]`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VbiosPowerTopology {
+    pub masks: [u32; 3],
+    pub hdr_idx: [u8; 6],
+    pub ch_meta: [[u8; 3]; 32],
+    pub ch_words: [[u32; 5]; 32],
+    pub rel_meta: [[u8; 2]; 32],
+    pub rel_param0: [u32; 32],
+}
+
+impl VbiosPowerTopology {
+    pub const EMPTY: Self = Self {
+        masks: [0; 3],
+        hdr_idx: [0xff; 6],
+        ch_meta: [[0; 3]; 32],
+        ch_words: [[0, 0x1000, 0, 0, 0]; 32],
+        rel_meta: [[0xff, 0]; 32],
+        rel_param0: [0; 32],
+    };
+}
+
+/// Resets a `VbiosPowerTopology` record field-by-field without emitting `memset`.
+#[inline(never)]
+pub fn reset_vbios_power_topology(out: &mut VbiosPowerTopology) {
+    out.masks = [0; 3];
+    crate::le::idx::fill(&mut out.hdr_idx, 0xff);
+    for i in 0..32 {
+        crate::le::idx::zero(&mut out.ch_meta[i]);
+        for (j, w) in out.ch_words[i].iter_mut().enumerate() {
+            *w = if j == 1 { 0x1000 } else { 0 };
+        }
+        out.rel_meta[i][0] = 0xff;
+        out.rel_meta[i][1] = 0;
+        out.rel_param0[i] = 0;
+    }
+}
+
+/// Copies a `VbiosPowerTopology` record field-by-field without emitting `memcpy`.
+#[inline(never)]
+pub fn copy_vbios_power_topology(dst: &mut VbiosPowerTopology, src: &VbiosPowerTopology) {
+    for (d, s) in dst.masks.iter_mut().zip(src.masks.iter()) {
+        *d = *s;
+    }
+    crate::le::idx::copy(&mut dst.hdr_idx, &src.hdr_idx);
+    for i in 0..32 {
+        crate::le::idx::copy(&mut dst.ch_meta[i], &src.ch_meta[i]);
+        for (d, s) in dst.ch_words[i].iter_mut().zip(src.ch_words[i].iter()) {
+            *d = *s;
+        }
+        crate::le::idx::copy(&mut dst.rel_meta[i], &src.rel_meta[i]);
+        dst.rel_param0[i] = src.rel_param0[i];
+    }
+}
+
+/// Decodes VBIOS Power Topology Table 2.0 (`BIT 'P'` v2 slot `0x3c`, `_nv013045rm`) from a
+/// fallible ROM reader (`pri = true` rejects `0xbad*` BAR0 PRI faults after locating BIT).
+#[inline(never)]
+pub fn try_read_prom_vbios_power_topology_into(
+    pri: bool,
+    mut rd: impl FnMut(u64) -> Option<u32>,
+    out: &mut VbiosPowerTopology,
+) -> bool {
+    reset_vbios_power_topology(out);
+    let mut s = PromReadStatus::default();
+    let Some(header) = s.find_bit(&mut rd, pri, true) else {
+        return false;
+    };
+    let ok = read_prom_vbios_power_topology_in(s.pri(pri, &mut rd), header, out);
+    if !ok || s.failed {
+        reset_vbios_power_topology(out);
+        return false;
+    }
+    true
+}
+
+/// Decodes VBIOS Power Topology Table 2.0 (`BIT 'P'` v2 slot `0x3c`, `_nv013045rm`) into `out`.
+#[inline(never)]
+pub fn read_prom_vbios_power_topology_into(
+    mut rd32: impl FnMut(u64) -> u32,
+    out: &mut VbiosPowerTopology,
+) -> bool {
+    try_read_prom_vbios_power_topology_into(false, |addr| Some(rd32(addr)), out)
+}
+
+fn read_prom_vbios_power_topology_in(
+    mut rd32: impl FnMut(u64) -> u32,
+    header: BitDirHeader,
+    out: &mut VbiosPowerTopology,
+) -> bool {
+    let Some((perf_ptr, image0_end, delta)) = prom_perf_token_location(&mut rd32, header, 0x40)
+    else {
+        return false;
+    };
+    let ptr = prom_u32(&mut rd32, perf_ptr + 0x3c);
+    let Some(base) = adjust_prom_ptr(ptr, image0_end, delta) else {
+        return false;
+    };
+    if base.saturating_add(6) > PROM_BYTES {
+        return false;
+    }
+    let h: [u8; 6] = core::array::from_fn(|k| prom_u8(&mut rd32, base + k as u32));
+    let (hsz, esz, ecnt) = (h[1] as u32, h[2] as u32, h[3] as usize);
+    let (resz, recnt) = (h[4] as u32, h[5] as usize);
+    let ch_bytes = (ecnt as u32) * esz;
+    let end = base.checked_add(hsz + ch_bytes + (recnt as u32) * resz);
+    if (h[0] & 0xf0) != 0x20 || hsz < 6 || esz < 22 || ecnt > 32 || recnt > 32 {
+        return false;
+    }
+    if (recnt > 0 && resz < 6) || end.is_none_or(|e| e > PROM_BYTES) {
+        return false;
+    }
+    if hsz >= 0x0e {
+        for k in 0..4usize {
+            out.hdr_idx[1 + k] = prom_u8(&mut rd32, base + 6 + k as u32);
+        }
+        let tgp = prom_u8(&mut rd32, base + 0x0d);
+        if tgp != 0xff {
+            if tgp >= 32 {
+                return false;
+            }
+            (out.hdr_idx[0], out.hdr_idx[5], out.masks[1]) = (tgp, tgp, 1u32 << tgp);
+        }
+    }
+    let ch_base = base + hsz;
+    for i in 0..ecnt {
+        let e = ch_base + (i as u32) * esz;
+        let b0 = prom_u8(&mut rd32, e);
+        let cls = b0 & 0x0f;
+        if cls == 0 {
+            continue;
+        }
+        let (mode, rail) = ((b0 >> 4) & 0x03, prom_u8(&mut rd32, e + 1));
+        let p2 = if esz >= 26 {
+            prom_u32(&mut rd32, e + 22)
+        } else {
+            0
+        };
+        let rm_type = match cls {
+            1 if mode <= 1 => 3,
+            2 if mode <= 1 => 1,
+            3 if mode <= 1 => 2,
+            4 if (p2 & 1) == 0 => 4,
+            5 if mode <= 1 => 5,
+            _ => {
+                out.masks[0] = 0;
+                return false;
+            }
+        };
+        if hsz < 0x0e && rail == 0xf5 && out.masks[1] == 0 {
+            (out.hdr_idx[0], out.masks[1]) = (i as u8, 1u32 << i);
+        }
+        out.ch_meta[i] = [rm_type, rail, mode];
+        out.ch_words[i] = [
+            if matches!(cls, 3 | 4) {
+                prom_u32(&mut rd32, e + 2)
+            } else {
+                0
+            },
+            prom_u32(&mut rd32, e + 6),
+            prom_u32(&mut rd32, e + 10),
+            prom_u32(&mut rd32, e + 14),
+            prom_u32(&mut rd32, e + 18),
+        ];
+        out.masks[0] |= 1u32 << i;
+    }
+    for i in 0..recnt {
+        let r = ch_base + ch_bytes + (i as u32) * resz;
+        let cls = prom_u8(&mut rd32, r);
+        if cls == 0 {
+            continue;
+        }
+        if !(1..=3).contains(&cls) {
+            out.masks[0] = 0;
+            return false;
+        }
+        out.rel_meta[i] = [cls - 1, prom_u8(&mut rd32, r + 1)];
+        out.rel_param0[i] = prom_u32(&mut rd32, r + 2);
+        out.masks[2] |= 1u32 << i;
+    }
+    out.masks[0] != 0 && (out.masks[1] & !out.masks[0]) == 0
+}
+
+/// 0x2080a612 `_nv058589rm` (`NV2080_CTRL_CMD_PMGR_PWR_MONITOR_GET_INFO`, 11680 bytes):
+/// encodes a decoded VBIOS Power Topology Table 2.0 when available, otherwise falls back to
+/// [`pmgr_pwr_monitor_info`] (stock divergence SD-268).
+#[inline(never)]
+pub fn pmgr_pwr_monitor_info_with_topology(
+    topo: Option<&VbiosPowerTopology>,
+    params: &mut [u8],
+) -> NvStatus {
+    if params.len() < 11680 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    let Some(t) = topo.filter(|t| t.masks[0] != 0) else {
+        return pmgr_pwr_monitor_info(params);
+    };
+    zero_slice(params);
+    (params[0], params[0x10], params[0x11]) = (1, t.hdr_idx[0], t.hdr_idx[3]);
+    let w = |p: &mut [u8], o: usize, v: u32| put(p, o, v);
+    w(params, 0x08, t.masks[0]);
+    w(params, 0x0c, t.masks[1]);
+    w(params, 0x18, 0x64);
+    w(params, 0x279c, t.masks[2]);
+    crate::le::idx::copy(&mut params[0x12..0x17], &t.hdr_idx[1..6]);
+    for i in 0..32 {
+        if (t.masks[0] & (1u32 << i)) != 0 {
+            let off = 0x1c + i * 0x13c;
+            let ([rm_type, rail, mode], [volt_uv, slope, offset, p0, p1]) =
+                (t.ch_meta[i], t.ch_words[i]);
+            (params[off], params[off + 1], params[off + 0x08]) = (rm_type, rail, mode);
+            let (ps, po, cs, co) = match (rm_type, mode) {
+                (1 | 3 | 5, 0) => (0x1000, 0, slope, offset),
+                (1..=3, 1) => (slope, offset, 0x1000, 0),
+                (2, 0) => (0x1000, 0, 0x1000, offset),
+                _ => (0x1000, 0, 0x1000, 0),
+            };
+            put(params, off + 4, volt_uv);
+            put(params, off + 0x0c, ps);
+            put(params, off + 0x10, po);
+            put(params, off + 0x14, po);
+            put(params, off + 0x18, cs);
+            put(params, off + 0x1c, co);
+            if matches!(rm_type, 1 | 3 | 5) {
+                (params[off + 0x21], params[off + 0x22]) = (p0 as u8, (p0 >> 8) as u8);
+            } else if rm_type == 4 {
+                for (k, p) in [p0, p1].into_iter().enumerate() {
+                    let vb = (p & 0xff) as u8;
+                    let pmask = if vb <= 0x0f { 1u32 << (0x0f - vb) } else { 0 };
+                    for (d, v) in [(0x24, pmask), (0x28, p >> 8), (0x30, p >> 8)] {
+                        put(params, off + d + k * 0x10, v);
+                    }
+                }
+            }
+        }
+        if (t.masks[2] & (1u32 << i)) != 0 {
+            let off = 0x27a0 + i * 0x30;
+            let ([rm_type, ch_idx], p0) = (t.rel_meta[i], t.rel_param0[i]);
+            (params[off], params[off + 1]) = (rm_type, ch_idx);
+            if rm_type == 0 {
+                put(params, off + 0x08, p0);
+            } else if rm_type == 2 {
+                (params[off + 0x08], params[off + 0x09]) = (p0 as u8, ((p0 >> 8) & 1) as u8);
+            }
+        }
+    }
+    status::OK
+}
+
+/// 0x2080a612 for an attached GPU, reading its live decoded VBIOS Power Topology Table when present.
+#[inline(never)]
+pub fn pmgr_pwr_monitor_info_for_gpu(
+    gpu: &crate::rmapi::gpu::GpuFacts,
+    params: &mut [u8],
+) -> NvStatus {
+    match gpu.vbios_pwr_topology {
+        Some(VbiosTableRef::Static(t)) => pmgr_pwr_monitor_info_with_topology(Some(t), params),
+        Some(VbiosTableRef::Live {
+            gpu_id,
+            generation,
+            with_table,
+        }) => {
+            let mut out = status::INVALID_PARAM_STRUCT;
+            with_table(gpu_id, generation, &mut |t| {
+                out = pmgr_pwr_monitor_info_with_topology(t, params);
+            });
+            out
+        }
+        None => pmgr_pwr_monitor_info(params),
+    }
+}
+
 /// 0x2080a612 `_nv058589rm` (`NV2080_CTRL_CMD_PMGR_PWR_MONITOR_GET_INFO`, 11680 bytes): the channels of a GV100, also
 /// on a Tesla P100 (stock divergence SD-268).
 #[inline(never)]
@@ -7633,6 +7907,87 @@ pub fn read_prom_perf_points(chip: [u32; 2], prom: impl FnMut(u64) -> Option<u32
     });
     drop(rd32);
     status.finish(points)
+}
+
+/// Whether stock 580.178.04 fills Perf's Virtual P-state container (`perf+0x1ff8`) from this VBIOS on
+/// Pascal and GV100: the only thing that decides `0x20800a45` (`_nv058104rm`) there [A].
+///
+/// `_nv051081rm` allocates the container on these chips and leaves it empty when the table is missing or
+/// refused. `_nv000271rm` picks the parser by version: `0x20` (`_nv013055rm`, header of 11 bytes or more)
+/// or `0x21` (`_nv013054rm`, 23 or more). Both skip a row whose P-state byte is not in `1..=0x0f` and add
+/// any other row once its clock entries are read. One added row makes the container non-empty.
+///
+/// `arch` is `[architecture, implementation]`. `None` for another architecture (Maxwell's table 1.0 has a
+/// further condition on the clock domains, stock divergence SD-246), a failed read, a VBIOS without a
+/// P-state table, rows without clock entries, or a table that leaves the PROM.
+#[inline(never)]
+pub fn read_prom_has_vpstates(
+    arch: [u32; 2],
+    prom: impl FnMut(u64) -> Option<u32>,
+) -> Option<bool> {
+    if !matches!(arch[0], 0x130 | 0x140) {
+        return None;
+    }
+    let mut status = PromReadStatus::default();
+    let mut rd32 = status.reader(prom);
+    let present = prom_has_vpstates(&mut rd32);
+    drop(rd32);
+    status.finish(present)
+}
+
+fn prom_has_vpstates(rd32: &mut impl FnMut(u64) -> u32) -> Option<bool> {
+    let tables = prom_perf_tables(rd32, 0x3c)?;
+    if tables.perf_table_raw == 0 {
+        return None;
+    }
+    if tables.vpstate_raw == 0 {
+        return Some(false);
+    }
+    let at = adjust_prom_ptr(
+        tables.vpstate_raw,
+        tables.image0_end,
+        tables.expansion_delta,
+    )?;
+    if at > PROM_BYTES - 6 {
+        return None;
+    }
+    let [version, header, base, rows, clock_bytes, clocks] =
+        [0, 1, 2, 3, 4, 5].map(|i| u32::from(prom_u8(rd32, at + i)));
+    let valid_header = match version {
+        0x20 => crate::gpu::gv100_pmu_tables::vpstate_header_is_valid(
+            version as u8,
+            header as usize,
+            base as usize,
+            clock_bytes as usize,
+        ),
+        0x21 => header >= 0x17 && base != 0 && clock_bytes >= 4,
+        _ => false,
+    };
+    if !valid_header || rows == 0 {
+        return Some(false);
+    }
+    if clocks == 0 {
+        return None;
+    }
+    // Every operand is one byte, so none of these sums can overflow.
+    let stride = base + clock_bytes * clocks;
+    for row in 0..rows {
+        let entry = at + header + row * stride;
+        if entry >= PROM_BYTES {
+            return None;
+        }
+        if (1..=0x0f).contains(&prom_u8(rd32, entry)) {
+            let last_clock = entry + base + clock_bytes * (clocks - 1);
+            if last_clock > PROM_BYTES - 4 {
+                return None;
+            }
+            for clock in 0..clocks {
+                prom_u32(rd32, entry + base + clock_bytes * clock);
+            }
+            return Some(true);
+        }
+    }
+    Some(false)
 }
 
 /// `0x2080a0a4` without a virtual P-state for "Max Customer Boost": byte 0x3f, its entry number, is
@@ -12341,6 +12696,87 @@ mod tests {
         assert_eq!(read(&header, GM107), None);
         assert_eq!(read(&VPSTATE_V10_HEADER, [0x110, 8]), None);
         assert_eq!(read_prom_no_customer_boost(GM107, |_| None), None);
+    }
+
+    /// Which Virtual P-state Tables fill Perf's container on Pascal and GV100. Every `Some` of a row with a
+    /// table is the outcome of stock's own parser (`_nv013055rm` for `0x20`, `_nv013054rm` for `0x21`), run
+    /// under Unicorn on the same table: whether it calls the container's insert [E].
+    #[test]
+    fn vpstate_presence_follows_the_stock_parsers() {
+        const GP104: [u32; 2] = [0x130, 4];
+        // A P-state table at 0x400 and the table under test at 0x440.
+        let image = |table: &[u8]| {
+            let mut prom = prom_with_pstate40(0x50, 4, &[(0x0f, 0x0438)]);
+            prom[0x338..0x33c].copy_from_slice(&0x0440u32.to_le_bytes());
+            prom[0x440..0x440 + table.len()].copy_from_slice(table);
+            prom
+        };
+        // Two 4-byte clocks a row.
+        let table = |version: u8, header: u8, pstates: &[u8]| {
+            let mut bytes = std::vec![version, header, 1, pstates.len() as u8, 4, 2];
+            bytes.resize(usize::from(header), 0);
+            for &pstate in pstates {
+                bytes.extend([pstate, 0x10, 0x27, 0, 0, 0x10, 0x27, 0, 0]);
+            }
+            bytes
+        };
+        let read = |prom: &[u8], arch| {
+            let mut rd = prom_reader(prom);
+            read_prom_has_vpstates(arch, |at| Some(rd(at)))
+        };
+        for (version, header, pstates, want) in [
+            (0x20, 11, &[0x0f][..], true),
+            (0x20, 10, &[0x0f], false),
+            (0x20, 12, &[0, 0x10, 0xff], false),
+            (0x20, 12, &[0, 0xff, 1], true),
+            (0x20, 12, &[], false),
+            (0x20, 0x16, &[8], true),
+            (0x20, 0x18, &[8], true),
+            (0x21, 0x16, &[0x0f], false),
+            (0x21, 0x17, &[0x0f], true),
+            (0x21, 0x17, &[0, 0x10], false),
+            (0x21, 0x18, &[0xff, 8], true),
+            // `_nv000271rm` hands no other version to a parser [A].
+            (0x10, 0x17, &[0x0f], false),
+            (0x40, 0x17, &[0x0f], false),
+        ] {
+            let prom = image(&table(version, header, pstates));
+            let name = (version, header, pstates);
+            assert_eq!(read(&prom, GP104), Some(want), "{name:x?}");
+            assert_eq!(read(&prom, [0x140, 0]), Some(want), "{name:x?}");
+            for arch in [[0x110, 7], [0x120, 4], [0x160, 2]] {
+                assert_eq!(read(&prom, arch), None, "{name:x?} {arch:x?}");
+            }
+        }
+        let good = table(0x20, 12, &[0x0f]);
+        let mut no_base = good.clone();
+        no_base[2] = 0;
+        assert_eq!(read(&image(&no_base), GP104), Some(false));
+        for size in 0..4 {
+            let mut short = good.clone();
+            short[4] = size;
+            assert_eq!(read(&image(&short), GP104), Some(false), "{size}");
+        }
+        let mut no_clocks = good.clone();
+        no_clocks[5] = 0;
+        assert_eq!(read(&image(&no_clocks), GP104), None);
+        // No table: stock's `_nv060072rm` finds no pointer.
+        let mut prom = image(&good);
+        prom[0x338..0x33c].fill(0);
+        assert_eq!(read(&prom, GP104), Some(false));
+        // No P-state table, no VBIOS, and any one failed read: not known.
+        let mut prom = image(&good);
+        prom[0x300..0x304].fill(0);
+        assert_eq!(read(&prom, GP104), None);
+        assert_eq!(read(&[0; 0x600], GP104), None);
+        let prom = image(&good);
+        // Row metadata at 0x44c, then clock words spanning 0x44d..0x455.
+        for at in [0x1b0, 0x338, 0x440, 0x44c, 0x450, 0x454] {
+            let mut rd = prom_reader(&prom);
+            let answer =
+                read_prom_has_vpstates(GP104, |addr| (addr != PROM_BASE + at).then(|| rd(addr)));
+            assert_eq!(answer, None, "{at:#x}");
+        }
     }
 
     /// `0x2080a080` `+0x0c` and `0x20808542` of a GTX 750 Ti: 0x0f and 0x68 in the recording of

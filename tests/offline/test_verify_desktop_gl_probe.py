@@ -1,5 +1,4 @@
 """run_gl_egl_gbm_probe of tools/verify_desktop_acceptance.sh: the probe must name the expected renderer."""
-import os
 from pathlib import Path
 import re
 import subprocess

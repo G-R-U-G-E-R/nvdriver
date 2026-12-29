@@ -1792,7 +1792,7 @@ def parse_vkpeak_metrics(section_text: str) -> dict[str, object]:
             listed_device = m_dev.group(1).strip()
             continue
         m = re.match(
-            r"^([a-zA-Z0-9][a-zA-Z0-9_.-]*)\s*(?:=|:)?\s+([0-9]+(?:\.[0-9]+)?)\s*(GFLOPS|GIOPS|GB/s|GBPS)\b",
+            r"^([a-zA-Z0-9][a-zA-Z0-9_.-]*)\s*(?:=|:)?\s+([0-9]+(?:\.[0-9]+)?)\s*(GFLOPS|GIOPS|GB/s|GBPS)$",
             s,
             flags=re.IGNORECASE,
         )

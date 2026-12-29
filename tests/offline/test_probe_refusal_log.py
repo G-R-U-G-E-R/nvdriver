@@ -60,6 +60,8 @@ static struct nv_rs_gpu_owner gpu;
 static int nv_rs_gpu_owner_create(struct nv_rs_pci *lease, struct nv_rs_probe_info *info, struct nv_rs_gpu_owner **owner) {
     (void)lease; (void)info; *owner = &gpu; return create_error;
 }
+static int nv_rs_dmabuf_register_block_pdev(struct pci_dev *pdev) { (void)pdev; return 0; }
+static void nv_rs_dmabuf_unregister_block_pdev(struct pci_dev *pdev) { (void)pdev; }
 static int nv_rs_acpi_power_register(struct pci_dev *pdev) { (void)pdev; return 0; }
 static void nv_rs_acpi_power_unregister(struct pci_dev *pdev) { (void)pdev; }
 static int nv_rs_gpu_owner_register_open(struct nv_rs_gpu_owner *owner) { (void)owner; return 0; }

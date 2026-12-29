@@ -139,12 +139,19 @@ struct work_struct { work_func_t func; };
 struct delayed_work { struct work_struct work; };
 struct workqueue_struct { int id; };
 extern struct workqueue_struct *system_freezable_wq;
+#define DECLARE_WORK(n, f) struct work_struct n = { .func = (f) }
 #define DECLARE_DELAYED_WORK(n, f) struct delayed_work n = { .work = { .func = (f) } }
 static inline struct delayed_work *to_delayed_work(struct work_struct *w) {
     return container_of(w, struct delayed_work, work);
 }
 static inline void INIT_DELAYED_WORK(struct delayed_work *dw, work_func_t fn) {
     dw->work.func = fn;
+}
+static inline bool queue_work(struct workqueue_struct *wq, struct work_struct *w) {
+    (void)wq; (void)w; return true;
+}
+static inline bool cancel_work_sync(struct work_struct *w) {
+    (void)w; return false;
 }
 struct workqueue_struct *alloc_ordered_workqueue(const char *fmt, unsigned int flags);
 void destroy_workqueue(struct workqueue_struct *wq);
@@ -156,6 +163,8 @@ bool cancel_delayed_work_sync(struct delayed_work *dw);
 MOCK_JIFFIES_H = """\
 #ifndef _MOCK_LINUX_JIFFIES_H
 #define _MOCK_LINUX_JIFFIES_H
+#define HZ 250UL
+#define jiffies 100UL
 static inline unsigned long msecs_to_jiffies(const unsigned int m) { return m; }
 #endif
 """
@@ -955,10 +964,11 @@ void nv_rs_rmapi_set_rtd3_enabled(u32 gpu_id, bool enabled) {
     M.rtd3_enabled_calls++;
     M.rtd3_enabled_last = enabled;
 }
-void nv_rs_rmapi_revoke_runtime_userd(u32 gpu_id, bool pm_lost) {
+int nv_rs_rmapi_revoke_runtime_userd(u32 gpu_id, bool pm_lost) {
     (void)gpu_id;
     M.revoke_userd_calls++;
     M.revoke_userd_last_lost = pm_lost;
+    return 0;
 }
 void nv_rs_rmapi_runtime_userd_ready(u32 gpu_id, bool verified_pm_resume) {
     (void)gpu_id; (void)verified_pm_resume;
@@ -988,6 +998,36 @@ bool nv_rs_has_retained(struct device *dev) { (void)dev; return false; }
 unsigned int nv_rs_free_retained(struct device *dev) { (void)dev; return 0; }
 bool nv_rs_uvm_gpu_in_use(unsigned int gpu_id) { (void)gpu_id; return M.uvm_in_use; }
 bool nv_rs_dmabuf_any_live(void) { return M.dmabuf_live; }
+int nv_rs_dmabuf_register_block_pdev(struct pci_dev *pdev) { (void)pdev; return 0; }
+void nv_rs_dmabuf_unregister_block_pdev(struct pci_dev *pdev) { (void)pdev; }
+u64 nv_rs_dmabuf_block_pdev_pm(struct pci_dev *pdev) { (void)pdev; return 1; }
+void nv_rs_dmabuf_block_pdev_reason(struct pci_dev *pdev, u32 reason, bool blocked) { (void)pdev; (void)reason; (void)blocked; }
+int nv_rs_dmabuf_quiesce_pdev_bounded(struct pci_dev *pdev, unsigned long dl, bool perm) { (void)pdev; (void)dl; (void)perm; return 0; }
+void nv_rs_dmabuf_commit_pdev_suspend(struct pci_dev *pdev) { (void)pdev; }
+int nv_rs_dmabuf_commit_pdev_suspend_bounded(struct pci_dev *pdev, unsigned long dl) { (void)pdev; (void)dl; return 0; }
+void nv_rs_dmabuf_restore_pdev(struct pci_dev *pdev) { (void)pdev; }
+void nv_rs_dmabuf_restore_pdev_bounded(struct pci_dev *pdev, unsigned long dl, u64 gen) { (void)pdev; (void)dl; (void)gen; }
+void nv_rs_dmabuf_restore_aer_pdev(struct pci_dev *pdev) { (void)pdev; }
+void nv_rs_dmabuf_invalidate_pdev_nowait(struct pci_dev *pdev) { (void)pdev; }
+void nv_rs_gpu_owner_set_aer_drain_ok(struct nv_rs_gpu_owner *o, bool ok) { (void)o; (void)ok; }
+bool nv_rs_gpu_owner_aer_drain_ok(struct nv_rs_gpu_owner *o) { (void)o; return true; }
+void nv_rs_gpu_owner_set_modeset_resume_pending(struct nv_rs_gpu_owner *o) { (void)o; }
+bool nv_rs_gpu_owner_take_modeset_resume_pending(struct nv_rs_gpu_owner *o) { (void)o; return false; }
+u64 nv_rs_rmapi_pm_bar1_begin(u32 gpu_id, u64 *runtime_seq_out) { (void)gpu_id; if (runtime_seq_out) *runtime_seq_out = 0; return 1; }
+void nv_rs_rmapi_block_pm_bar1_admission(u32 gpu_id) { (void)gpu_id; }
+void nv_rs_rmapi_restore_bar1_suspend(u32 gpu_id) { (void)gpu_id; }
+void nv_rs_rmapi_commit_pm_bar1_suspend(u32 gpu_id) { (void)gpu_id; }
+int nv_rs_rmapi_commit_pm_bar1_suspend_bounded(u32 gpu_id, unsigned long dl) { (void)gpu_id; (void)dl; return 0; }
+void nv_rs_rmapi_rollback_pm_bar1_bounded(u32 gpu_id, unsigned long dl, bool restore_runtime, u64 expected_pm_gen, u64 expected_runtime_seq) { (void)gpu_id; (void)dl; (void)restore_runtime; (void)expected_pm_gen; (void)expected_runtime_seq; }
+void nv_rs_rmapi_schedule_revoke_lost(u32 gpu_id) { (void)gpu_id; }
+bool nv_rs_rmapi_runtime_retirement_pending(u32 gpu_id) { (void)gpu_id; return false; }
+int nv_rs_rmapi_revoke_runtime_userd_bounded(u32 gpu_id, bool pm_lost, unsigned long dl) {
+    (void)gpu_id;
+    (void)dl;
+    M.revoke_userd_calls++;
+    M.revoke_userd_last_lost = pm_lost;
+    return 0;
+}
 
 /* Rust GPU PM exports */
 int nv_rs_gpu_pm_suspend_begin(void *storage, u32 action, bool runtime_was_active, u32 *out_gpu_id) {
@@ -1613,6 +1653,14 @@ class PciDriverPmHostTests(unittest.TestCase):
             linux_dir.mkdir(parents=True)
             headers = {
                 "types.h": MOCK_TYPES_H,
+                "mm_types.h": (
+                    "#ifndef _MOCK_LINUX_MM_TYPES_H\n"
+                    "#define _MOCK_LINUX_MM_TYPES_H\n"
+                    "#include <linux/types.h>\n"
+                    "typedef unsigned int vm_fault_t;\n"
+                    "struct mm_struct { int dummy; };\n"
+                    "#endif\n"
+                ),
                 "limits.h": MOCK_LIMITS_H,
                 "list.h": MOCK_LIST_H,
                 "mutex.h": MOCK_MUTEX_H,

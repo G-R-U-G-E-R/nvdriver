@@ -13,13 +13,28 @@ import tempfile
 ROOT=Path(__file__).resolve().parents[1]
 HARNESS=ROOT/'tools/bench_mmu_arena_zero.rs'
 SRC='src/nvidia/src/mmu/arena_tables.rs'
+PAGE_BYTES = 4096  # Page size of the Rust harness's mock backend.
 
 def sha(x):return hashlib.sha256(x).hexdigest()
+
+
+def validate_sample(writes, byte_count, tables):
+    if any(type(count) is not int or count <= 0 for count in (writes, byte_count, tables)):
+        raise ValueError('operation counts must be positive integers')
+    # Each table is cleared in full, and one backend write cannot span pages.
+    if not tables * PAGE_BYTES <= byte_count <= writes * PAGE_BYTES:
+        raise ValueError('byte count is incompatible with page table or write count')
+
+
 def validated_counts(counts):
  if len(counts)!=1:
   raise ValueError('inconsistent operation counts')
- return next(iter(counts))
+ sample=next(iter(counts))
+ validate_sample(*sample)
+ return sample
 def validate_reduction(b,c):
+ for result in (b,c):
+  validate_sample(result['writes'],result['bytes'],result['tables'])
  if b['tables']!=c['tables'] or b['bytes']!=c['bytes']:
   raise ValueError('page table or byte count mismatch')
  if b['writes']-c['writes']!=63*c['tables']:

@@ -34,6 +34,9 @@ select or omit several tests. `--reps N` changes the sample count and
 incomplete capture. A timed-out worker stops the run and retains completed
 samples.
 
+Use `run --only managed_untouched` to measure allocation and free latency
+separately for a 64 MiB managed range that neither the CPU nor GPU touches.
+
 ### Match the GPU startup state
 
 On stock Linux drivers, the first open of an idle GPU can initialize it and

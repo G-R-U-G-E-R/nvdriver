@@ -896,6 +896,7 @@ MOCK_HEADERS: dict[str, str] = {
     "linux/swiotlb.h": '#include "mock_state.h"\n',
     "linux/sysfs.h": '#include "mock_state.h"\n',
     "linux/types.h": '#include "mock_state.h"\n',
+    "linux/mm_types.h": '#include "mock_state.h"\n',
     "linux/uaccess.h": '#include "mock_state.h"\n',
     "linux/vmalloc.h": '#include "mock_state.h"\n',
     "linux/workqueue.h": '#include "mock_state.h"\n',

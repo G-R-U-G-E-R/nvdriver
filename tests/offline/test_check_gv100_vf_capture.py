@@ -47,6 +47,14 @@ class CaptureTests(unittest.TestCase):
                     ({"load": 1, "status": 2, "unload": 3}, sync),
                 )
 
+    def test_later_session_cannot_complete_a_truncated_first_session(self):
+        later = session(LOAD, STATUS, UNLOAD, sync=True)
+        for requests in ((LOAD,), (LOAD, STATUS)):
+            with self.subTest(request_count=len(requests)):
+                first = session(*requests)
+                with self.assertRaisesRegex(ValueError, "in that order"):
+                    capture.first_session_readback(first + later, first)
+
     def test_independent_rpc_completion_can_reorder(self):
         trace = session(LOAD, STATUS, UNLOAD).splitlines()
         other = LOAD.replace("unit=0x13", "unit=0x18")

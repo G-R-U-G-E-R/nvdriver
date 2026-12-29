@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Offline checks for GA10x parity verdicts and cleanup with fake CUDA, NVML and guest files."""
 import ctypes, importlib.util, os
+from types import SimpleNamespace
 
 spec = importlib.util.spec_from_file_location(
     "ga10x", os.path.join(os.path.dirname(__file__), "..", "..", "tools", "vm", "ga10x_core_parity.py"))
@@ -696,12 +697,24 @@ def hwmon_value_cases():
     with tempfile.TemporaryDirectory() as t:
         m.find_hwmon = lambda bdf="": t
         try:
-            def run(**over):
+            def run(nv=SimpleNamespace(uint=lambda *args: 40), **over):
                 for k, v in {**base, **over}.items():
                     with open(os.path.join(t, k), "w") as handle:
                         handle.write(f"{v}\n")
-                return m.check_hwmon(None, {})
+                return m.check_hwmon(nv, {})
             must("pstate=P8" in run(), "valid node rejected")
+            try:
+                run(nv=None)
+            except m.Skip as e:
+                must("NVML temperature" in str(e), e)
+            else:
+                raise AssertionError("hwmon comparison passed without the NVML temperature")
+            try:
+                run(nv=SimpleNamespace(uint=lambda *args: 56))
+            except RuntimeError as e:
+                must("disagrees with NVML" in str(e), e)
+            else:
+                raise AssertionError("hwmon comparison passed with a mismatched NVML temperature")
             # Idle GPUs legitimately report 0% utilization while clocks, voltage and power stay positive.
             must("gpu_util_pct=0 mem_util_pct=0" in run(gpu_util_pct=0, mem_util_pct=0), "idle zero util rejected")
             for over, text in (({"pstate": "P32"}, "pstate"), ({"pstate": ""}, "pstate"),

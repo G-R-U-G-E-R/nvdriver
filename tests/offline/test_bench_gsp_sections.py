@@ -37,9 +37,15 @@ class ReviewRegressionTests(unittest.TestCase):
   _git('-C',str(root),'-c','user.name=Fixture','-c','user.email=fixture@example.invalid','commit','--allow-empty','-qm','fixture')
 
  def test_oracle(self):
-  good=b'x\n'*1024;mod.validate_oracle({'baseline':good,'candidate':good})
+  good=b''.join(f'{case}:parse-failed\n'.encode() for case in range(1024))
+  mod.validate_oracle({'baseline':good,'candidate':good})
   for a,b in [(good,good+b'wrong'),(b'',b'')]:
    with self.assertRaises(ValueError):mod.validate_oracle({'baseline':a,'candidate':b})
+
+ def test_identical_repeated_cases_do_not_prove_coverage(self):
+  repeated=b'0:parse-failed\n'*1024
+  with self.assertRaisesRegex(ValueError,'incomplete coverage'):
+   mod.validate_oracle({'baseline':repeated,'candidate':repeated})
 
  def test_stage_hashes_actual_bytes_and_rejects_mismatch(self):
   with tempfile.TemporaryDirectory() as t:

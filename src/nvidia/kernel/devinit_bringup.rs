@@ -2003,6 +2003,7 @@ pub(crate) fn gp104_runtime_vram(
     firmware: &Result<LoadedPack, crate::firmware_pack::Error>,
 ) -> Result<Option<u64>, i32> {
     const GTX_1070: u16 = 0x1b81;
+    const TESLA_P40: u16 = 0x1b38;
     // Quadro P400 (GP107GL): never POSTed by the system BIOS when it is not the boot display.
     const QUADRO_P400: u16 = 0x1cb3;
     if vbios_devinit::is_gtx_1080(device) {
@@ -2053,10 +2054,9 @@ pub(crate) fn gp104_runtime_vram(
     }
     let posted = match prechecked_posted.or_else(|| vbios_devinit::gp104_posted(guard)) {
         Some(posted) => posted,
-        // An unreadable completion marker is not evidence of a cold board: on a P400 that this
-        // driver has not touched yet, fall back to the plain geometry probe (the pre-cold-POST
-        // behaviour). Only a readable "not posted" marker starts the cold POST.
-        None if device == QUADRO_P400
+        // Preserve the plain geometry probe on untouched P400 and P40 boards when
+        // the completion marker is unreadable. Only a clear marker starts cold POST.
+        None if matches!(device, QUADRO_P400 | TESLA_P40)
             && matches!(progress, DevinitProgress::Fresh | DevinitProgress::Idle) =>
         {
             return Ok(None);

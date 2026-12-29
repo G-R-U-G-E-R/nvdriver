@@ -755,7 +755,7 @@ def init_case(registered=None, addresses=(V100["primary"], V100["shadow"], 0x7fd
         label = "lsfm"
     else:
         begin(TRACED_READS, addresses, (), settings)
-        for _index, request in enumerate(registered):
+        for request in registered:
             cpu.mem_write(SCRATCH + 0x100, struct.pack("<6I", *request))
             require(call("_nv016949rm", GPU, ACR, SCRATCH + 0x100, 0) == 0)
         label = ";".join(":".join(f"{value:x}" for value in request) for request in registered)

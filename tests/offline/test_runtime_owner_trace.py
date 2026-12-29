@@ -63,6 +63,9 @@ def _extract_worker() -> str:
             "int nv_rs_runtime_request_hshub_update(",
             "int nv_rs_runtime_request_gr_reset(",
             "static bool nv_rs_gpu_owner_runtime_reclaim_locked(",
+            "static int nv_rs_gpu_owner_runtime_stop_locked(struct nv_rs_gpu_owner *owner,\n"
+            "                                               unsigned int timeout_ms, bool wait_forever,\n"
+            "                                               unsigned long deadline, bool *out_retired)\n{\n",
             "static bool nv_rs_gpu_owner_runtime_stop_impl(",
             "static bool nv_rs_runtime_stop_pending(",
             "static int open_gpu_locked(",

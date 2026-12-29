@@ -89,8 +89,13 @@ def render():
         f"pub static CLASSES: [Class; {len(data['children'])}] = [",
     ]
     used = set()
+    class_ids = set()
     for child in data["children"]:
-        name = child["name"] or f"class_{child['class_id']:06x}"
+        class_id = child["class_id"]
+        if class_id in class_ids:
+            raise SystemExit(f"duplicate child class_id {class_id:#08x}")
+        class_ids.add(class_id)
+        name = child["name"] or f"class_{class_id:06x}"
         slots = []
         for slot in SLOTS:
             entry = child.get("stage_slots", {}).get(slot)
@@ -111,7 +116,7 @@ def render():
             "    Class {",
             f"        gpu_offset: {child['gpu_offset']:#x},",
             f"        fields: {child['slots']},",
-            f"        class_id: {child['class_id']:#08x},",
+            f"        class_id: {class_id:#08x},",
             f"        name: \"{name}\",",
             f"        early: {'true' if child['early'] else 'false'},",
             f"        gv100_instances: {child['gv100_instances'] or 0},",
@@ -128,7 +133,11 @@ def render():
         "/// (1 init, 2 load, 4 unload, 8 destroy).",
         f"pub static ORDER: [Order; {len(data['order_list'])}] = [",
     ]
-    for entry in data["order_list"]:
+    # Class IDs may repeat; the dossier's row index identifies each occurrence.
+    for index, entry in enumerate(data["order_list"]):
+        source_index = entry.get("index")
+        if source_index != index:
+            raise SystemExit(f"order_list row {index}: expected index {index}, got {source_index!r}")
         lines += [
             "    Order {",
             f"        class_id: {int(entry['class_id'], 16):#08x},",

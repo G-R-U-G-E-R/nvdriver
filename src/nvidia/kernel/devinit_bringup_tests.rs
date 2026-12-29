@@ -107,6 +107,7 @@ impl Fixture {
         // SAFETY: the fixture owns a fresh PCI object and pinned GPU storage for this test.
         unsafe {
             let boot_family = match device {
+                0x1b38 => 0x1320_0000,
                 0x1c03 => 0x1360_0000,
                 0x1c81 | 0x1cb3 => 0x1370_0000,
                 0x1d01 => 0x1380_0000,
@@ -345,6 +346,19 @@ fn option_admitted_unreadable_marker_falls_back_without_writes() {
             assert_eq!(fixture.run(device, true), Ok(None), "device={device:#x}");
             assert_eq!(mmio_writes(), 0, "device={device:#x}");
         }
+    }
+}
+
+#[test]
+fn p40_unreadable_marker_allows_geometry_probe_after_gp102_check() {
+    for state in [DevinitProgress::Fresh, DevinitProgress::Idle] {
+        let fixture = Fixture::new(0x1b38, state, 0, true);
+        for allow in [false, true] {
+            assert_eq!(fixture.run(0x1b38, allow), Ok(None));
+        }
+        fail_fixture_read(0);
+        assert_eq!(fixture.run(0x1b38, false), Err(-5));
+        assert_eq!(mmio_writes(), 0);
     }
 }
 

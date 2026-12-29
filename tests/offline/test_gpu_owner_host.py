@@ -61,6 +61,10 @@ typedef int8_t s8;
 typedef int16_t s16;
 typedef int32_t s32;
 typedef int64_t s64;
+typedef uint32_t __u32;
+typedef uint64_t __u64;
+typedef int32_t __s32;
+typedef int64_t __s64;
 typedef uint64_t dma_addr_t;
 typedef uint64_t phys_addr_t;
 typedef uint64_t resource_size_t;
@@ -1148,6 +1152,13 @@ int nv_rs_pci_call_unless_suspend_revoked(struct nv_rs_pci *pci, void (*fn)(void
 bool nv_rs_gpu_pm_is_suspended(const void *storage) { (void)storage; return M.pm_is_suspended; }
 bool nv_rs_gpu_pm_is_runtime_suspended(const void *storage) { (void)storage; return M.pm_is_runtime_suspended; }
 bool nv_rs_gpu_pm_has_resume_failed(const void *storage) { (void)storage; return M.pm_has_resume_failed; }
+int nv_rs_gpu_pm_verify_alive(void *storage) { (void)storage; return 0; }
+u32 nv_rs_gpu_pm_quarantine_state(u32 gpu_id) { (void)gpu_id; return 0; }
+bool nv_rs_rmapi_pm_lost_latched(u32 gpu_id) { (void)gpu_id; return false; }
+u64 nv_rs_rmapi_pm_bar1_gen(u32 gpu_id) { (void)gpu_id; return 0; }
+bool nv_rs_rmapi_runtime_userd_ready_pm_gen(u32 gpu_id, u64 expected_pm_gen) { (void)gpu_id; (void)expected_pm_gen; return true; }
+u64 nv_rs_rmapi_runtime_bar1_seq(u32 gpu_id) { (void)gpu_id; return 0; }
+void nv_rs_rmapi_restore_runtime_bar1_seq(u32 gpu_id, u64 expected_seq) { (void)gpu_id; (void)expected_seq; }
 bool nv_rs_gpu_pm_retry_dma_leases(u32 gpu_id) {
     (void)gpu_id;
     M.retry_dma_leases_calls++;

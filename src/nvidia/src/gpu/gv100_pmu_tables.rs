@@ -1886,7 +1886,7 @@ fn vfe_equ<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<()> 
 
 /// What the VPSTATE table must have in its header: version 2.0, at least 11 bytes and a base entry that is not empty, as
 /// in stock (`_nv000271rm` `0x282a6a`, `_nv013055rm` `0x27eb47`, `0x27eb7a`, `0x27ec50`), and a whole word in a sub-entry.
-const fn vpstate_header_is_valid(ver: u8, hs: usize, es: usize, ss: usize) -> bool {
+pub(crate) const fn vpstate_header_is_valid(ver: u8, hs: usize, es: usize, ss: usize) -> bool {
     ver == 0x20 && hs >= 11 && es != 0 && ss >= 4
 }
 

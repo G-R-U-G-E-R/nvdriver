@@ -3109,6 +3109,8 @@ pub struct GpuFacts {
     pub gr_pes: Option<crate::gpu::pascal_sm_order::PesMasks>,
     /// The loaded GV100 runtime has published KernelGraphics static information.
     pub gv100_gr_static_info_loaded: bool,
+    /// Pending node finalization after runtime-recovery engine retirement (`check_pci_runtime_recovery`).
+    pub pending_runtime_node_finalize: bool,
     /// Pre-GSP framebuffer, L2 cache, and DRAM bus geometry read from BAR0 (`0x20801301`/`0x20801303`).
     pub fb_geo: Option<FbGeometry>,
     /// L2 layout of each partition, read at activation (`0x20801328`).
@@ -3190,6 +3192,10 @@ pub struct GpuFacts {
     /// VBIOS Voltage Device Table 1.0 (`BIT 'P'` slot `0x6c`) for `0x2080b205`.
     pub vbios_volt_devices:
         Option<crate::rmapi::nvml_ctrl::VbiosTableRef<crate::rmapi::nvml_ctrl::VbiosVoltDevices>>,
+    /// Decoded VBIOS Power Topology Table 2.0 (`BIT 'P'` v2 slot `0x3c`), `None` when not read or
+    /// unsupported so GV100 keeps its prior reply.
+    pub vbios_pwr_topology:
+        Option<crate::rmapi::nvml_ctrl::VbiosTableRef<crate::rmapi::nvml_ctrl::VbiosPowerTopology>>,
     /// Decoded VBIOS Voltage Policy Table 1.0 (`BIT 'P'` v2 slot `0x70`) for `0x2080b209`;
     /// `None` keeps `NOT_SUPPORTED`.
     pub vbios_volt_policies:
@@ -3214,6 +3220,10 @@ pub struct GpuFacts {
     /// GM107: word `+0x0c` of `0x2080a080` (`nvml_ctrl::read_prom_perf_points`). `None`
     /// elsewhere or when not read: the reply then keeps the GV100 word.
     pub vbios_perf_points: Option<u32>,
+    /// Pascal and GV100: whether the VBIOS gives Perf a virtual P-state
+    /// (`nvml_ctrl::read_prom_has_vpstates`), which decides `0x20800a45`. `None` elsewhere or when not
+    /// read: the control then keeps its fixed reply (stock divergence SD-246).
+    pub vbios_has_vpstates: Option<bool>,
     /// Maxwell/Pascal/GV100: the event mask of `0x20808542` (`nvml_ctrl::pre_gsp_thermal_events`),
     /// with fallback to `PASCAL_THERMAL_EVENTS` on Pascal and the GV100 mask elsewhere.
     pub thermal_events: Option<u32>,
@@ -3595,6 +3605,7 @@ impl GpuFacts {
             gpc_mask: None,
             gr_pes: None,
             gv100_gr_static_info_loaded: false,
+            pending_runtime_node_finalize: false,
             fb_geo: None,
             l2_layout: None,
             ecc_enabled: false,
@@ -3630,6 +3641,7 @@ impl GpuFacts {
             vbios_thermal_policy: None,
             vbios_thermal_channel: None,
             vbios_volt_devices: None,
+            vbios_pwr_topology: None,
             vbios_volt_policies: None,
             gp100_pdi: None,
             vbios_chip_sku: [0; 4],
@@ -3637,6 +3649,7 @@ impl GpuFacts {
             vbios_max_clocks: None,
             vbios_no_customer_boost: false,
             vbios_perf_points: None,
+            vbios_has_vpstates: None,
             thermal_events: None,
             gm107_video_is_sys2clk: false,
             live_gpc_khz: base_gpc_khz,
@@ -8441,6 +8454,18 @@ pub enum ScrubWait {
     Owed { gpu: u32, seq: u32 },
 }
 
+/// How a control sent to GSP-RM waits for its reply.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ControlWait {
+    /// Before it returns.
+    #[default]
+    Inside,
+    /// It may leave `Owed` instead. The caller waits, then runs the request again to take the reply.
+    Outside,
+    /// The parked request whose reply such a control needs.
+    Owed { gpu: u32, ticket: u32 },
+}
+
 /// Memory between [`GpuClasses::move_mapped`] or [`GpuClasses::return_mapped`] and [`GpuClasses::finish_mapped`].
 #[derive(Clone, Copy, Debug)]
 pub struct MappedMove {
@@ -8493,6 +8518,7 @@ pub struct GpuClasses<const N: usize, A: RmAlloc = DefaultAlloc> {
     pub shortfall: Option<Shortfall>,
     /// For class 0x40. The driver's own grants always wait inside.
     pub scrub_wait: ScrubWait,
+    pub control_wait: ControlWait,
     entries: Slab<Entry, N, A>,
     /// O(1) chained hash index over `entries` keyed by `(client, handle)`.
     entry_index: HandleIndex<A>,
@@ -8664,6 +8690,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             move_pages: None,
             shortfall: None,
             scrub_wait: ScrubWait::Inside,
+            control_wait: ControlWait::Inside,
             entries: Slab::new(),
             entry_index: HandleIndex::new(),
             device_by_client_index: HandleIndex::new(),
@@ -17485,7 +17512,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 });
                 st
             }
-            CMD_PMGR_PWR_MONITOR_GET_INFO => crate::rmapi::nvml_ctrl::pmgr_pwr_monitor_info(params),
+            CMD_PMGR_PWR_MONITOR_GET_INFO => {
+                crate::rmapi::nvml_ctrl::pmgr_pwr_monitor_info_for_gpu(gpu, params)
+            }
             // Integrated energy from runtime worker power readings (stock divergence SD-3278).
             CMD_PMGR_PWR_MONITOR_GET_STATUS
                 if gpu.is_gv100() || (gpu.is_physical() && gpu.maxwell_pascal_chip().is_some()) =>
@@ -19380,6 +19409,14 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             ctrl_ext::CMD_PERF_GET_INFO_A034 => {
                 ctrl_ext::perf_get_info_a034(params, gpu.perf_test_spec.as_ref())
             }
+            // `_nv058104rm` (`0x20800a45`, no parameters): whether Perf has a virtual P-state.
+            ctrl_ext::CMD_INTERNAL_PERF_CHECK_1FF8 => match gpu.vbios_has_vpstates {
+                Some(true) => status::OK,
+                Some(false) => status::NOT_SUPPORTED,
+                None => {
+                    super::dispatch_extended(method_id, params).unwrap_or(status::NOT_SUPPORTED)
+                }
+            },
             // `_nv057392rm` (`0x2080880a`, 624 bytes): the VBIOS load record this GPU keeps.
             ctrl_ext::CMD_BIOS_GET_TABLE_880A => match gpu.vbios_load_record.as_ref() {
                 Some(record) => record.reply(params),

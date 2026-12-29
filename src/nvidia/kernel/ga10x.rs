@@ -89,6 +89,10 @@ unsafe extern "C" {
     fn nv_rs_rm_api_unlock();
     fn nv_rs_rmapi_node_lock();
     fn nv_rs_rmapi_node_unlock();
+    #[cfg(all(test, feature = "host"))]
+    fn fixture_hwmon_stored_limits(max_mc: *mut i32, crit_mc: *mut i32);
+    #[cfg(all(test, feature = "host"))]
+    fn fixture_hwmon_sample_limits(max_mc: *mut i32, crit_mc: *mut i32) -> u32;
     fn nv_rs_acpi_sync_initial(pci: *mut c_void);
     fn nv_rs_acpi_invalidate_gpu(gpu_id: u32);
     /// Retires the UVM page tables in the GPU's kernel-side video memory (uvm_node.c); before `mem.fini`.
@@ -357,6 +361,7 @@ struct Slot {
     pci_token: AtomicUsize,
     dsn: AtomicU64,
     dma_leaked: AtomicBool,
+    retirement_pending: AtomicBool,
     pending_hbm_baseline: AtomicU32,
     /// The GPU's RUSD session ([`rusd_session_begin`]): 0 without a linked buffer. Read without the RM API lock by
     /// the hwmon adapter, so it lives in the slot, which is never freed.
@@ -376,6 +381,7 @@ const EMPTY: Slot = Slot {
     pci_token: AtomicUsize::new(0),
     dsn: AtomicU64::new(0),
     dma_leaked: AtomicBool::new(false),
+    retirement_pending: AtomicBool::new(false),
     pending_hbm_baseline: AtomicU32::new(0),
     rusd_session: AtomicU32::new(0),
     vid_pte_clears: AtomicU64::new(0),
@@ -877,6 +883,7 @@ impl Slot {
         self.dsn
             .store(if quarantine { dsn } else { 0 }, Ordering::Relaxed);
         self.dma_leaked.store(dma_leaked, Ordering::Relaxed);
+        self.retirement_pending.store(false, Ordering::Release);
         self.pending_hbm_baseline
             .store(pending_hbm, Ordering::Relaxed);
         let state = if quarantine { QUARANTINED } else { FREE };
@@ -1164,8 +1171,8 @@ pub(crate) struct Ga10xGpu {
     pub pwr_tgp_policy_idx: u8,
     pub pwr_tgp_valid: bool,
     /// Boot-discovered thermal limits (`0x2080_8546`: slowdown `0x0d`, shutdown `0x16`).
-    pub hwmon_temp_max_c: u32,
-    pub hwmon_temp_crit_c: u32,
+    hwmon_boot_max_mc: i32,
+    hwmon_boot_crit_mc: i32,
     /// GSP-RM 615 accepted the RUSD buffer (`NV2080_CTRL_CMD_INTERNAL_INIT_USER_SHARED_DATA`, `gsp_route::rusd_link`):
     /// unlinked again before GSP-RM unloads.
     pub rusd_linked: bool,
@@ -2474,15 +2481,15 @@ impl Ga10xGpu {
         !self.gsp.is_null() && unsafe { (*self.gsp).ecc_ack_owed() }
     }
 
-    /// Sends the owed `ECC_NOTIFIER_WRITE_ACK`s now (`Ga10xGsp::flush_async`, with its retry limit and fatal guard): the
+    /// Sends the owed `ECC_NOTIFIER_WRITE_ACK`s now (`Ga10xGsp::flush_async_deferred`, with its retry limit and fatal guard): the
     /// deferred pass of a GPU whose events are off, where no GSP slot is posted to send them.
     pub(crate) fn flush_ecc_ack(&self) {
         if !self.gsp.is_null() {
             // SAFETY: a non-null `self.gsp` is this GPU's `Ga10xGsp`, freed by teardown only after it set the pointer
             // to null. It is a separate allocation, not borrowed through `&self`, and the one caller
             // (`ga10x_events::retry`, under `nv_rs_rmapi_node_lock`) holds no other reference to it, so the unique
-            // borrow `flush_async` takes lasts only for the call.
-            unsafe { (*self.gsp).flush_async() };
+            // borrow `flush_async_deferred` takes lasts only for the call.
+            unsafe { (*self.gsp).flush_async_deferred() };
         }
     }
 
@@ -2773,15 +2780,8 @@ impl Ga10xGpu {
             .map_err(|(e, _)| e)
     }
 
-    #[inline(never)]
-    fn rm_control_with_reply(
-        &mut self,
-        client: u32,
-        object: u32,
-        cmd: u32,
-        params: &mut [u8],
-        header: ControlHeader,
-    ) -> Result<(u32, bool), (i32, bool)> {
+    /// Writes a `GSP_RM_CONTROL` request to `scratch`; its length.
+    fn rm_control_request(&mut self, client: u32, object: u32, cmd: u32, params: &[u8]) -> Result<usize, (i32, bool)> {
         let h = RM_CONTROL_HEADER_BYTES;
         let len = params.len();
         let b = self.scratch(h + len).map_err(|e| (e, false))?;
@@ -2791,7 +2791,59 @@ impl Ga10xGpu {
         w(b, 8, cmd)?;
         w(b, 16, len as u32)?;
         fw::copy(&mut b[h..], params);
-        let (res, n) = self.rpc_scratch_staged(function::GSP_RM_CONTROL, h + len)?;
+        Ok(h + len)
+    }
+
+    /// [`Self::rm_control_with_copyback_staged`] up to its wait ([`Ga10xGsp::park_send`]).
+    #[inline(never)]
+    pub fn rm_control_park(&mut self, client: u32, object: u32, cmd: u32, params: &[u8]) -> Result<u32, (i32, bool)> {
+        let len = self.rm_control_request(client, object, cmd, params)?;
+        // SAFETY: `scratch` is `SCRATCH_BYTES` long, checked by `rm_control_request`, and apart from the transport.
+        let tx = unsafe { core::slice::from_raw_parts(self.scratch, len) };
+        // SAFETY: this GPU owns its transport, and the caller holds the node's lock.
+        unsafe { &mut *self.gsp }.park_send(function::GSP_RM_CONTROL, tx)
+    }
+
+    #[cfg(test)]
+    pub fn test_gsp(&mut self) -> &mut Ga10xGsp {
+        // SAFETY: the test's transport outlives the GPU's slot.
+        unsafe { &mut *self.gsp }
+    }
+
+    /// [`Ga10xGsp::park_over`].
+    pub fn rm_control_over(&mut self, ticket: u32) -> bool {
+        // SAFETY: as in [`Self::rm_control_park`].
+        unsafe { &mut *self.gsp }.park_over(ticket)
+    }
+
+    /// [`Self::rm_control_with_copyback_staged`] after its wait ([`Ga10xGsp::park_collect`]).
+    #[inline(never)]
+    pub fn rm_control_collect(
+        &mut self,
+        ticket: u32,
+        cmd: u32,
+        params: &mut [u8],
+    ) -> Option<Result<(u32, bool), (i32, bool)>> {
+        // SAFETY: `scratch` is `SCRATCH_BYTES` long and apart from the transport; `&mut self` excludes other users.
+        let b = unsafe { core::slice::from_raw_parts_mut(self.scratch, SCRATCH_BYTES) };
+        // SAFETY: as in [`Self::rm_control_park`].
+        let reply = unsafe { &mut *self.gsp }.park_collect(ticket, b)?;
+        Some(reply.map_err(|e| (e, true)).and_then(|(res, n)| {
+            rm_control_reply(res, &b[..n.min(b.len())], cmd, params, ControlHeader::Required)
+        }))
+    }
+
+    #[inline(never)]
+    fn rm_control_with_reply(
+        &mut self,
+        client: u32,
+        object: u32,
+        cmd: u32,
+        params: &mut [u8],
+        header: ControlHeader,
+    ) -> Result<(u32, bool), (i32, bool)> {
+        let len = self.rm_control_request(client, object, cmd, params)?;
+        let (res, n) = self.rpc_scratch_staged(function::GSP_RM_CONTROL, len)?;
         let b = unsafe { core::slice::from_raw_parts(self.scratch, SCRATCH_BYTES) };
         rm_control_reply(res, &b[..n.min(b.len())], cmd, params, header)
     }
@@ -3594,16 +3646,11 @@ impl Ga10xGpu {
         include_slowdown: bool,
     ) {
         use nv_rs_core::gpu::hwmon_telemetry as ht;
-        if include_slowdown
-            && self.hwmon_disc.temp_max_state == ht::PROBE_READY
-            && self.hwmon_temp_max_mc > 0
-        {
-            sample.temp_max_mc = self.hwmon_temp_max_mc;
-            sample.valid_mask |= ht::VALID_TEMP_MAX;
+        if include_slowdown && self.hwmon_disc.temp_max_state == ht::PROBE_READY {
+            sample.set_thermal_limit_mc(ht::THERMAL_EVENT_SLOWDOWN, self.hwmon_temp_max_mc);
         }
-        if self.hwmon_disc.temp_crit_state == ht::PROBE_READY && self.hwmon_temp_crit_mc > 0 {
-            sample.temp_crit_mc = self.hwmon_temp_crit_mc;
-            sample.valid_mask |= ht::VALID_TEMP_CRIT;
+        if self.hwmon_disc.temp_crit_state == ht::PROBE_READY {
+            sample.set_thermal_limit_mc(ht::THERMAL_EVENT_SHUTDOWN, self.hwmon_temp_crit_mc);
         }
     }
 
@@ -5360,7 +5407,10 @@ impl Ga10xGpu {
     /// limits on GSP-RM's internal subdevice so hwmon has accurate hardware limits right at boot.
     #[inline(never)]
     fn init_telemetry(&mut self) {
+        use nv_rs_core::gpu::hwmon_telemetry as ht;
         use nv_rs_core::rmapi::nvml_ctrl;
+        self.hwmon_boot_max_mc = 0;
+        self.hwmon_boot_crit_mc = 0;
         let Ok(mut p) = crate::ga10x_mem::params(16916) else {
             return;
         };
@@ -5392,18 +5442,19 @@ impl Ga10xGpu {
                 Err(_) => return,
             }
         }
-        // 0x2080_8546 thermal slowdown (0x0d) and shutdown (0x16) limits (24 bytes).
-        for ev in [0x0du8, 0x16u8] {
-            let b = &mut p.get()[..24];
+        // Keep the same S24.8 precision as the lazy probe. The whole-degree
+        // NVML parser discards half-degree thresholds before hwmon sees them.
+        for ev in [ht::THERMAL_EVENT_SLOWDOWN, ht::THERMAL_EVENT_SHUTDOWN] {
+            let b = &mut p.get()[..ht::LEN_THERMAL_EVENT_TEMP];
             fw::zero(b);
-            b[0] = ev;
-            match self.rm_control(c, s, 0x2080_8546, b) {
-                Ok(0) => {
-                    if let Some((id, temp_c)) = nvml_ctrl::parse_thermal_event_temp_c(b) {
-                        if id == 0x0d {
-                            self.hwmon_temp_max_c = temp_c;
-                        } else if id == 0x16 {
-                            self.hwmon_temp_crit_c = temp_c;
+            let _ = ht::encode_thermal_event_temp_req(b, ev);
+            match self.rm_control_with_copyback(c, s, ht::CMD_THERMAL_EVENT_TEMP, b) {
+                Ok((0, true)) if b[0] == ev => {
+                    if let Some(mc) = ht::decode_boot_thermal_event_temp(b) {
+                        if ev == ht::THERMAL_EVENT_SLOWDOWN {
+                            self.hwmon_boot_max_mc = mc;
+                        } else {
+                            self.hwmon_boot_crit_mc = mc;
                         }
                     }
                 }
@@ -5520,12 +5571,13 @@ impl Ga10xGpu {
             }
         }
 
-        let (temp_max_c, temp_crit_c) = if include_thermal_limits {
-            (self.hwmon_temp_max_c, self.hwmon_temp_crit_c)
+        let (temp_max_mc, temp_crit_mc) = if include_thermal_limits {
+            (self.hwmon_boot_max_mc, self.hwmon_boot_crit_mc)
         } else {
             (0, 0)
         };
 
+        // SAFETY: poll_telemetry_locked requires the caller to hold the RM API node lock.
         unsafe {
             crate::rmapi_node::ga10x_publish_telemetry(
                 self.gpu_id,
@@ -5536,8 +5588,8 @@ impl Ga10xGpu {
                 gpu_util,
                 mem_util,
                 power_cap_mw,
-                temp_max_c,
-                temp_crit_c,
+                temp_max_mc,
+                temp_crit_mc,
             );
         }
     }
@@ -7536,6 +7588,7 @@ fn boot(
         .ok_or(-28)?;
     slot.gpu_id.store(gpu_id, Ordering::Relaxed);
     slot.dma_leaked.store(false, Ordering::Relaxed);
+    slot.retirement_pending.store(false, Ordering::Release);
     slot.state.store(BOOTING, Ordering::Release);
     // recorded only here, once every check that refuses without touching the GPU has passed: an open refused
     // above (quarantine, no slot, a racing boot) does not use up the GPU's one GMCAPI boot
@@ -7998,7 +8051,7 @@ pub(crate) fn open(pci: *mut c_void, level: u32) -> Result<(), i32> {
         let pm_lost = matches!(park_err, EIO | ENODEV)
             || unsafe { crate::ga10x_mem::pci_gone(pci) };
         // SAFETY: Called with `nv_rs_rmapi_node_lock` and `nv_rs_rm_api_lock` unlocked, matching C lock order.
-        unsafe { crate::rmapi_node::revoke_runtime_bar1(gpu_id, pm_lost) };
+        let bar1_revoke_err = unsafe { crate::rmapi_node::revoke_runtime_bar1(gpu_id, pm_lost) };
         unsafe { nv_rs_rmapi_node_lock() };
         let end_res = if pm_lost {
             // Quarantine the slot BEFORE releasing dynamic BAR1 mappings so `unmap` issues
@@ -8007,13 +8060,22 @@ pub(crate) fn open(pci: *mut c_void, level: u32) -> Result<(), i32> {
             mark_suspend_teardown_skipped(gpu_id);
             // SAFETY: `nv_rs_rmapi_node_lock` is held above and the GPU slot is quarantined.
             unsafe { crate::rmapi_node::release_bar1_mappings_locked(gpu_id) };
+            crate::gsp_route::forget_gpu(gpu_id, None);
             Err(EIO)
+        } else if bar1_revoke_err != 0 {
+            // Reversible peer BAR1 drain failure on a live GPU: `revoke_runtime_bar1()`
+            // already rolled back readiness, cancelled quiesce, and marked retirement
+            // pending. Keep the slot ACTIVE (`dma_leaked = false`), preserve BAR1 mappings
+            // and the GSP route under live importers, and let a later stop/recovery retry
+            // cleanly once importers release their mappings.
+            Err(bar1_revoke_err)
         } else {
             // SAFETY: `nv_rs_rmapi_node_lock` is held above and GSP-RM is still live prior to `end()`.
             unsafe { crate::rmapi_node::release_bar1_mappings_locked(gpu_id) };
-            end(gpu_id, false)
+            let r = end(gpu_id, false);
+            crate::gsp_route::forget_gpu(gpu_id, None);
+            r
         };
-        crate::gsp_route::forget_gpu(gpu_id, None);
         unsafe { nv_rs_rmapi_node_unlock() };
         if park_err < 0 {
             return Err(park_err);
@@ -8206,6 +8268,28 @@ pub(crate) fn mark_suspend_teardown_skipped(gpu_id: u32) {
             s.state.store(BOOTING_SUSPEND_LOST, Ordering::Release);
         }
     }
+}
+
+pub(crate) fn mark_retirement_pending(gpu_id: u32) {
+    if gpu_id == 0 {
+        return;
+    }
+    for s in SLOTS.iter() {
+        if s.gpu_id.load(Ordering::Acquire) == gpu_id && s.state.load(Ordering::Acquire) != FREE {
+            s.retirement_pending.store(true, Ordering::Release);
+        }
+    }
+}
+
+pub(crate) fn retirement_pending(gpu_id: u32) -> bool {
+    if gpu_id == 0 {
+        return false;
+    }
+    SLOTS.iter().any(|s| {
+        s.gpu_id.load(Ordering::Acquire) == gpu_id
+            && s.state.load(Ordering::Acquire) != FREE
+            && s.retirement_pending.load(Ordering::Acquire)
+    })
 }
 
 /// Whether `gpu_id`'s GSP-RM ended without a confirmed stop (`teardown` kept its system memory)
@@ -8761,6 +8845,80 @@ mod tests {
                         confirmed,
                         "boot42 {boot42:#x}, bIsMigSupported {mig_supported}"
                     );
+                });
+            });
+        }
+    }
+
+    #[cfg(feature = "host")]
+    #[test]
+    fn boot_hwmon_preserves_fractional_thermal_limits() {
+        use nv_rs_core::gpu::hwmon_telemetry as ht;
+        let h = RM_CONTROL_HEADER_BYTES;
+        let mut policy = [0; RM_CONTROL_HEADER_BYTES + 8];
+        fw::wr32(&mut policy, h + 4, 260_000).unwrap();
+        let mut refused = [0; RM_CONTROL_HEADER_BYTES];
+        fw::wr32(&mut refused, 12, 0x56).unwrap();
+        let mut power = std::vec![0; h + ht::LEN_PMGR_PWR_MONITOR_GET_STATUS];
+        fw::wr32(&mut power, h + 8, 8_000).unwrap();
+        let event = |id, raw| {
+            let mut reply = [0; RM_CONTROL_HEADER_BYTES + ht::LEN_THERMAL_EVENT_TEMP];
+            reply[h] = id;
+            fw::wr32(&mut reply, h + 4, raw).unwrap();
+            reply
+        };
+        // R580 TU102 replies carry a half degree in both thresholds.
+        let slow = event(ht::THERMAL_EVENT_SLOWDOWN, 0x5b80);
+        let stop = event(ht::THERMAL_EVENT_SHUTDOWN, 0x5e80);
+        let invalid = event(ht::THERMAL_EVENT_SHUTDOWN, u32::MAX);
+        let whole = event(ht::THERMAL_EVENT_SLOWDOWN, 99 << 8);
+        let read_limits = || {
+            let (mut max, mut crit) = (0, 0);
+            // SAFETY: the fixture stores two integers through live, distinct pointers.
+            let valid = unsafe { fixture_hwmon_sample_limits(&mut max, &mut crit) };
+            (valid, max, crit)
+        };
+        let _lock = crate::rmapi_node::lock_test_engine_pool();
+        let _node = crate::rmapi_node::test_rmapi_node();
+        for (a, b, bits, max, crit) in [
+            (&slow[..], &stop[..], ht::VALID_TEMP_MAX | ht::VALID_TEMP_CRIT, 91_500, 94_500),
+            (&event(ht::THERMAL_EVENT_SLOWDOWN, 29 << 8)[..],
+             &event(ht::THERMAL_EVENT_SHUTDOWN, 0x9680)[..],
+             ht::VALID_TEMP_MAX | ht::VALID_TEMP_CRIT, 29_000, 150_500),
+            (&refused[..], &stop[..], ht::VALID_TEMP_CRIT, 0, 94_500),
+            (&whole[..], &invalid[..], ht::VALID_TEMP_MAX, 99_000, 0),
+            (&slow[..h + 8], &slow[..], 0, 0, 0), // short reply and wrong event
+        ] {
+            // One successful TGP index and no PMGR mask. Only board power
+            // answers in the first live poll and the following refresh.
+            let poll: [&[u8]; 5] = [&refused, &refused, &refused, &power, &refused];
+            let replies: std::vec::Vec<_> = [&policy[..], &refused[..], a, b]
+                .into_iter()
+                .chain(poll)
+                .chain(poll)
+                .map(|r| (function::GSP_RM_CONTROL, r))
+                .collect();
+            ga10x_gsp::with_test_rm_replies(&replies, |gsp| {
+                let gpu = 0x0007_0a02;
+                with_test_control_gpu(gpu, gsp, || {
+                    let g = get(gpu).unwrap();
+                    g.init_telemetry();
+                    // SAFETY: this serial host test holds no node lock and can sleep.
+                    let _guard = unsafe { crate::rmapi_node::RmapiNodeLockGuard::acquire() };
+                    g.poll_telemetry_locked(true);
+                    assert_eq!(read_limits(), (ht::VALID_POWER | bits, max, crit));
+                    // SAFETY: the guard holds the RM API node lock for publication.
+                    unsafe {
+                        crate::rmapi_node::ga10x_publish_telemetry(
+                            gpu, None, None, None, None, None, None, 0, 92_250, 96_750,
+                        );
+                    }
+                    g.poll_telemetry_locked(false);
+                    assert_eq!(read_limits(), (ht::VALID_POWER, 0, 0));
+                    let (mut stored_max, mut stored_crit) = (0, 0);
+                    // SAFETY: both output pointers are live and distinct.
+                    unsafe { fixture_hwmon_stored_limits(&mut stored_max, &mut stored_crit) };
+                    assert_eq!((stored_max, stored_crit), (92_250, 96_750));
                 });
             });
         }

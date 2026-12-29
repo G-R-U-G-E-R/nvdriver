@@ -60,7 +60,10 @@ def provider_exports(path: Path) -> dict[str, int | None]:
                 at = int(value, 16)
                 if at + 4 > size:
                     raise ValueError(f"{path}: {name} lies outside its section")
-                crc = int.from_bytes(data[offset + at : offset + at + 4], "little")
+                word = data[offset + at : offset + at + 4]
+                if len(word) != 4:
+                    raise ValueError(f"{path}: truncated CRC for {name}")
+                crc = int.from_bytes(word, "little")
             crcs[name[len(_CRC):]] = crc
     return {symbol: crcs.get(symbol) for symbol in exports}
 

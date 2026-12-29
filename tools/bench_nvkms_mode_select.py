@@ -29,8 +29,12 @@ fn main(){
 '''
 def sha(x):return hashlib.sha256(x).hexdigest()
 def validate_oracle(proof):
- if proof['baseline'] != proof['candidate'] or len(proof['baseline'].splitlines()) != 32768:
-  raise ValueError('differential oracle output mismatch or incomplete coverage')
+    baseline = proof['baseline']
+    rows = baseline.splitlines(keepends=True)
+    record = re.compile(rb'-?[0-9]+:NvkmsModeTiming \{ [^{}\r\n]+ \}\n')
+    if (baseline != proof['candidate'] or len(rows) != 32768
+            or any(not record.fullmatch(row) for row in rows)):
+        raise ValueError('differential oracle output mismatch or incomplete coverage')
 
 
 def _run_rustc(cmd):

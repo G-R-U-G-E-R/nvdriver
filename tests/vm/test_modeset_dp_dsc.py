@@ -6747,6 +6747,7 @@ static u32 nv_rs_modeset_gsp_bind_ctxdma(u32 g, u32 c, u32 ch, u32 ct) {{
 }}
 
 {init_disp_query}
+{extract_function(src, "static u32 kms_register_sysmem_ctxdma(")}
 {init_disp_fn}
 
 int main(void) {{

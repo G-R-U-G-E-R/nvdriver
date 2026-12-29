@@ -1171,12 +1171,12 @@ def check_hwmon(nv, st):
         if not 0 <= ints[f] <= 100:
             raise RuntimeError(f"{f}={ints[f]} out of range")
     note = " ".join(f"{k}={v}" for k, v in ints.items()) + f" pstate={pstate}"
-    if nv is not None:
-        t = nv.uint("nvmlDeviceGetTemperature", ctypes.c_int(0))
-        if abs(t - ints["temp1_input"] / 1000) > 15:
-            raise RuntimeError(f"hwmon temp {ints['temp1_input'] / 1000}C disagrees with NVML {t}C by >15C")
-        note += f" nvml_temp={t}C"
-    return note
+    if nv is None:
+        raise Skip(f"{note}: NVML temperature unavailable (comparison not checked)")
+    t = nv.uint("nvmlDeviceGetTemperature", ctypes.c_int(0))
+    if abs(t - ints["temp1_input"] / 1000) > 15:
+        raise RuntimeError(f"hwmon temp {ints['temp1_input'] / 1000}C disagrees with NVML {t}C by >15C")
+    return f"{note} nvml_temp={t}C"
 
 
 class ProcView:

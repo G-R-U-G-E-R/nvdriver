@@ -96,6 +96,11 @@ pub const CONTROL_FLAG_SERIALIZED: u32 = 4;
 /// `RMCTRL_FLAGS_COPYOUT_ON_ERROR` (620.85.02 `control.h:263`): a failed control still copies its parameters out.
 pub const RMCTRL_COPYOUT_ON_ERROR: u32 = 0x800;
 
+/// Controls that wait for GSP-RM without the RM API node's lock under `lock_park` (stock divergence SD-3145):
+/// 580.178.04 takes its API lock in READ mode for each, and no host state or kept answer follows its reply.
+/// It is run twice on the same buffers: it may not write them before it waits, and its reply fits one record.
+pub const PARKED_CONTROLS: [u32; 1] = [crate::rmapi::ctrl_ext4::CMD_PERF_A0D1];
+
 /// Owner tag for in-kernel RM API callers (`rm_kernel_rmapi_op` / `nvidia-modeset`).
 pub const KERNEL_MODESET_OWNER: u64 = 0x4d4f_4445_5345_5400;
 

@@ -11,3 +11,11 @@ class ReviewRegressionTests(unittest.TestCase):
  def test_invalid(self):
   for p in [[],[{'baseline':[0],'candidate':[1]}]*2,[{'baseline':[float('nan')],'candidate':[1]}]*2]:
    with self.assertRaises(ValueError):mod.summarize_pairs(p)
+ def test_incomplete_pairs(self):
+  complete = {'baseline': [1, 2], 'candidate': [1, 2]}
+  for partial, message in (
+      ({'baseline': [1, 2]}, 'pair 2: missing baseline or candidate'),
+      ({'baseline': [1, 2], 'candidate': [1]}, 'pair 2: .*sample counts differ'),
+  ):
+   with self.subTest(partial=partial), self.assertRaisesRegex(ValueError, message):
+    mod.summarize_pairs([complete, partial])

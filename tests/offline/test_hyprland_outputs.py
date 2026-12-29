@@ -54,6 +54,35 @@ class HyprlandOutputTests(unittest.TestCase):
         matched = self.check_layout([self.standard, self.deep], [self.side, self.deep])
         self.assertEqual(matched.returncode, 0, matched.stderr)
 
+    def test_layout_matches_by_name_after_canvas_translation(self):
+        baseline = [self.main, self.side]
+        translated = [dict(output, x=output["x"] - 3000, y=output["y"] + 200)
+                      for output in reversed(baseline)]
+        result = self.check_layout(translated, baseline)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), baseline)
+
+        swapped = [dict(self.main, x=self.side["x"]), dict(self.side, x=self.main["x"])]
+        result = self.check_layout(swapped, baseline)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("DP-1: expected x", result.stderr)
+        self.assertEqual(result.stdout, "")
+
+    def test_missing_or_inactive_output_does_not_publish_a_snapshot(self):
+        baseline = [self.main, self.side]
+        for monitors, diagnostic in (
+            ([], "expected a nonempty array"),
+            ([self.main], "expected outputs"),
+            ([self.main, dict(self.side, disabled=True)], "HDMI-A-1: output not active"),
+            ([self.main, dict(self.side, dpmsStatus=False)], "HDMI-A-1: output not active"),
+            ([self.main, dict(self.side, name=self.main["name"])], "duplicate output name"),
+        ):
+            with self.subTest(monitors=monitors):
+                result = self.check_layout(monitors, baseline)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn(diagnostic, result.stderr)
+                self.assertEqual(result.stdout, "")
+
     def test_malformed_color_fields_are_not_saved(self):
         for values in (dict(currentFormat=True), dict(colorManagementPreset="   ")):
             with self.subTest(values=values):

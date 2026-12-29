@@ -3038,6 +3038,11 @@ pub fn any_active_session() -> bool {
     unsafe { (*ptr::addr_of!(GSP_SESSIONS)).any_active() }
 }
 
+pub fn has_live_session(gpu_id: u32) -> bool {
+    let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
+    pool.by_gpu_mut(gpu_id).is_some()
+}
+
 /// Sends `UNLOADING_GUEST_DRIVER` (`0x2f`) and tears down the live GSP-RM session for `gpu_id`.
 /// Returns `true` when GSP Falcon reset/stop was confirmed (or no session/quarantine exists),
 /// and `false` (recording permanent unresolved DMA quarantine) if teardown failed to confirm stop.

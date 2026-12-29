@@ -63,6 +63,18 @@ class TensorPtxTests(unittest.TestCase):
                 expected = 64 * 8 * 512 * 16 * 4 * flops_per_mma / 1e-3 / 1e12
                 self.assertAlmostEqual(report["median_tflops"], expected, places=2)
 
+    def test_invalid_timing_sample_makes_the_comparison_inconclusive(self):
+        for times in ([], [0.0, 0.001, 0.001], [-0.001, 0.001, 0.001],
+                      [float("inf"), 0.001, 0.001], [0.001, 0.001, float("nan")]):
+            with self.subTest(times=times):
+                report, median = TOOL["summarize_timings"](times, 1_000_000)
+                self.assertEqual(report, {
+                    "median_ms": None, "best_ms": None,
+                    "median_tflops": None, "best_tflops": None,
+                })
+                for pair in ((median, 0.001), (0.001, median)):
+                    self.assertEqual(TOOL["compute_ratio_and_rate"](*pair), (None, "inconclusive"))
+
     @unittest.skipUnless(shutil.which("ptxas"), "CUDA assembler unavailable")
     def test_assemble_for_supported_devices(self):
         arch_help = subprocess.check_output(["ptxas", "--help"], text=True, timeout=PTXAS_TIMEOUT)

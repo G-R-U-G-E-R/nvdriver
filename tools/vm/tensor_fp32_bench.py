@@ -175,16 +175,18 @@ DONE:
 
 
 def compute_ratio_and_rate(
-    fp32_median_s: float, fp16_median_s: float
+    fp32_median_s: float | None, fp16_median_s: float | None
 ) -> tuple[float | None, str]:
     """Computes FP32/FP16 throughput ratio from unrounded median GPU times.
 
     Both modes execute identical FLOPs, so throughput(fp32) / throughput(fp16) ==
     fp16_median_s / fp32_median_s. Returns `(None, "inconclusive")` if either median
-    is non-positive or non-finite.
+    is missing, non-positive or non-finite.
     """
     if (
-        not math.isfinite(fp32_median_s)
+        fp32_median_s is None
+        or fp16_median_s is None
+        or not math.isfinite(fp32_median_s)
         or not math.isfinite(fp16_median_s)
         or fp32_median_s <= 0.0
         or fp16_median_s <= 0.0
@@ -206,7 +208,7 @@ def run_kernel(
     inner_unroll: int,
     repeats: int,
     k: int,
-) -> tuple[dict[str, float | None], float]:
+) -> tuple[dict[str, float | None], float | None]:
     mod = c_void_p()
     err_buf = ctypes.create_string_buffer(4096)
     opts = (c_int * 2)(CU_JIT_ERROR_LOG_BUFFER, CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES)
@@ -260,6 +262,14 @@ def run_kernel(
         if ev_start.value:
             cu.cuEventDestroy_v2(ev_start)
         ck(cu.cuModuleUnload(mod), "cuModuleUnload")
+    return summarize_timings(times_s, flops_per_run)
+
+
+def summarize_timings(
+    times_s: list[float], flops_per_run: int
+) -> tuple[dict[str, float | None], float | None]:
+    if not times_s or any(not math.isfinite(time) or time <= 0 for time in times_s):
+        return dict.fromkeys(("median_ms", "best_ms", "median_tflops", "best_tflops")), None
     median_s = float(statistics.median(times_s))
     best_s = float(min(times_s))
     median_tflops = (

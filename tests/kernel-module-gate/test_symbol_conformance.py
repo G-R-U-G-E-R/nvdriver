@@ -330,6 +330,22 @@ class TestSymbolConformance(unittest.TestCase):
         # stock modeset and bridge CRCs for nvidia_get_rm_ops are equal, so crc_mismatches stays empty.
         self.assertEqual(report["crc_mismatches"], [])
 
+    def test_modeset_checks_shared_import_crc_in_each_consumer(self) -> None:
+        symbol = "nvidia_get_rm_ops"
+        for drm_crc in ("0xfb08ecf0", "0x11111111", None):
+            with self.subTest(drm_crc=drm_crc):
+                inputs = self._modeset_base_inputs()
+                inputs["stock_drm_und"].add(symbol)
+                if drm_crc is not None:
+                    inputs["stock_drm_crcs"][symbol] = drm_crc
+                report = ms_check.evaluate_conformance(**inputs)
+                matches = drm_crc == "0xfb08ecf0"
+                self.assertEqual(report["passed"], matches)
+                self.assertEqual(report["exact_crc_match_count"], int(matches))
+                if not matches:
+                    self.assertEqual(report["unexpected_crc_mismatches"][0]["consumer"], "stock_drm")
+                    self.assertEqual(report["unexpected_crc_mismatches"][0]["stock_crc"], drm_crc)
+
     def test_explicit_crc_exception_requires_both_values(self) -> None:
         cases = [
             (uvm_check, self._uvm_base_inputs(), "stock_uvm_crcs", "nvUvmInterfaceSym00"),

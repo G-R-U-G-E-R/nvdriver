@@ -19,7 +19,8 @@ SRC='src/nvidia/src/gpu/gsp_image.rs'
 
 def sha(x):return hashlib.sha256(x).hexdigest()
 def validate_oracle(proof):
- if proof['baseline'] != proof['candidate'] or len(proof['baseline'].splitlines()) < 1024:
+ cases={line.partition(b':')[0] for line in proof['baseline'].splitlines() if b':' in line}
+ if proof['baseline'] != proof['candidate'] or cases != {str(i).encode() for i in range(1024)}:
   raise ValueError('differential oracle output mismatch or incomplete coverage')
 
 def git_blob(revision,path):

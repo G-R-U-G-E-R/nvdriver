@@ -33,9 +33,15 @@ class ReviewRegressionTests(unittest.TestCase):
   kill.assert_called_once_with(1234, signal.SIGKILL)
   proc.wait.assert_called_once_with(timeout=1)
  def test_oracle(self):
-  good=b'x\n'*32768;mod.validate_oracle({'baseline':good,'candidate':good})
+  row = b'0:NvkmsModeTiming { pixel_clock_khz: 17 }\n'
+  good = row * 32768
+  mod.validate_oracle({'baseline': good, 'candidate': good})
   for a,b in [(good,good+b'wrong'),(b'',b'')]:
    with self.assertRaises(ValueError):mod.validate_oracle({'baseline':a,'candidate':b})
+  for tail in (b'\n', row[:-3] + b'\n', row.rstrip(b'\n')):
+   with self.subTest(tail=tail), self.assertRaises(ValueError):
+    incomplete = row * 32767 + tail
+    mod.validate_oracle({'baseline': incomplete, 'candidate': incomplete})
 
  def test_current_fixture(self):
   source=(mod.ROOT/mod.SRC).read_bytes()

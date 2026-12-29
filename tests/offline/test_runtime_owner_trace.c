@@ -78,7 +78,8 @@ void record(struct nv_rs_pci *pci, unsigned char tag)
 #define smp_load_acquire(p) (*(p))
 #define atomic_read(p) (*(p))
 #define dev_err(...) ((void)0)
-#define dev_warn(...) ((void)0)
+static inline void _ignore_warn(const char *fmt, ...) { (void)fmt; }
+#define dev_warn(dev, ...) (false ? _ignore_warn(__VA_ARGS__) : (void)0)
 #define jiffies 1UL
 #define time_before(a, b) ((a) < (b))
 #define time_after_eq(a, b) ((a) >= (b))

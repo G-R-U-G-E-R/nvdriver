@@ -1,11 +1,14 @@
 """Offline host-compiled tests for HDMI/DP audio ELD parsing and RM control payloads."""
 
 from pathlib import Path
-import re
 import subprocess
 import sys
 import tempfile
 import unittest
+
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _modeset_source import extract_function  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT / "tests/vm") not in sys.path:
@@ -15,16 +18,6 @@ from cc_helper import cc_cmd, run_probe  # noqa: E402
 DRM_C = ROOT / "kernel-open/nvidia-drm/nvidia_rs_drm.c"
 MODESET_C = ROOT / "kernel-open/nvidia-modeset/nvidia_rs_modeset.c"
 MODESET_IFACE_C = ROOT / "kernel-open/nvidia/modeset_iface_exports.c"
-
-
-def extract_function(source: str, signature_prefix: str) -> str:
-    pattern = re.compile(
-        rf"(?m)^{re.escape(signature_prefix)}[^;]*?\n\{{[\s\S]*?\n\}}$"
-    )
-    match = pattern.search(source)
-    if match is None:
-        raise AssertionError(f"function not found: {signature_prefix}")
-    return match.group(0)
 
 
 class ModesetAudioEldTests(unittest.TestCase):

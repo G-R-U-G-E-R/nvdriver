@@ -192,6 +192,25 @@ impl HwmonSample {
         s
     }
 
+    /// Add a decoded limit in millidegrees. Zero denotes an unavailable
+    /// boot reading and must not replace a limit learned from a later reply.
+    pub fn set_thermal_limit_mc(&mut self, event: u8, mc: i32) {
+        if mc <= 0 {
+            return;
+        }
+        match event {
+            THERMAL_EVENT_SLOWDOWN => {
+                self.temp_max_mc = mc;
+                self.valid_mask |= VALID_TEMP_MAX;
+            }
+            THERMAL_EVENT_SHUTDOWN => {
+                self.temp_crit_mc = mc;
+                self.valid_mask |= VALID_TEMP_CRIT;
+            }
+            _ => {}
+        }
+    }
+
     /// Populates `temp_mc` and `VALID_TEMP` in-place when `c` is in `1..=150` °C.
     pub fn set_temp_c(&mut self, c: u32) {
         if c > 0 && c <= 150 {
@@ -515,12 +534,18 @@ pub fn encode_thermal_event_temp_req(buf: &mut [u8], event_id: u8) -> bool {
 
 /// Decodes a thermal limit (m°C) from a `0x2080_8546` reply.
 pub fn decode_thermal_event_temp(buf: &[u8]) -> Option<i32> {
-    if buf.len() < 8 {
-        return None;
-    }
+    decode_thermal_limit(buf, 30_000..=150_000)
+}
+
+/// Boot historically validated the truncated whole degrees in 1..=150.
+pub fn decode_boot_thermal_event_temp(buf: &[u8]) -> Option<i32> {
+    decode_thermal_limit(buf, 1_000..=150_999)
+}
+
+fn decode_thermal_limit(buf: &[u8], range: core::ops::RangeInclusive<i64>) -> Option<i32> {
     let raw = rd32(buf, 0x04)? as i32;
     let mc = fxp24_8_to_millic_i64(raw);
-    if (30_000..=150_000).contains(&mc) {
+    if range.contains(&mc) {
         Some(mc as i32)
     } else {
         None
