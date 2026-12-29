@@ -147,7 +147,7 @@ int main(void) {
         assert(result.first_connector_id == 55 && result.first_crtc_id == 79);
         assert(result.first_mode.hdisplay == 1920);
         atomic_plane = 0;
-        (void)check_atomic_modeset_vblank(-1, &result);
+        (void)check_atomic_modeset_vblank(-1, &result, -1, 0);
         assert(atomic_plane == 33);
     }
     /* connector filter: matching name selects 55, a non-matching name selects nothing */

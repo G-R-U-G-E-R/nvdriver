@@ -107,6 +107,50 @@ class RelocatedNvKmsTableTest(unittest.TestCase):
                 with self.assertRaises(RuntimeError):
                     mod.nvkms_param_sizes(self.fixture(pathlib.Path(t),32,count,section))
 
+    def test_fliplock_request_evidence_does_not_certify_hardware_lock(self):
+        mod = self.load_generator()
+        with tempfile.TemporaryDirectory() as t:
+            root = mod.ROOT = pathlib.Path(t)
+            (root / 'nvidia-modeset.ko').touch()
+            sizes = [0] * 66
+            sizes[59:61] = [20, 328]
+            modeset = 'kernel-open/nvidia-modeset/nvidia_rs_modeset.c'
+            ffi = 'src/nvidia/kernel/modeset_ffi.rs'
+            core = 'src/nvidia/src/nvkms/fliplock.rs'
+            probe = 'tests/vm/test_nvkms_fliplock.py'
+            for name in (modeset, ffi, core, 'src/nvidia/src/nvkms/mod.rs', probe):
+                (root / name).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy(ROOT / name, root / name)
+
+            def audit():
+                with mock.patch.object(mod, 'nvkms_param_sizes', return_value=sizes):
+                    rows = mod.audit_nvkms(root, root)
+                self.assertEqual(rows[59]['id'], '59:NVKMS_IOCTL_NOTIFY_VBLANK')
+                self.assertEqual(rows[60]['id'], '60:NVKMS_IOCTL_SET_FLIPLOCK_GROUP')
+                self.assertEqual(rows[60]['status'], 'PARTIAL')
+                self.assertIn('SD-15', rows[60]['note'])
+                return rows[60]
+
+            self.assertIn(probe, audit()['verification'])
+            for name, old, new in (
+                (modeset, 'rc = nv_rs_nvkms_fliplock_set(', 'return -EINVAL; /* nv_rs_nvkms_fliplock_set( */ unused('),
+                (modeset, 'kms_fliplock_resolve, kms_fliplock_idle', 'kms_fliplock_resolve, NULL'),
+                (modeset, 'kms_channel_idle(live,', 'always_idle(live,'),
+                (modeset, 'nv_rs_nvkms_fliplock_remove((u64)(uintptr_t)dev, mask)', '(void)mask'),
+                (ffi, '.set(&group,', '.unrelated(&group,'),
+                (core, 'pub fn set(', 'pub fn unrelated('),
+                (probe, 'def test_native_registration(', 'def disabled('),
+            ):
+                with self.subTest(name=name, old=old):
+                    path = root / name
+                    original = path.read_text()
+                    self.assertIn(old, original)
+                    path.write_text(original.replace(old, new))
+                    self.assertIsNone(audit()['verification'])
+                    path.write_text(original)
+            (root / probe).unlink()
+            self.assertIsNone(audit()['verification'])
+
 
 class RmClassesAuditTest(unittest.TestCase):
     def load_generator(self):

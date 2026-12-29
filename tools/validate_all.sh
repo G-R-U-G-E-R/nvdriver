@@ -381,6 +381,7 @@ for t in gpu_firmware_owner lsf_image_owner; do needs=host_rlibs secs=3 step tes
 step ctrl_ext_commands python3 tools/check_ctrl_ext_commands.py
 step check_silent_errors python3 tests/silent-errors/test_check_silent_errors.py
 secs=8 warn_step silent_errors "; 0 fatal" python3 tools/check_silent_errors.py --warn-only
+step test_nvkms_fliplock python3 tests/vm/test_nvkms_fliplock.py
 step test_nvkms_idle_base_channel python3 tests/vm/test_nvkms_idle_base_channel.py
 step test_drm_bar1_wc python3 tests/modeset/test_drm_bar1_wc.py
 needs=kernel_rlibs cpus=2 gib=2 secs=70 step modules make modules

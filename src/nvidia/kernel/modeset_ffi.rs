@@ -2166,7 +2166,7 @@ pub extern "C" fn nv_rs_nvkms_param_size_580(cmd: u32) -> u32 {
     nv_rs_core::nvkms::param_size_580(cmd)
 }
 
-/// FFI entry point for `nvidia_rs_modeset.ko`: the `paramsSize` of SET_MODE or FLIP (580's `cmd`) for a client of the
+/// FFI entry point for `nvidia_rs_modeset.ko`: the `paramsSize` of SET_MODE, FLIP or SET_FLIPLOCK_GROUP for a client of the
 /// release `abi` (`NV_RS_KMS_CLIENT_*`), 0 for another command ([`nv_rs_core::nvkms::ClientRelease::param_size`]).
 #[unsafe(no_mangle)]
 pub extern "C" fn nv_rs_nvkms_param_size(cmd: u32, abi: u32) -> u32 {
@@ -3450,6 +3450,63 @@ static mut NVKMS_SWAP_GROUPS: nv_rs_core::nvkms::state::SwapGroupRegistry =
     nv_rs_core::nvkms::state::SwapGroupRegistry::new();
 static mut NVKMS_DISP_CTRL: nv_rs_core::nvkms::state::DisplayControlState =
     nv_rs_core::nvkms::state::DisplayControlState::new();
+
+// Device lifetime, unlike the per-file registries above. The exclusive side
+// of nv_rs_fliplock_gate excludes all invalidations during an RM query.
+static mut FLIPLOCK: nv_rs_core::nvkms::fliplock::Requests =
+    nv_rs_core::nvkms::fliplock::Requests::new();
+
+/// # Safety
+/// The caller holds nv_rs_modeset_owner_lock and the file lock.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_nvkms_fliplock_scope(file: u64, device: u32, handle: u32) -> u32 {
+    // SAFETY: the owner lock excludes all permission table mutations.
+    unsafe { (&*ptr::addr_of!(NVKMS_PERMS)).fliplock_scope(file, device, handle) }
+}
+
+/// # Safety
+/// `req` is a kernel snapshot of `words` initialized u32s. The caller holds
+/// nv_rs_fliplock_gate for writing, the owner lock and the file lock. Both
+/// callbacks are synchronous and cannot reenter the request registry.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_nvkms_fliplock_set(
+    abi: u32,
+    req: *const u32,
+    words: u32,
+    file: u64,
+    resolve: extern "C" fn(u64, u32, *mut u32) -> u64,
+    idle: extern "C" fn(u64) -> bool,
+) -> i32 {
+    use nv_rs_core::nvkms::{fliplock, ClientRelease, EPERM};
+    let release = ClientRelease::from_abi(abi);
+    if req.is_null() || words != release.param_size(60) / 4 - 1 {
+        return EPERM;
+    }
+    // SAFETY: the validated length only covers the immutable input snapshot.
+    let input = unsafe { slice::from_raw_parts(req, words as usize) };
+    let mut group = fliplock::Group::default();
+    let result = group.decode(release, input, |handle| {
+        let mut heads = 0;
+        let key = resolve(file, handle, &mut heads);
+        (key != 0).then_some(fliplock::Display::new(key, heads))
+    });
+    if let Err(e) = result {
+        return e;
+    }
+    // SAFETY: exclusive gate held through all the RM queries and publication.
+    let requests = unsafe { &mut *ptr::addr_of_mut!(FLIPLOCK) };
+    requests
+        .set(&group, |key| idle(key))
+        .map_or_else(|e| e, |()| 0)
+}
+
+/// # Safety
+/// The caller holds nv_rs_fliplock_gate for reading and nv_rs_kms_lock.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_nvkms_fliplock_remove(key: u64, heads: u32) {
+    // SAFETY: the gate excludes registration; the KMS lock serializes removals.
+    unsafe { (*ptr::addr_of_mut!(FLIPLOCK)).remove(key, heads) };
+}
 
 /// The EDID that the C code read, of which at most 2,048 bytes are looked at.
 ///

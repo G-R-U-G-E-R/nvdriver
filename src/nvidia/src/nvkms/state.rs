@@ -561,6 +561,16 @@ impl PermissionTable {
             .reduce(|mask, scope| mask | scope)
     }
 
+    /// SET_FLIPLOCK_GROUP checks the open device itself. Another handle to
+    /// the same device, even on the same file, cannot use this acquisition.
+    pub fn fliplock_scope(&self, file: u64, device: u32, handle: u32) -> u32 {
+        self.acquires
+            .iter()
+            .filter(|a| a.acquirer_device_handle == handle)
+            .filter_map(|a| a.committed_sub_scope(file, device))
+            .fold(0, |mask, bits| mask | bits)
+    }
+
     // Walk each display back to an exclusive grant. The 64-bit visited set
     // bounds cycles without a kernel-stack array or a memset libcall.
     #[inline(never)]
@@ -2473,6 +2483,31 @@ pub const fn _state_error_codes_check() -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fliplock_requires_the_committed_sub_owner_handle() {
+        let mut pt = PermissionTable::new();
+        let mut payload = [0; PERM_PAYLOAD_BYTES];
+        payload[0] = 3;
+        for kind in [
+            PERM_TYPE_FLIPPING,
+            PERM_TYPE_MODESET,
+            PERM_TYPE_SUB_OWNERSHIP,
+        ] {
+            pt.grant(10, 1, 0, 20, kind, &payload).unwrap();
+            let (_, token) = pt.acquire(30, 2, 0, 20, &mut payload).unwrap();
+            assert_eq!(pt.fliplock_scope(30, 0, 2), 0);
+            assert!(pt.commit_acquire(20, token));
+        }
+        assert_eq!(pt.fliplock_scope(30, 0, 2), 3);
+        assert_eq!(pt.fliplock_scope(30, 0, 3), 0);
+        assert_eq!(pt.fliplock_scope(31, 0, 2), 0);
+        assert_eq!(pt.fliplock_scope(30, 1, 2), 0);
+        pt.revoke(10, 0, 1 << PERM_TYPE_SUB_OWNERSHIP, 1).unwrap();
+        assert_eq!(pt.fliplock_scope(30, 0, 2), 2);
+        pt.release_device(30, 2);
+        assert_eq!(pt.fliplock_scope(30, 0, 2), 0);
+    }
 
     #[test]
     fn permissions_grant_acquire_revoke_lifecycle() {

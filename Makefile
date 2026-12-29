@@ -142,6 +142,7 @@ check:
 	cd $(ROOT) && python3 tests/vm/test_modeset_vblank_period.py
 	cd $(ROOT) && python3 tests/vm/test_nvkms_boot_displays.py
 	cd $(ROOT) && python3 tests/vm/test_nvkms_connector_names.py
+	cd $(ROOT) && python3 tests/vm/test_nvkms_fliplock.py
 	cd $(ROOT) && python3 tests/vm/test_nvkms_idle_base_channel.py
 	cd $(ROOT) && python3 tests/vm/test_nvkms_mode_frequency.py
 	cd $(ROOT) && python3 tests/vm/test_nvkms_mode_image_size.py

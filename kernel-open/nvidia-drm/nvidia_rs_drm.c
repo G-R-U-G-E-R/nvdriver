@@ -5004,6 +5004,7 @@ static void nv_rs_crtc_atomic_flush_kms(struct drm_crtc *crtc,
 		commit.head = to_nv_crtc(crtc)->head;
 		commit.enable = 1;
 		commit.tearing = crtc_state->async_flip ? 1 : 0;
+		commit.modeset = drm_atomic_crtc_needs_modeset(crtc_state);
 
 		/* Resolve active connector's dpy_id, signal type, and SOR index. */
 		for (ci = 0; ci < nv_dev->num_connectors; ci++) {

@@ -46,6 +46,7 @@ HEAD = r"""
 #include <stdint.h>
 #include <string.h>
 typedef uint32_t u32;
+typedef uint64_t u64;
 struct list_head { struct list_head *next, *prev; };
 #define LIST_HEAD(name) struct list_head name = { &(name), &(name) }
 #define list_for_each_entry(pos, head, member) \
@@ -93,6 +94,13 @@ static struct nv_rs_kms_device old, successor, other, *drm_ref;
 #define OTHER_GPU 0x200U
 static struct nv_rs_modeset_file a, b;
 static u32 drm_probes, step, owner_released, waiters_cancelled;
+static struct nv_rs_kms_device *retired;
+
+static void nv_rs_nvkms_fliplock_remove(u64 key, u32 heads)
+{
+    assert(nv_rs_kms_lock.held && heads == ~0U && !retired);
+    retired = (struct nv_rs_kms_device *)(uintptr_t)key;
+}
 
 static void kms_close_device(struct nv_rs_kms_device *dev)
 {
@@ -128,6 +136,8 @@ static struct nv_rs_kms_device *get(struct nv_rs_kms_device *dev) { return kms_d
 static void drm_remove(u32 gpu_id)
 {
     assert(step == 0 && drm_ref->gpu_id == gpu_id && drm_ref->removing && !get(drm_ref));
+    assert(retired == drm_ref);
+    retired = NULL;
     step = 1U;
     kms_close_device(drm_ref);
     drm_ref = NULL;
@@ -218,6 +228,7 @@ int main(void)
 
     /* A device keeps its mark when later removals push its GPU out of the table. */
     kms_set_gpu_removing(OTHER_GPU, true);
+    assert(retired == &other);
     for (u32 i = 0; i < NV_RS_KMS_MAX_GPUS; i++)
         kms_set_gpu_removing(0x1000U + i, true);
     mutex_lock(&nv_rs_kms_lock);

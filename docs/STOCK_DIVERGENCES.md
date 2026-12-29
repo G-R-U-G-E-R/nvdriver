@@ -2685,14 +2685,24 @@ Existing entries keep their original numbers.
   `kms_restore_disp_instmem`).
 - **Status:** open.
 
-### SD-15: SET_FLIPLOCK_GROUP is refused
+### SD-15: SET_FLIPLOCK_GROUP registers requests without physical cross-GPU raster lock
 - **Stock:** 580 command 60 validates ownership and active heads, checks channel idleness, and replaces overlapping requests. A request can succeed before a matching hardware lock group exists. The Linux wrapper maps a false dispatch result to `-EPERM`. See the [binary analysis and oracle](../analysis/closed-driver-580/fliplock.md).
-- **nvdriver:** returns `-EINVAL` for every request, with a one-time warning for a non-null address and size 328. Both success and rejection differ from stock.
-- **Why:** nothing in `nvidia_rs_modeset` drives fliplock yet.
-- **Stock's likely reason:** guess: fliplock keeps multi-head flips from tearing across CRTCs that share a swap group.
-- **Suspect it when:** a multi-head or framelock client (nvidia-settings, a VR compositor) fails to lock flips; dmesg shows "SET_FLIPLOCK_GROUP ... refused".
-- **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`nv_rs_modeset_set_fliplock_group`).
-- **Status:** open.
+- **nvdriver:** registers or removes requests across up to eight devices (one display per KMS device). The 580
+  request ends at a zero display mask; the 615/620/621 request ends at a zero device handle. The selected heads
+  must be active and owned, or in the committed sub-owner scope of that handle. The registry uses a bounded pool
+  (one slot per possible active head). Registration does not enable physical synchronization. On physical displays
+  a detached or inconsistent head, a failed channel query or a pending method prevents replacement. The virtual
+  platform has no hardware channels. A real modeset, device removal or final close retires whole groups.
+- **Why:** this KAPI maps API head h to hardware head h and has no provider for cross-GPU raster groups. Stock
+  `_nv000074kms` requires an exact match, including all active hardware heads, before `_nv000158kms` can program
+  a multi-display group. Neither matching timings alone nor a successful request establishes such a group.
+- **Stock's likely reason:** guess: preserve a client's request across changes to the availability of video links
+  without synchronizing unrelated displays or reprogramming a busy channel.
+- **Suspect it when:** a multi-GPU client successfully requests fliplock but the displays still flip independently.
+- **Code:** `src/nvidia/src/nvkms/fliplock.rs` (`Group`, `Requests`), `kernel-open/nvidia-modeset/nvidia_rs_modeset.c`
+  (`nv_rs_modeset_set_fliplock_group`, `kms_fliplock_idle`, `kms_fliplock_commit_locked`).
+- **Status:** open for physical raster-group creation, programming and teardown. Request handling is covered by
+  `tests/vm/test_nvkms_fliplock.py` using synthetic heads and RM replies.
 
 ### SD-33: 620 clients cannot subscribe to NVKMS events
 - **Stock:** 620 `DECLARE_EVENT_INTEREST` selects the events a file queues, and `GET_NEXT_EVENT` drains them. `DECLARE_DYNAMIC_DPY_INTEREST` succeeds without doing anything (620.85.02 `nvkms.c`: `DeclareEventInterest`, `GetNextEvent`, `DeclareDynamicDpyInterest`).

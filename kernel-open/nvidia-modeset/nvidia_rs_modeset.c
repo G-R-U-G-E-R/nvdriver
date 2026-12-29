@@ -490,6 +490,7 @@ static bool nv_rs_sysfs_nvidia_modeset_linked;
 #define NV0073_CMD_SPECIFIC_SET_HDMI_ENABLE   0x00730273U
 #define NV0073_CMD_SPECIFIC_SET_OD_PACKET     0x00730288U
 #define NVC370_CMD_GET_CHANNEL_INFO           0xc3700104U
+#define NV5070_CMD_GET_CHANNEL_STATUS         0x5070010bU
 #define NV0073_CMD_SPECIFIC_SET_HDMI_AUDIO_MUTESTREAM 0x00730275U
 #define NV0073_CMD_SPECIFIC_OR_GET_INFO       0x0073028bU
 #define NV0073_CMD_SPECIFIC_SET_MONITOR_POWER 0x00730295U
@@ -1096,6 +1097,13 @@ static DEFINE_MUTEX(nv_rs_dp_sink_lock);
  * kms_close_device() is ALWAYS invoked with none of these locks held.
  */
 static DEFINE_MUTEX(nv_rs_modeset_owner_lock);
+/* A requested group can include a device the caller no longer has open.
+ * SET takes the write side under owner_lock -> f->lock, before nv_rs_kms_lock.
+ * Commits (under commit_lock), removal and final close (under open_lock) take
+ * the read side before nv_rs_kms_lock. They stay parallel across devices.
+ * Thus the ioctl can drop nv_rs_kms_lock for RM without losing a display or
+ * racing a channel submission. No write-side path takes commit_lock/open_lock. */
+static DECLARE_RWSEM(nv_rs_fliplock_gate);
 /* Lock order: nv_rs_drm_lifecycle_rwsem (outer, probe/remove/suspend/resume) ->
  * nv_rs_drm_cbs_rwsem (inner, vblank/hotplug). Splitting lifecycle from vblank
  * prevents cancel_delayed_work_sync() in gpu_remove -> kms_close_device from
@@ -1268,6 +1276,7 @@ static void kms_set_gpu_removing(u32 gpu_id, bool removing)
 	struct nv_rs_kms_device *dev;
 	u32 i;
 
+	down_read(&nv_rs_fliplock_gate);
 	mutex_lock(&nv_rs_kms_lock);
 	for (i = 0; i < nv_rs_kms_removing_count; i++) {
 		if (nv_rs_kms_removing_gpus[i] == gpu_id)
@@ -1288,13 +1297,16 @@ static void kms_set_gpu_removing(u32 gpu_id, bool removing)
 	}
 	if (removing) {
 		list_for_each_entry(dev, &nv_rs_kms_devices, link) {
-			if (dev->gpu_id == gpu_id)
+			if (dev->gpu_id == gpu_id) {
+				nv_rs_nvkms_fliplock_remove((u64)(uintptr_t)dev, ~0U);
 				dev->removing = true;
+			}
 		}
 		if (nv_rs_kms_creating && nv_rs_kms_creating_gpu == gpu_id)
 			nv_rs_kms_creating_removed = true;
 	}
 	mutex_unlock(&nv_rs_kms_lock);
+	up_read(&nv_rs_fliplock_gate);
 }
 
 static u32 kms_rm_control(u32 h_client, u32 h_object, u32 cmd, void *params, u32 size);
@@ -3573,13 +3585,16 @@ static void kms_put_device_locked(struct nv_rs_kms_device *dev)
 	u32 client_h = 0;
 	int i;
 
+	down_read(&nv_rs_fliplock_gate);
 	mutex_lock(&nv_rs_kms_lock);
 	if (dev->refcount > 1) {
 		dev->refcount--;
 		mutex_unlock(&nv_rs_kms_lock);
+		up_read(&nv_rs_fliplock_gate);
 		return;
 	}
 	dev->refcount = 0;
+	nv_rs_nvkms_fliplock_remove((u64)(uintptr_t)dev, ~0U);
 	list_del_init(&dev->link);
 	{
 		unsigned long flags;
@@ -3589,6 +3604,7 @@ static void kms_put_device_locked(struct nv_rs_kms_device *dev)
 		spin_unlock_irqrestore(&nv_rs_kms_closing_lock, flags);
 	}
 	mutex_unlock(&nv_rs_kms_lock);
+	up_read(&nv_rs_fliplock_gate);
 
 	for (i = 0; i < NV_RS_KMS_MAX_HEADS; i++) {
 		atomic_set(&dev->heads[i].vblank_enabled, 0);
@@ -5564,6 +5580,18 @@ static void kms_enable_hdmi_gsp(struct nv_rs_kms_device *dev, u32 dpy_id, bool e
 			 enable ? "enable" : "disable", dpy_id, st);
 }
 
+/* [D] 580.178.04 _nv002846kms and _nv002760kms: one GET on the display
+ * object. The last word is an enum on NvDisplay, status bits on EVO. */
+static int kms_channel_idle(struct nv_rs_kms_device *dev, u32 class, u32 instance, bool evo)
+{
+	u32 params[5] = { 0, class, instance, 0, 0 };
+	u32 cmd = evo ? NV5070_CMD_GET_CHANNEL_STATUS : NVC370_CMD_GET_CHANNEL_INFO;
+
+	if (kms_rm_control(dev->h_client, NV_KMS_H_NVDISPLAY, cmd, params, sizeof(params)))
+		return -EIO;
+	return evo ? !!(params[4] & 0x8013U) : params[4] == 1U;
+}
+
 /* Waits for RM to report the Core channel idle, as stock nvEvoIsChannelIdleC3. Until then the
  * new SOR route is not live and RM refuses packet and audio controls for it. */
 static bool kms_wait_core_idle_gsp(struct nv_rs_kms_device *dev)
@@ -5571,14 +5599,10 @@ static bool kms_wait_core_idle_gsp(struct nv_rs_kms_device *dev)
 	u32 tries;
 
 	for (tries = 0; tries < 250U; tries++) {
-		/* subDevice, channelClass, channelInstance, bIsChannelInDebugMode, channelState */
-		u32 params[5] = { 0, dev->caps.core_channel_class };
+		int idle = kms_channel_idle(dev, dev->caps.core_channel_class, 0, false);
 
-		if (kms_rm_control(dev->h_client, NV_KMS_H_NVDISPLAY,
-				   NVC370_CMD_GET_CHANNEL_INFO, params, sizeof(params)) != 0)
-			return false;
-		if (params[4] == 1U) /* STATE_IDLE */
-			return true;
+		if (idle)
+			return idle > 0;
 		usleep_range(1000, 2000);
 	}
 	return false;
@@ -8908,12 +8932,46 @@ static int kms_move_cursor(struct nv_rs_kms_device *dev, u32 head, s32 x, s32 y)
 	return 0;
 }
 
+/* A failed modeset can leave the last committed API state describing a
+ * detached head. Only the platform device (gpu_id 0) has no HW state. */
+static bool kms_fliplock_active(const struct nv_rs_kms_device *dev, u32 head)
+{
+	const struct nv_rs_kms_head_state *hs = &dev->heads[head];
+
+	return hs->active && (!dev->gpu_id ||
+		(hs->hw_active && !hs->hw_detach_pending && hs->hw_sor != NVDISP_SOR_NONE &&
+		 hs->hw_dpy_id == hs->dpy_id && !memcmp(&hs->hw_mode, &hs->mode, sizeof(hs->mode))));
+}
+
+/* Only a modeset dissolves the group; ordinary flips and cursor commits
+ * keep it. A failed transfer can already have detached a different head. */
+static void kms_fliplock_commit_locked(struct nv_rs_kms_device *dev,
+				       const struct nv_rs_kms_head_commit *commit,
+				       bool applied, u32 old_format)
+{
+	struct nv_rs_kms_head_state *hs = &dev->heads[commit->head];
+	u32 h, mask = 0;
+
+	lockdep_assert_held(&nv_rs_kms_lock);
+	if ((applied && (!commit->enable || commit->modeset || hs->dpy_id != commit->dpy_id ||
+			 memcmp(&hs->mode, &commit->mode, sizeof(hs->mode)))) ||
+	    nvdisp_fourcc_is_10bpc(old_format) != nvdisp_fourcc_is_10bpc(hs->hw_fb_format))
+		mask = 1U << commit->head;
+	for (h = 0; h < dev->num_heads && h < NV_RS_KMS_MAX_HEADS; h++) {
+		if (dev->heads[h].active && !kms_fliplock_active(dev, h))
+			mask |= 1U << h;
+	}
+	if (mask)
+		nv_rs_nvkms_fliplock_remove((u64)(uintptr_t)dev, mask);
+}
+
 static int kms_commit_head(struct nv_rs_kms_device *dev,
 			   const struct nv_rs_kms_head_commit *commit)
 {
 	struct nv_rs_kms_head_state *hs;
 	void __iomem *wait_win_ctrl = NULL;
 	u32 wait_win_put = 0;
+	u32 old_format;
 	bool win_off;
 	int ret;
 
@@ -8922,6 +8980,8 @@ static int kms_commit_head(struct nv_rs_kms_device *dev,
 
 	hs = &dev->heads[commit->head];
 	mutex_lock(&dev->commit_lock);
+	down_read(&nv_rs_fliplock_gate);
+	old_format = hs->hw_fb_format;
 	if (dev->h_client != 0U) {
 		mutex_lock(&nv_rs_kms_lock);
 		kms_dp_adopt_retained_cleanups_locked(dev);
@@ -8929,8 +8989,9 @@ static int kms_commit_head(struct nv_rs_kms_device *dev,
 	}
 	ret = kms_hw_commit_head(dev, commit, &wait_win_ctrl, &wait_win_put);
 	win_off = hs->hw_win_off;
+	mutex_lock(&nv_rs_kms_lock);
+	kms_fliplock_commit_locked(dev, commit, ret == 0, old_format);
 	if (ret == 0) {
-		mutex_lock(&nv_rs_kms_lock);
 		hs->active = commit->enable;
 		hs->dpy_id = commit->dpy_id;
 		if (commit->enable) {
@@ -8939,8 +9000,9 @@ static int kms_commit_head(struct nv_rs_kms_device *dev,
 			kms_vblank_sem_start(hs);
 			hs->flip_seq++;
 		}
-		mutex_unlock(&nv_rs_kms_lock);
 	}
+	mutex_unlock(&nv_rs_kms_lock);
+	up_read(&nv_rs_fliplock_gate);
 	mutex_unlock(&dev->commit_lock);
 	if (ret != 0 || !wait_win_ctrl)
 		return ret;
@@ -14643,16 +14705,102 @@ static long nv_rs_modeset_get_mux_state(struct nv_rs_modeset_file *f,
 	return 0;
 }
 
-/* shortcut: stock SetFlipLockGroup validates the 580 request and programs hardware fliplock
- * across the requested heads; nothing here drives fliplock, so every request is refused
- * (stock divergence SD-15). */
-static long nv_rs_modeset_set_fliplock_group(struct nv_rs_modeset_file *f,
-					     const struct nv_rs_kms_ioctl_params *p)
+/* The gate excludes head commits, final close and removal. f->lock pins
+ * the slot; only the identity of the underlying display survives the call. */
+static u64 kms_fliplock_resolve(u64 file, u32 handle, u32 *heads)
 {
-	if (p->address && p->size == (nv_rs_kms_client_since_615(f) ? 72u : 328u))
-		pr_warn_once("nvidia_rs_modeset: SET_FLIPLOCK_GROUP by %s refused: fliplock is not implemented (SD-15)\n",
-			     current->comm);
-	return -EINVAL;
+	struct nv_rs_modeset_file *f = (void *)(uintptr_t)file;
+	struct nv_rs_kms_device_slot *slot = nv_rs_modeset_find_device_locked(f, handle);
+	struct nv_rs_kms_device *dev;
+	u32 h, scope;
+
+	lockdep_assert_held(&nv_rs_modeset_owner_lock);
+	lockdep_assert_held(&f->lock);
+	if (!slot || !slot->handle_returned || slot->num_disps != 1 || !slot->kms_dev)
+		return 0;
+	dev = slot->kms_dev;
+	scope = nv_rs_modeset_is_owner_locked(f, slot) ? ~0U :
+		nv_rs_nvkms_fliplock_scope(file, slot->rm_device_id, handle);
+	if (!scope || slot->num_heads != dev->num_heads || dev->num_heads > NV_RS_KMS_MAX_HEADS)
+		return 0;
+	mutex_lock(&nv_rs_kms_lock);
+	if (dev->refcount && !kms_dev_removing_locked(dev)) {
+		for (h = 0; h < dev->num_heads; h++) {
+			u32 dpy = dev->heads[h].dpy_id;
+
+			if (kms_fliplock_active(dev, h) && (scope == ~0U || (dpy && !(dpy & ~scope))))
+				*heads |= 1U << h;
+		}
+	}
+	mutex_unlock(&nv_rs_kms_lock);
+	return *heads ? (u64)(uintptr_t)dev : 0;
+}
+
+/* _nv000073kms checks every active main layer of each affected display,
+ * including peers of old groups. Never dereference a saved key directly.
+ * The write gate keeps the matched device listed through the RM queries. */
+static bool kms_fliplock_idle(u64 key)
+{
+	struct nv_rs_kms_device *dev, *live = NULL;
+	u32 h, class;
+
+	mutex_lock(&nv_rs_kms_lock);
+	list_for_each_entry(dev, &nv_rs_kms_devices, link) {
+		if ((u64)(uintptr_t)dev == key && dev->refcount && !kms_dev_removing_locked(dev)) {
+			live = dev;
+			break;
+		}
+	}
+	mutex_unlock(&nv_rs_kms_lock);
+	if (!live || !live->num_heads || live->num_heads > NV_RS_KMS_MAX_HEADS)
+		return false;
+	if (!live->gpu_id)
+		return true;
+	class = live->caps.window_channel_class;
+	if (!live->rm_open || !live->h_client || !live->hw_channels_ready || !class)
+		return false;
+	for (h = 0; h < live->num_heads; h++) {
+		const struct nv_rs_kms_head_state *hs = &live->heads[h];
+
+		if (!hs->active && !hs->hw_active && !hs->hw_detach_pending)
+			continue;
+		if (!kms_fliplock_active(live, h) || !kms_hw_window_usable(live, h) ||
+		    kms_channel_idle(live, class, h, class == 0x917cU || class == 0x927cU) != 1)
+			return false;
+	}
+	return true;
+}
+
+/* _nv002458kms[60]: 324 bytes in, four bytes out even on handler
+ * rejection. Only the outer ioctl copy returns -EFAULT. A successful
+ * request is retained without a matching hardware raster group. There is
+ * no cross-GPU scan-lock provider here (stock divergence SD-15). */
+static long nv_rs_modeset_set_fliplock_group(struct nv_rs_modeset_file *f,
+					     const struct nv_rs_kms_ioctl_params *p, bool since_615)
+{
+	u32 abi = since_615 ? NV_RS_KMS_CLIENT_615 : NV_RS_KMS_CLIENT_580;
+	u32 size = nv_rs_nvkms_param_size(NV_RS_KMS_CMD_SET_FLIPLOCK_GROUP, abi);
+	u32 req[81], zero = 0;
+	u32 bytes = size - sizeof(zero);
+	int rc = -EPERM;
+
+	if (!p->address || p->size != size || bytes > sizeof(req) || p->address > U64_MAX - size)
+		return -EPERM;
+	if (copy_from_user(req, (const void __user *)(uintptr_t)p->address, bytes))
+		return -EPERM;
+	mutex_lock(&nv_rs_modeset_owner_lock);
+	mutex_lock(&f->lock);
+	if (f->abi_committed && nv_rs_kms_client_since_615(f) == since_615) {
+		down_write(&nv_rs_fliplock_gate);
+		rc = nv_rs_nvkms_fliplock_set(f->abi, req, bytes / sizeof(u32), (u64)(uintptr_t)f,
+					      kms_fliplock_resolve, kms_fliplock_idle);
+		up_write(&nv_rs_fliplock_gate);
+	}
+	mutex_unlock(&f->lock);
+	mutex_unlock(&nv_rs_modeset_owner_lock);
+	if (copy_to_user((u8 __user *)(uintptr_t)p->address + bytes, &zero, sizeof(zero)))
+		return -EPERM;
+	return rc;
 }
 
 /* Stock GetPerOpenDevAndDisp; caller holds f->lock. */
@@ -15197,7 +15345,7 @@ static long nv_rs_modeset_ioctl(struct file *file, unsigned int cmd,
 	case NV_RS_KMS_CMD_NOTIFY_VBLANK:
 		return nv_rs_modeset_notify_vblank(f, &p);
 	case NV_RS_KMS_CMD_SET_FLIPLOCK_GROUP:
-		return nv_rs_modeset_set_fliplock_group(f, &p);
+		return nv_rs_modeset_set_fliplock_group(f, &p, since_615);
 	case NV_RS_KMS_CMD_ENABLE_VBLANK_SEM_CONTROL:
 		return nv_rs_modeset_enable_vblank_sem_control(f, &p);
 	case NV_RS_KMS_CMD_DISABLE_VBLANK_SEM_CONTROL:

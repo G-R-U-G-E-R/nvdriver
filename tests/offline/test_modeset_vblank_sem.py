@@ -208,6 +208,7 @@ typedef struct { long long v; } atomic64_t;
 static inline long long atomic64_read(const atomic64_t *a) { return a->v; }
 struct nv_rs_kms_head_state {
     bool hw_win_off, hw_win_off_unconfirmed;
+    u32 hw_fb_format;
     struct nv_rs_kms_device *dev;
     u32 vblank_seq;
     u64 virt_vblank_seq;
@@ -279,6 +280,9 @@ static void kms_start_vblank_locked(struct nv_rs_kms_head_state *hs)
     hs->vblank_work = 1;
 }
 static void kms_virtual_set_period(struct nv_rs_kms_head_state *hs) { (void)hs; }
+#define down_read(gate) ((void)0)
+#define up_read(gate) ((void)0)
+#define kms_fliplock_commit_locked(dev, commit, applied, format) ((void)(format))
 static void kms_dp_adopt_retained_cleanups_locked(struct nv_rs_kms_device *dev) { (void)dev; }
 #define __iomem
 static int kms_hw_commit_head(struct nv_rs_kms_device *dev, const struct nv_rs_kms_head_commit *commit,

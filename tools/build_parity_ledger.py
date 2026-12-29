@@ -13,6 +13,7 @@ fail closed (non-zero exit) when missing so no domain can silently report 0.
 from __future__ import annotations
 
 import argparse
+import ast
 import hashlib
 import json
 import os
@@ -564,6 +565,46 @@ def nvkms_param_sizes(artifact: pathlib.Path) -> list[int]:
     return [int.from_bytes(data[i*72+24:i*72+32], 'little') for i in range(66)]
 
 
+def _fliplock_request_evidence(handler: str, modeset: str, nvkms: str) -> bool:
+    """Only cite the request tests when the registration path is wired up.
+
+    As with verified_ffi_tests, this is a source inventory, not proof that
+    the tests passed or that any physical raster lock was programmed.
+    """
+    ffi = ROOT / 'src/nvidia/kernel/modeset_ffi.rs'
+    registry = ROOT / 'src/nvidia/src/nvkms/fliplock.rs'
+    probe = ROOT / 'tests/vm/test_nvkms_fliplock.py'
+    if not handler or not all(path.is_file() for path in (ffi, registry, probe)):
+        return False
+    handler = strip_rust_comments(handler, mask_literals=True)
+    if not re.search(r'\brc\s*=\s*nv_rs_nvkms_fliplock_set\([^;]+,\s*kms_fliplock_resolve,\s*kms_fliplock_idle\s*\);', handler):
+        return False
+    # Check the relevant functions, not unrelated occurrences in the same file.
+    def body(source, name):
+        match = re.search(rf'\b{name}\s*\([^;{{}}]*\)\s*(?:->\s*i32\s*)?\{{', source)
+        return (_extract_balanced_brace_body(source, match.end() - 1) or '') if match else ''
+
+    try:
+        tests = ast.parse(probe.read_text())
+    except SyntaxError:
+        return False
+    c = strip_rust_comments(modeset, mask_literals=True)
+    register = body(_rm_production_code(ffi.read_text()), 'nv_rs_nvkms_fliplock_set')
+    return (
+        'kms_channel_idle(' in body(c, 'kms_fliplock_idle')
+        and 'kms_fliplock_commit_locked(' in body(c, 'kms_commit_head')
+        and all('nv_rs_nvkms_fliplock_remove(' in body(c, fn) for fn in
+                ('kms_fliplock_commit_locked', 'kms_put_device_locked', 'kms_set_gpu_removing'))
+        and 'group.decode(' in register and '.set(&group,' in register
+        and 'pub fn set(' in _rm_production_code(registry.read_text())
+        and 'fn test_set_fliplock_group()' in nvkms
+        and any(isinstance(fn, ast.FunctionDef) and fn.name == 'test_native_registration'
+                and any(isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                        and node.func.id == 'run_probe' for node in ast.walk(fn))
+                for fn in ast.walk(tests))
+    )
+
+
 def audit_nvkms(stock_dir: pathlib.Path, open_gpu_root: pathlib.Path) -> list[dict]:
     """Audit all 66 stock 580.178.04 NVKMS ioctl entries directly from nvidia-modeset.ko."""
     nvkms_ko = stock_dir / 'nvidia-modeset.ko'
@@ -755,6 +796,8 @@ def audit_nvkms(stock_dir: pathlib.Path, open_gpu_root: pathlib.Path) -> list[di
     entries = []
     for idx, stock_sz in enumerate(stock_sizes):
         cmd = names_580[idx]
+        location = "src/nvidia/src/nvkms/mod.rs + kernel-open/nvidia-modeset/nvidia_rs_modeset.c"
+        partial_location = "kernel-open/nvidia-modeset/nvidia_rs_modeset.c"
         if idx in excluded_nvkms:
             status = "INTENTIONALLY_EXCLUDED"
             verif = None
@@ -776,6 +819,13 @@ def audit_nvkms(stock_dir: pathlib.Path, open_gpu_root: pathlib.Path) -> list[di
                 status = "PARTIAL"
                 verif = None
                 note = f"cmd={idx} exact 580.178.04 paramSize={stock_sz} + deviceHandle validated in nvidia_rs_modeset.c (display/surface backend or per-cmd test pending)"
+                if idx == 60:
+                    note = f"cmd=60 exact 580.178.04 paramSize={stock_sz}; SD-15: physical raster-group creation, programming and teardown pending"
+                    if _fliplock_request_evidence(ported_bodies.get(idx, ''), our_ms, nvkms_rs_text):
+                        partial_location += (":nv_rs_modeset_set_fliplock_group + src/nvidia/kernel/modeset_ffi.rs:"
+                                             "nv_rs_nvkms_fliplock_set + src/nvidia/src/nvkms/fliplock.rs:Requests::set")
+                        verif = "cargo test nvkms::tests::test_set_fliplock_group && python3 tests/vm/test_nvkms_fliplock.py"
+                        note += "; request registration, replacement and removal covered offline with synthetic RM replies"
             else:
                 status = "MISSING"
                 verif = None
@@ -787,10 +837,10 @@ def audit_nvkms(stock_dir: pathlib.Path, open_gpu_root: pathlib.Path) -> list[di
                 "status": status,
                 "stock_evidence": f"target/stock-580-kmods/nvidia-modeset.ko:_nv002458kms+0x{idx * 72:x} (paramsSize={stock_sz})",
                 "rust_location": (
-                    "src/nvidia/src/nvkms/mod.rs + kernel-open/nvidia-modeset/nvidia_rs_modeset.c"
+                    location
                     if status == "PORTED"
                     else (
-                        "kernel-open/nvidia-modeset/nvidia_rs_modeset.c"
+                        partial_location
                         if status == "PARTIAL"
                         else None
                     )

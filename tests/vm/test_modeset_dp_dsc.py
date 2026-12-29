@@ -2287,6 +2287,9 @@ def close_dependencies(source):
     # Both probes run without an FE mapping. Unexpected MMIO writes or
     # DMA parking must fail. The open probe models individual channel frees.
     return r"""
+#define down_read(gate) ((void)0)
+#define up_read(gate) ((void)0)
+#define nv_rs_nvkms_fliplock_remove(key, heads) assert((heads) == ~0U)
 #define NV_UDISP_CHANNEL_STRIDE 0x1000U
 #define detach_pushbuf true
 #define atomic_read(p) (*(p))
@@ -4644,6 +4647,9 @@ static bool ca_multi, ca_rgb8;
 static void kms_dp_adopt_retained_cleanups_locked(struct nv_rs_kms_device *d) {{ (void)d; }}
 static void kms_virtual_set_period(struct nv_rs_kms_head_state *hs) {{ (void)hs; }}
 static void kms_vblank_sem_start(struct nv_rs_kms_head_state *hs) {{ (void)hs; }}
+#define down_read(gate) ((void)0)
+#define up_read(gate) ((void)0)
+#define kms_fliplock_commit_locked(dev, commit, applied, format) ((void)(format))
 {extract_function(source, "static int kms_commit_head(")}
 
 int main(void) {{

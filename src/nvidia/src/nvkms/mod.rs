@@ -4,6 +4,7 @@
 //! Reference table verified directly from `target/stock-580-kmods/nvidia-modeset.ko`
 //! (`nvKmsIoctl` `.rodata+0x25ee0`, 66 entries, stride 72, `paramsSize` at `+0x18`).
 
+pub mod fliplock;
 pub mod modes;
 pub mod state;
 
@@ -100,11 +101,15 @@ impl ClientRelease {
     }
 
     /// The `paramsSize` of the commands (580's numbers) that a handler compares before it reads the request, as stock
-    /// does (`nvKmsIoctl`, `nvkms.c`): SET_MODE and FLIP. 0 for another command, which no request has.
+    /// does (`nvKmsIoctl`, `nvkms.c`): SET_MODE, FLIP and SET_FLIPLOCK_GROUP. 0 for another command.
     pub const fn param_size(self, cmd: u32) -> u32 {
         match cmd {
             9 => self.set_mode_size(),
             15 => self.flip_size(),
+            60 => match self {
+                Self::R580 => param_size_580(60),
+                Self::R615 | Self::R620 => 72,
+            },
             _ => 0,
         }
     }
@@ -152,6 +157,7 @@ pub const fn cmd_size_since_615(cmd: u32, size: u32) -> bool {
         return false;
     }
     match cmd_from_615(cmd) {
+        Ok(60) => size == ClientRelease::R615.param_size(60),
         Ok(cmd580) => size == param_size_580(cmd580),
         Err(_) => false,
     }
@@ -2377,6 +2383,44 @@ mod tests {
     }
 
     #[test]
+    fn test_set_fliplock_group() {
+        extern crate std;
+        use fliplock::{Display, Group, Requests};
+        let mut requests = Requests::default();
+        let mut group = Group::default();
+        let resolve = |handle: u32| match handle {
+            1 | 3 => Some(Display::new(101, 3)),
+            2 => Some(Display::new(102, 3)),
+            _ => None,
+        };
+        let mut req = [0u32; 81];
+        req[..4].copy_from_slice(&[1, 1, 1, 1]);
+        req[11..14].copy_from_slice(&[2, 1, 2]);
+        let mut queries = std::vec::Vec::new();
+        let mut idle = |display| {
+            queries.push(display);
+            true
+        };
+        group.decode(ClientRelease::R580, &req, resolve).unwrap();
+        requests.set(&group, &mut idle).unwrap();
+        assert_eq!(queries, [101, 102]);
+
+        // Disable A alone: B is still part of the old group. A failure at B
+        // must leave it intact, including A's membership.
+        req[0] = 0x100;
+        req[12] = 0;
+        let mut disable = Group::default();
+        disable.decode(ClientRelease::R580, &req, resolve).unwrap();
+        assert_eq!(requests.set(&disable, |d| d != 102), Err(EPERM));
+        assert!(requests.matches(&group));
+        requests.remove(101, 2);
+        assert!(requests.matches(&group));
+        requests.remove(101, 1);
+        assert!(!requests.matches(&group));
+        assert_eq!(requests.set(&disable, |_| panic!()), Ok(()));
+    }
+
+    #[test]
     fn test_query_connector_static_data() {
         assert_eq!(
             validate_query_connector_static_data(0x1000, 44, 1, 1, 1),
@@ -2485,6 +2529,16 @@ mod tests {
         assert_eq!(cmd_from_615(55), Ok(57)); // ENABLE_VBLANK_SYNC_OBJECT
         assert_eq!(cmd_from_615(57), Ok(59)); // NOTIFY_VBLANK
         assert_eq!(cmd_from_615(58), Ok(60)); // SET_FLIPLOCK_GROUP
+        assert_eq!(
+            ClientRelease::R615.param_size(60),
+            NVKMS_PARAM_SIZES_615[58]
+        );
+        assert_eq!(
+            ClientRelease::R620.param_size(60),
+            NVKMS_PARAM_SIZES_620[58]
+        );
+        assert!(cmd_size_since_615(58, 72));
+        assert!(!cmd_size_since_615(58, 328));
         assert_eq!(cmd_from_615(9), Ok(9)); // SET_MODE
         assert_eq!(cmd_from_615(14), Ok(15)); // FLIP
         assert_eq!(cmd_from_615(39), Ok(40)); // GRANT_PERMISSIONS

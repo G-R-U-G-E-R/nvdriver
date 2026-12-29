@@ -937,6 +937,7 @@ int main(void)
         fns = "\n\n".join(
             extract_function(src, sig)
             for sig in (
+                "static int kms_channel_idle(",
                 "static bool kms_wait_core_idle_gsp(",
                 "static u32 kms_set_od_packet_gsp(",
                 "static void kms_send_hdmi_packets_gsp(",
@@ -944,6 +945,7 @@ int main(void)
         )
         harness = r"""
 #include <assert.h>
+#include <errno.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
@@ -952,6 +954,7 @@ typedef uint32_t u32;
 #define NV_KMS_H_DISP_COMMON 0x00080003U
 #define NV_KMS_H_NVDISPLAY 0x00080004U
 #define NV0073_CMD_SPECIFIC_SET_OD_PACKET 0x00730288U
+#define NV5070_CMD_GET_CHANNEL_STATUS 0x5070010bU
 #define NVC370_CMD_GET_CHANNEL_INFO 0xc3700104U
 #define pr_warn_ratelimited(fmt, head, avi, gcp) (warnings++, warned[0] = (head), warned[1] = (avi), warned[2] = (gcp))
 #define usleep_range(a, b) ((void)0)

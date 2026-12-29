@@ -21,6 +21,14 @@ struct module;
 #define NV_RS_KMS_ALLOC_FORCE_SYSMEM (1U << 31)
 #define NV_RS_KMS_ELD_MAX_BYTES    96U
 
+/* Kernel callbacks only. A key names a live KMS device with one display;
+ * no file handle or user pointer is retained by the request registry. */
+extern u32 nv_rs_nvkms_fliplock_scope(u64 file, u32 rm_device, u32 handle);
+extern int nv_rs_nvkms_fliplock_set(u32 abi, const u32 *req, u32 words, u64 file,
+				     u64 (*resolve)(u64 file, u32 handle, u32 *heads),
+				     bool (*idle)(u64 key));
+extern void nv_rs_nvkms_fliplock_remove(u64 key, u32 heads);
+
 /* Exact 580.178.04 /dev/nvidia-modeset ioctl wrapper (nvkms-ioctl.h). */
 struct nv_rs_nvkms_ioctl_params {
 	u32 cmd;
@@ -221,7 +229,8 @@ struct nv_rs_kms_head_commit {
 	u32 sor_index;
 	u8  enable;
 	u8  tearing;
-	u8  pad[2];
+	u8  modeset;          /* Also true when a modeset reuses the same timing. */
+	u8  pad;
 	struct nv_rs_kms_mode_timings mode;
 	struct nv_rs_kms_memory *primary_mem;
 	u64 primary_dma_addr; /* Fallback DMA address for foreign DMA-BUF FBs */
@@ -355,7 +364,7 @@ struct nv_rs_kms_ops {
 void nv_rs_kms_boot_route(struct nv_rs_kms_device *dev, u32 *head,
 			  u32 *dpy, u32 *side_mask);
 
-#define NV_RS_KMS_ABI_VERSION      8U
+#define NV_RS_KMS_ABI_VERSION      9U
 
 int nv_rs_kms_get_ops_v2(struct nv_rs_kms_ops *out_ops, u32 abi_version,
 			 size_t ops_size, size_t head_commit_size);

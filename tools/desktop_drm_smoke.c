@@ -1231,7 +1231,11 @@ static int wait_drm_flip_event(int fd, int timeout_ms, uint64_t expected_cookie,
 	}
 }
 
-static int check_atomic_modeset_vblank(int fd, const struct smoke_result *r)
+static int nvkms_call(int ms_fd, uint32_t cmd, void *buf, uint32_t sz);
+
+/* Only the gated virtual NVKMS run supplies an owner. There is no firmware
+ * boot-head reordering on this device: the CRTC index is the API head. */
+static int check_atomic_modeset_vblank(int fd, const struct smoke_result *r, int ms_fd, uint32_t owner)
 {
 	struct drm_mode_create_dumb dumb, dumb2;
 	struct drm_mode_destroy_dumb destroy;
@@ -1246,9 +1250,10 @@ static int check_atomic_modeset_vblank(int fd, const struct smoke_result *r)
 	uint32_t prop_ids[16];
 	uint64_t prop_vals[16];
 	struct drm_mode_atomic req;
-	int ok = 0;
+	uint32_t group[82] = { 1, owner, 1, r->crtc_mask };
+	int ok = 0, group_ok = 1;
 
-	if (!r->first_crtc_id || !r->first_connector_id ||
+	if ((ms_fd >= 0 && (!owner || !virtual_device(r))) || !r->first_crtc_id || !r->first_connector_id ||
 	    r->first_mode.hdisplay == 0 || r->first_mode.vdisplay == 0)
 		return 0;
 
@@ -1363,6 +1368,19 @@ static int check_atomic_modeset_vblank(int fd, const struct smoke_result *r)
 	if (!wait_drm_flip_event(fd, 1000, req.user_data, r->first_crtc_id))
 		goto out_blob;
 
+	if (ms_fd >= 0) {
+		/* Register, disable and re-register while the same head is active.
+		 * Always run the CRTC disable, even on an unexpected ioctl result. */
+		for (int i = 0; i < 3; i++) {
+			group[0] = i != 1;
+			group[81] = ~0U;
+			if (nvkms_call(ms_fd, 60, group, sizeof(group)) || group[81]) {
+				group_ok = 0;
+				break;
+			}
+		}
+	}
+
 	/* 4. Atomic CRTC disable with PAGE_FLIP_EVENT (tests atomic_disable event delivery). */
 	prop_vals[0] = 0; /* conn CRTC_ID = 0 */
 	prop_vals[1] = 0; /* crtc ACTIVE = 0 */
@@ -1376,7 +1394,12 @@ static int check_atomic_modeset_vblank(int fd, const struct smoke_result *r)
 	if (!wait_drm_flip_event(fd, 1000, req.user_data, r->first_crtc_id))
 		goto out_blob;
 
-	ok = 1;
+	if (ms_fd >= 0 && group_ok) {
+		group[81] = ~0U;
+		if (nvkms_call(ms_fd, 60, group, sizeof(group)) == 0 || errno != EPERM || group[81])
+			goto out_blob;
+	}
+	ok = group_ok;
 
 out_blob:
 	memset(&dblob, 0, sizeof(dblob));
@@ -1396,8 +1419,6 @@ out_dumb:
 	(void)ioctl(fd, DRM_IOCTL_MODE_DESTROY_DUMB, &destroy);
 	return ok;
 }
-
-static int nvkms_call(int ms_fd, uint32_t cmd, void *buf, uint32_t sz);
 
 static int check_drm_permissions(int drm_fd, const char *ms_path, uint32_t dpy_id)
 {
@@ -2293,8 +2314,9 @@ static int check_modeset_ioctl(const char *override_path, int drm_fd,
 	 * FlipLock (60), Vblank Sem (61..63), VRR signal (64), FBCON_DISABLED (65). */
 	{
 		uint8_t swm[24], gm[16], vrr_exp[12], evbs[20], dvbs[20], nvb[20], cue[8];
-		uint8_t flg[328], evsem[32], dvsem[16], avsem[16], vrr_sig[12], fbcon[8];
-		uint32_t head = 0, target = 2u, mstate = 0, grp = 1u, idx = 7u, hmask = 1u;
+		uint8_t evsem[32], dvsem[16], avsem[16], vrr_sig[12], fbcon[8];
+		uint32_t flg[82] = { 0 };
+		uint32_t head = 0, target = 2u, mstate = 0, idx = 7u, hmask = 1u;
 		struct pollfd pfd;
 
 		memset(swm, 0, sizeof(swm));
@@ -2358,14 +2380,21 @@ static int check_modeset_ioctl(const char *override_path, int drm_fd,
 		if (nvkms_call(ms_fd, 34, cue, sizeof(cue)) != 0)
 			MS_FAIL(86);
 
-		/* This checks rejection only: FlipLock returns EINVAL for every size (SD-15). */
-		memset(flg, 0, sizeof(flg));
-		memcpy(flg + 0, &dev_h, 4);
-		memcpy(flg + 4, &disp_h, 4);
-		memcpy(flg + 8, &head, 4);
-		memcpy(flg + 12, &grp, 4);
-		if (nvkms_call(ms_fd, 60, flg, sizeof(flg)) == 0 || errno != EINVAL)
+		/* Command 60: wrong size fails before copy; an empty head mask
+		 * fails in the handler and still returns four bytes of zero padding. */
+		flg[0] = 1;
+		flg[1] = dev_h;
+		flg[2] = 1;
+		flg[81] = ~0U;
+		if (nvkms_call(ms_fd, 60, flg, sizeof(flg) - 4) == 0 || errno != EPERM ||
+		    flg[81] != ~0U || nvkms_call(ms_fd, 60, flg, sizeof(flg)) == 0 ||
+		    errno != EPERM || flg[81] != 0)
 			MS_FAIL(87);
+		if (virtual_device(r)) {
+			if (!check_atomic_modeset_vblank(drm_fd, r, ms_fd, dev_h))
+				MS_FAIL(87);
+			fprintf(stderr, "NVKMS FlipLock: active requests and inactive refusal passed\n");
+		}
 
 		/* VblankSem controls: no RM surface / unknown handle -> EINVAL; accel succeeds for owner. */
 		memset(evsem, 0, sizeof(evsem));
@@ -2694,7 +2723,7 @@ int main(int argc, char **argv)
 		}
 		r.unique_id = check_unique_id(fd, drm_path, &r);
 		r.gem_export_dmabuf = check_gem_export_dmabuf(fd, drm_path);
-		r.atomic_modeset_vblank = check_atomic_modeset_vblank(fd, &r);
+		r.atomic_modeset_vblank = check_atomic_modeset_vblank(fd, &r, -1, 0);
 		run_live_part(fd, ms_override, card_explicit || pos > 0 || want_connector != NULL,
 			      count_nvidia_display_functions(pci_devices_root), &r);
 		close(fd);

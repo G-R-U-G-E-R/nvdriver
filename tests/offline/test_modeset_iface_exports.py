@@ -9,6 +9,7 @@ import unittest
 REPO_ROOT = Path(__file__).resolve().parents[2]
 KERNEL_NVIDIA = REPO_ROOT / "kernel-open/nvidia"
 MODESET_EXPORTS_C = KERNEL_NVIDIA / "modeset_iface_exports.c"
+KMS_ABI_H = REPO_ROOT / "kernel-open/nvidia-modeset/nv_rs_kms_abi.h"
 MODESET_FFI_RS = REPO_ROOT / "src/nvidia/kernel/modeset_ffi.rs"
 NVIDIA_MAKEFILE = REPO_ROOT / "src/nvidia/Makefile"
 
@@ -37,7 +38,11 @@ class ModesetIfaceExportsParityTests(unittest.TestCase):
         rust_src = MODESET_FFI_RS.read_text(encoding="utf-8")
         mk_src = NVIDIA_MAKEFILE.read_text(encoding="utf-8")
 
-        c_externs = set(re.findall(r"extern\s+[^(]+\b(nv_rs_\w+)\s*\(", c_src))
+        # A prototype shared by the exporter and its consumer belongs in the
+        # common header. Check those declarations against the same three sets.
+        self.assertIn('#include "../nvidia-modeset/nv_rs_kms_abi.h"', c_src)
+        declarations = c_src + "\n" + KMS_ABI_H.read_text(encoding="utf-8")
+        c_externs = set(re.findall(r"extern\s+[^;(]+\b(nv_rs_\w+)\s*\(", declarations))
         c_exports = set(re.findall(r"EXPORT_SYMBOL(?:_GPL)?\(\s*(nv_rs_\w+)\s*\)", c_src))
         rust_fns = set(
             re.findall(
