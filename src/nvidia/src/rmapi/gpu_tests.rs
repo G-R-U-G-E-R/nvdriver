@@ -188,6 +188,16 @@ fn capability_control(
     )
 }
 
+fn control_header(handles: [u32; 2], cmd: u32, address: u64, size: usize) -> [u8; 32] {
+    let mut top = [0; 32];
+    top[0..4].copy_from_slice(&handles[0].to_le_bytes());
+    top[4..8].copy_from_slice(&handles[1].to_le_bytes());
+    top[8..12].copy_from_slice(&cmd.to_le_bytes());
+    top[16..24].copy_from_slice(&address.to_le_bytes());
+    top[24..28].copy_from_slice(&(size as u32).to_le_bytes());
+    top
+}
+
 fn capability_control_for_file(
     node: &mut Node,
     engine: &mut impl super::channel::Engine,
@@ -197,12 +207,7 @@ fn capability_control_for_file(
     params: &mut [u8],
     nested: &mut [u8],
 ) -> u32 {
-    let mut top = [0; 32];
-    top[0..4].copy_from_slice(&handles[0].to_le_bytes());
-    top[4..8].copy_from_slice(&handles[1].to_le_bytes());
-    top[8..12].copy_from_slice(&cmd.to_le_bytes());
-    top[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
-    top[24..28].copy_from_slice(&(params.len() as u32).to_le_bytes());
+    let mut top = control_header(handles, cmd, 0x1000, params.len());
     assert_eq!(
         node.execute_full_with_file_owner(
             &mut super::memory::NoOs,
@@ -3709,7 +3714,7 @@ mod failed_attach_reads {
     const ECC: usize = 22;
 
     /// First values of the stock BAR0 trace of a Tesla V100. Other words are not of interest here.
-    fn v100_words() -> Words {
+    pub(super) fn v100_words() -> Words {
         for (at, register) in [
             (GPCS, 0x2_2430),
             (GPC_FUSE, 0x2_1c1c),
@@ -19652,14 +19657,9 @@ impl Gp100Subdevice {
     }
 
     fn control_on(&mut self, object: u32, cmd: u32, params: &mut Vec<u8>) -> u32 {
-        let mut request = [0u8; 0x20];
-        request[0..4].copy_from_slice(&self.client.to_le_bytes());
-        request[4..8].copy_from_slice(&object.to_le_bytes());
-        request[8..12].copy_from_slice(&cmd.to_le_bytes());
         // No parameters, no pointer: stock refuses one without the other.
         let address = if params.is_empty() { 0u64 } else { 0x1000 };
-        request[16..24].copy_from_slice(&address.to_le_bytes());
-        request[24..28].copy_from_slice(&(params.len() as u32).to_le_bytes());
+        let request = control_header([self.client, object], cmd, address, params.len());
         let call = Call {
             caller: self.who,
             escape: escape::RM_CONTROL,
@@ -40428,33 +40428,210 @@ fn the_svm_size_of_an_attached_gpu_is_0() {
     }
 }
 
-/// 0x219 `NV0000_CTRL_CMD_GPU_GET_VIDEO_LINKS` on the client object (`gpumgrGetSliLinks`, 620.85.02
-/// `gpu_mgr_sli.c:497-586`): with one attached GPU every word of the 1152 bytes is INVALID_ID and the status OK; with
-/// two it stays NOT_SUPPORTED and the buffer is left (SD-204).
+/// R580 `_nv019642rm` -> `_nv031444rm`. `None` means unknown routes (SD-204),
+/// `Some` lists the exact IDs expected in otherwise all-INVALID_ID rows.
+fn check_video_links(node: &mut Node, client: u32, ids: Option<&[u32]>) {
+    let call = Call {
+        caller: caller(0, false, 0),
+        escape: escape::RM_CONTROL,
+        control_node: true,
+    };
+    for size in [1151, 1152, 1153] {
+        let request = control_header([client; 2], 0x219, 0x1000, size);
+        let mut params = std::vec![0xa5; 1154];
+        let (rc, top) = escape_call(node, &call, &request, &mut params);
+        let mut expected = [0xa5; 1154];
+        let status = if size != 1152 {
+            status::INVALID_ARGUMENT
+        } else if let Some(ids) = ids {
+            expected[..1152].fill(0xff);
+            for (row, id) in expected.as_chunks_mut::<36>().0.iter_mut().zip(ids) {
+                row[..4].copy_from_slice(&id.to_le_bytes());
+            }
+            status::OK
+        } else {
+            status::NOT_SUPPORTED
+        };
+        assert_eq!((rc, word(&top, 28)), (0, status.0), "size {size}, {ids:x?}");
+        assert_eq!(
+            Node::params_copy_out_for_block(call.escape, &top, &params[..size], false),
+            status == status::OK
+        );
+        assert_eq!(params, expected, "size {size}, {ids:x?}");
+    }
+}
+
 #[test]
 fn video_links_of_one_attached_gpu_are_all_invalid() {
-    for gpus in [1u32, 2] {
+    for gpus in 0..=2 {
         let mut node = shared_dir_node(gpus, false);
-        let who = caller(0, false, 0);
-        let client = root(&mut node, &who);
-        let call = Call {
-            caller: who,
-            escape: escape::RM_CONTROL,
-            control_node: true,
-        };
-        let mut params = std::vec![0xa5u8; 1152];
-        let result = capability_control(
-            &mut node,
-            &mut super::channel::NoEngine,
-            &call,
-            [client, client],
-            0x219,
-            &mut params,
-            &mut [],
-        );
-        let (status, byte) = if gpus == 1 { (0, 0xff) } else { (0x56, 0xa5) };
-        assert_eq!(result, status, "{gpus} GPUs");
-        assert!(params.iter().all(|b| *b == byte), "{gpus} GPUs");
+        let client = root(&mut node, &caller(0, false, 0));
+        check_video_links(&mut node, client, (gpus < 2).then_some(&[]));
+    }
+}
+
+fn video_link_node(count: u32) -> (Box<Node>, u32) {
+    let mut node = shared_dir_node(count, false);
+    for minor in 0..count {
+        node.gpu_attach_registers(minor, &failed_attach_reads::v100_words())
+            .unwrap();
+    }
+    let client = root(&mut node, &caller(0, false, 0));
+    (node, client)
+}
+
+#[test]
+fn video_links_by_instance() {
+    use super::client::SystemView;
+    let (mut node, client) = video_link_node(32);
+    let attached: Vec<_> = (0..32).map(|i| node.gpus.attached(i).unwrap()).collect();
+    for mut gpu in attached.iter().copied() {
+        gpu.gpu_instance = 31 - gpu.gpu_instance;
+        node.gpus.set_attached(gpu.gpu_id, Some(gpu)).unwrap();
+    }
+    let ids: Vec<_> = attached.iter().rev().map(|g| g.gpu_id).collect();
+    check_video_links(&mut node, client, Some(&ids));
+    // Keep sparse instances, including 31, with active compute links between two GPUs.
+    for minor in 1..31 {
+        if minor != 9 {
+            node.gpu_release(minor);
+        }
+    }
+    for (local, remote) in [(0xb300, 0xbc00), (0xbc00, 0xb300)] {
+        let facts = node.gpus.facts_mut(local).unwrap();
+        facts.nvlink_links[0].active = true;
+        facts.nvlink_links[0].remote_gpu_id = remote;
+    }
+    assert!(node.gpus.has_reciprocal_nvlink(0xb300, 0xbc00));
+    check_video_links(&mut node, client, Some(&[0xd200, 0xbc00, 0xb300]));
+}
+
+#[test]
+fn video_links_require_display_evidence() {
+    use super::abi::{self, Abi};
+    let (mut node, client) = video_link_node(4);
+    let last = 0xb600;
+    let original = *node.gpus.facts(last).unwrap();
+    for fuse in [
+        None,
+        Some(0),
+        Some(2),
+        Some(u32::MAX),
+        Some(0xbad0_0001),
+        Some(0xbadf_ffff),
+    ] {
+        node.gpus.facts_mut(last).unwrap().display_fuse =
+            fuse.map(|fuse| DisplayFuse { jtag: 10, fuse });
+        check_video_links(&mut node, client, None);
+    }
+    let changes: [fn(&mut GpuFacts); 5] = [
+        |f| f.swept = false,
+        |f| f.props.is_virtual = true,
+        |f| f.props.simulation[3] = true,
+        |f| f.boot0 = 0x1720_00a1,
+        |f| f.boot0 = 0x1300_00a1,
+    ];
+    for change in changes {
+        let f = node.gpus.facts_mut(last).unwrap();
+        *f = original;
+        change(f);
+        check_video_links(&mut node, client, None);
+    }
+    *node.gpus.facts_mut(last).unwrap() = original;
+    abi::set_thread_override(Some(Abi::Gmc));
+    check_video_links(&mut node, client, None);
+    abi::set_thread_override(None);
+    check_video_links(&mut node, client, Some(&[0xb300, 0xb400, 0xb500, last]));
+}
+
+#[test]
+fn video_links_reject_malformed_attachments() {
+    use super::client::SystemView;
+    let (mut node, client) = video_link_node(3);
+    let last = node.gpus.attached(2).unwrap();
+    for (id, instance) in [(0xb300, 2), (last.gpu_id, 0), (last.gpu_id, 32)] {
+        let mut bad = last;
+        bad.gpu_id = id;
+        bad.gpu_instance = instance;
+        node.gpus.set_attached(last.gpu_id, Some(bad)).unwrap();
+        check_video_links(&mut node, client, None);
+    }
+    // Two entries with the same instance yield only one item in sorted order.
+    node.gpu_release(1);
+    let mut duplicate = last;
+    duplicate.gpu_instance = 0;
+    node.gpus
+        .set_attached(last.gpu_id, Some(duplicate))
+        .unwrap();
+    check_video_links(&mut node, client, None);
+    node.gpus.remove(last.gpu_id).unwrap();
+    let mut other = v100(2);
+    other.card.gpu_id = last.gpu_id;
+    other.facts = None;
+    node.gpus.add(other).unwrap();
+    node.gpu_open(2).unwrap();
+    check_video_links(&mut node, client, None);
+}
+
+#[test]
+fn video_links_follow_attachment_lifetime() {
+    let (mut node, client) = video_link_node(2);
+    let mut other = v100(2);
+    other.card.gpu_id = 0;
+    other.card.pci_info.bus = 0;
+    node.gpus.add(other).unwrap(); // Probed, never opened; no display reading.
+    node.gpu_open(0).unwrap();
+    node.gpu_release(0);
+    check_video_links(&mut node, client, Some(&[0xb300, 0xb400]));
+    node.gpu_release(0);
+    check_video_links(&mut node, client, Some(&[]));
+    node.gpu_open(2).unwrap();
+    check_video_links(&mut node, client, None);
+    let mut bad = failed_attach_reads::v100_words();
+    bad[1] = 0xbad0_0001;
+    node.gpu_attach_registers(2, &bad).unwrap();
+    check_video_links(&mut node, client, None);
+    node.gpu_attach_registers(2, &failed_attach_reads::v100_words())
+        .unwrap();
+    check_video_links(&mut node, client, Some(&[0, 0xb400]));
+    node.gpu_attach_registers(2, &bad).unwrap(); // A failed retry keeps the good fuse.
+    node.gpu_open(0).unwrap();
+    check_video_links(&mut node, client, Some(&[0, 0xb400, 0xb300]));
+}
+
+#[test]
+fn video_links_refuse_reused_route_pairs() {
+    for remove in [false, true] {
+        let mut node = shared_dir_node(2, false);
+        let client = root(&mut node, &caller(0, false, 0));
+        // The old pair could have had a route. No 0x219 query before retirement.
+        for minor in 0..2 {
+            let mut words = failed_attach_reads::v100_words();
+            words[1] = 0;
+            node.gpu_attach_registers(minor, &words).unwrap();
+        }
+        for minor in 0..2 {
+            if !remove {
+                node.gpu_release(minor);
+            }
+            node.gpus.remove(0xb300 + minor * 0x100).unwrap();
+        }
+        for minor in 0..3 {
+            let mut replacement = v100(minor);
+            replacement.card.pci_info.bus = minor as u8 + 1;
+            replacement.card.gpu_id = (minor + 1) << 8;
+            node.gpus.add(replacement).unwrap();
+            node.gpu_open(minor).unwrap();
+            node.gpu_attach_registers(minor, &failed_attach_reads::v100_words())
+                .unwrap();
+        }
+        check_video_links(&mut node, client, None);
+        node.gpu_release(1); // The uncertain pair was 0/1, not 0/2.
+        check_video_links(&mut node, client, Some(&[0x100, 0x300]));
+        node.gpu_release(2);
+        check_video_links(&mut node, client, Some(&[]));
+        node.gpu_open(1).unwrap();
+        check_video_links(&mut node, client, None);
     }
 }
 

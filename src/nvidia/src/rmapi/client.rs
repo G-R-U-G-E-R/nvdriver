@@ -11,6 +11,7 @@
 //! | 0x205 | `_nv019625rm` -> `_nv031410rm` | [`id_info_v2`] |
 //! | 0x214 | `_nv019633rm` -> `_nv031430rm` | [`probed_ids`] |
 //! | 0x215 | `_nv019618rm` | [`attach_ids`] |
+//! | 0x219 | `_nv019642rm` -> `_nv031444rm` | [`video_links`] |
 //! | 0x288 | `_nv019622rm` -> `_nv031370rm` | [`active_device_ids`] |
 //! | 0xa04 | `_nv019686rm` -> `_nv031322rm` | [`boost_group_info`] |
 //! | 0xd04 | `_nv019597rm` -> `_nv019599rm` | [`ShareList::set_inherited`] |
@@ -762,6 +763,15 @@ pub trait SystemView {
     fn probed(&self, index: usize) -> Option<ProbedGpu>;
     /// Attached GPUs in ascending GPU-instance order; `None` ends it.
     fn attached(&self, index: usize) -> Option<AttachedGpu>;
+    /// Whether at least two GPUs are attached, before ordering their instances.
+    fn has_multiple_attached_gpus(&self) -> bool {
+        self.attached(1).is_some()
+    }
+    /// True only when the attached instances are known to have no video routes,
+    /// including any left by previous occupants. Compute NVLink is not a video route.
+    fn video_routes_empty(&self) -> bool {
+        false
+    }
     /// `os_imex_channel_count()` when `os_imex_channel_is_supported`, otherwise 0.
     fn imex_channel_count(&self) -> u32;
     /// Host CPU info reported by 0x102 (`NV0000_CTRL_CMD_SYSTEM_GET_CPU_INFO`), or `None`
@@ -1214,40 +1224,48 @@ pub fn attached_ids<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus {
     if params.len() < 4 * MAX_GPUS {
         return status::INVALID_PARAM_STRUCT;
     }
-    let mut count = 0;
-    while count < MAX_GPUS {
-        let Some(gpu) = system.attached(count) else {
-            break;
-        };
-        put(params, 4 * count, gpu.gpu_id);
-        count += 1;
-    }
+    let count = put_attached_ids(system, params, 4);
     for index in count..MAX_GPUS {
         put(params, 4 * index, INVALID_ID);
     }
     status::OK
 }
 
+/// Both 0x201 and 0x219 pack the IDs in GPU-instance order, without holes.
+fn put_attached_ids<S: SystemView>(system: &S, params: &mut [u8], stride: usize) -> usize {
+    let mut count = 0;
+    while count < MAX_GPUS {
+        let Some(gpu) = system.attached(count) else {
+            break;
+        };
+        put(params, stride * count, gpu.gpu_id);
+        count += 1;
+    }
+    count
+}
+
 /// `NV0000_CTRL_CMD_GPU_GET_VIDEO_LINKS` (1152 bytes).
 pub const CMD_GPU_GET_VIDEO_LINKS: u32 = 0x219;
 
 /// 0x219 `NV0000_CTRL_CMD_GPU_GET_VIDEO_LINKS` (1152 bytes): 32 rows of `gpuId` and `connectedGpuIds[8]`.
-/// `cliresCtrlCmdGpuGetVideoLinks_IMPL` (620.85.02 `client_resource_sli.c:44-53`) is `gpumgrGetSliLinks`
-/// (`gpu_mgr_sli.c:497-586`; 580.178.04 `gpu_mgr_sli.c:496`, the same code), which first sets every word to
-/// `NV0000_CTRL_GPU_INVALID_ID` and returns OK with fewer than two attached GPUs. With two or more it writes a row per
-/// attached GPU, and its peers are those of the SLI link routes that `RmInitScalability` found between NVLink P2P peers
-/// at attach (`kern_gpu_gp100.c:213-306`, `sli.c:183-264`); nvdriver keeps no such routes, so it refuses that case
-/// as before (stock divergence SD-204).
+/// R580 `_nv031444rm` (`gpumgrGetSliLinks`, `gpu_mgr_sli.c:496`) writes no IDs below
+/// two attached GPUs. Otherwise each row starts with a GPU ID even without peers.
 pub fn video_links<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus {
-    const WORDS: usize = MAX_GPUS * (1 + 8);
+    const ROW_WORDS: usize = 1 + 8;
+    const WORDS: usize = MAX_GPUS * ROW_WORDS;
     if params.len() < 4 * WORDS {
         return status::INVALID_PARAM_STRUCT;
     }
-    if system.attached(1).is_some() {
+    let multiple = system.has_multiple_attached_gpus();
+    // Unknown routes still need stock's bridge detection (stock divergence SD-204).
+    if multiple && !system.video_routes_empty() {
         return status::NOT_SUPPORTED;
     }
     for word in 0..WORDS {
         crate::le::idx::put_u32_opaque(params, 4 * word, INVALID_ID);
+    }
+    if multiple {
+        put_attached_ids(system, params, 4 * ROW_WORDS);
     }
     status::OK
 }
@@ -2205,34 +2223,10 @@ pub(crate) mod tests {
         imex: 0,
     };
     /// `gpumgrGetSliLinks` (620.85.02 `gpu_mgr_sli.c:497-586`): every word INVALID_ID and OK with no or one attached
-    /// GPU, whatever the caller's buffer held (0xa5 in the control sweep); two attached GPUs need SLI link routes
-    /// nvdriver does not keep, so it stays NOT_SUPPORTED (SD-204) and the buffer is left.
+    /// GPU, whatever the caller's buffer held (0xa5 in the control sweep). This table has no route information.
     #[test]
     fn video_links_are_all_invalid_with_fewer_than_two_attached_gpus() {
-        const fn gpu(gpu_id: u32, gpu_instance: u32) -> AttachedGpu {
-            AttachedGpu {
-                gpu_id,
-                gpu_instance,
-                device_instance: gpu_instance,
-                subdevice_instance: 0,
-                board_id: 0,
-                numa_id: INVALID_ID,
-                sli_status: 0,
-                flags: IdFlags {
-                    ats: false,
-                    in_use: false,
-                    sli_linked: false,
-                    mobile: false,
-                    primary: false,
-                    bit4: false,
-                    soc: false,
-                    zero_fb: false,
-                    soc_display: false,
-                    soc_display_igpu: false,
-                },
-            }
-        }
-        const ATTACHED: [AttachedGpu; 2] = [gpu(0xb300, 0), gpu(0x1700, 1)];
+        const ATTACHED: [AttachedGpu; 2] = [attached_gpu(0xb300, 0), attached_gpu(0x1700, 1)];
         for attached in [&ATTACHED[..0], &ATTACHED[..1]] {
             let table = Table {
                 probed: &[],

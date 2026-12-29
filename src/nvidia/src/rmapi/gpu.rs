@@ -4590,6 +4590,10 @@ impl GpuFacts {
         self.display_fuse
             .is_some_and(|fuse| !fuse.display_present())
     }
+    /// A failed read can prevent display use but cannot establish a blown fuse.
+    pub(super) fn gv100_display_fused_off(&self) -> bool {
+        self.is_gv100() && self.display_fuse_read() && self.display_ruled_out()
+    }
     /// Whether this GPU admits display RM objects (`0x0073`, `0xc370`, `0xc372`,
     /// NvDisplay channels) and display ContextDMA binding: true for GSP-RM GPUs and
     /// for pre-GSP GPUs whose `DisplayFuse` confirmed display hardware is present.
@@ -4602,10 +4606,7 @@ impl GpuFacts {
     fn has_virtual_heads(&self) -> bool {
         let device = self.pci_device_id >> 16;
         let subsystem = self.pci_subsystem_id >> 16;
-        self.is_gv100()
-            && self.display_fuse.is_some_and(|fuse| {
-                !crate::gpu::bar0_poll::is_pri_fault_word(fuse.fuse) && fuse.fuse & 1 != 0
-            })
+        self.gv100_display_fused_off()
             && (matches!(device, 0x1db1 | 0x1db3..=0x1db6)
                 || (device, subsystem) == (0x1df6, 0x13d6))
     }

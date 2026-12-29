@@ -72,6 +72,9 @@ pub struct GpuTable {
     /// reused the same `gpu_id`.
     instance_gens: [u32; MAX_GPUS],
     next_instance_gen: u32,
+    /// Instance pairs that could retain a route from an earlier attachment. Indexed by
+    /// GPU instance (not probe slot or GPU id), like R580's manager-owned `gpuSliLinkRoute`.
+    possible_video_peers: [u32; MAX_GPUS],
     /// Per-GPU `externalKernelClientCount` (see [`GpuTable::set_external_kernel_client`]).
     kernel_clients: [u32; MAX_GPUS],
     /// Per-GPU retired-page entries parsed from the InfoROM `PBL`
@@ -102,6 +105,13 @@ impl Gpu {
     fn is_last_open(&self) -> bool {
         self.opens == 1
     }
+    /// R580 `_nv031220rm` removes KernelDisplay on a fused-off physical GV100;
+    /// there is no OBJDISP either. Virtual heads do not supply either object.
+    fn lacks_video_endpoint(&self) -> bool {
+        self.facts
+            .as_ref()
+            .is_some_and(|f| f.swept && f.is_physical() && f.gv100_display_fused_off())
+    }
 }
 
 impl GpuTable {
@@ -114,6 +124,7 @@ impl GpuTable {
             translating_iommu: [false; MAX_GPUS],
             instance_gens: [0; MAX_GPUS],
             next_instance_gen: 1,
+            possible_video_peers: [0; MAX_GPUS],
             kernel_clients: [0; MAX_GPUS],
             pbl_entries: [PblEntries::EMPTY; MAX_GPUS],
             clock_logs: [const { ClockLog::EMPTY }; MAX_GPUS],
@@ -166,11 +177,8 @@ impl GpuTable {
     }
     /// Removes a GPU and closes the gap, keeping probe order.
     pub fn remove(&mut self, gpu_id: u32) -> Result<(), i32> {
-        let slot = self
-            .gpus
-            .iter()
-            .position(|entry| entry.is_some_and(|gpu| gpu.card.gpu_id == gpu_id))
-            .ok_or(ENOENT)?;
+        let slot = self.slot_of_gpu(gpu_id).ok_or(ENOENT)?;
+        self.retire_attachment(slot);
         self.gpus[slot] = None;
         let mut i = 0usize;
         while i < 64 {
@@ -229,14 +237,35 @@ impl GpuTable {
             .map_or(0, |slot| self.kernel_clients[slot])
     }
     pub fn set_attached(&mut self, gpu_id: u32, attached: Option<AttachedGpu>) -> Result<(), i32> {
-        let gpu = self
-            .gpus
-            .iter_mut()
-            .flatten()
-            .find(|gpu| gpu.card.gpu_id == gpu_id)
-            .ok_or(ENOENT)?;
-        gpu.attached = attached;
+        let slot = self.slot_of_gpu(gpu_id).ok_or(ENOENT)?;
+        self.retire_attachment(slot);
+        self.gpus[slot].as_mut().ok_or(ENOENT)?.attached = attached;
         Ok(())
+    }
+    /// R580 `_nv031475rm` drops cached configurations, not the route matrix. When
+    /// either endpoint leaves, remember any pair we cannot rule out. `_nv031384rm`
+    /// stops before both bridge HALs if even one member has no display objects.
+    /// One direction suffices: the query checks every active row against every peer.
+    fn retire_attachment(&mut self, slot: usize) {
+        let Some(gpu) = self.gpus[slot].as_mut() else {
+            return;
+        };
+        let Some(old) = gpu.attached.take() else {
+            return;
+        };
+        if gpu.lacks_video_endpoint() {
+            return;
+        }
+        let Some(peers) = self.possible_video_peers.get_mut(old.gpu_instance as usize) else {
+            return;
+        };
+        for peer in self.gpus.iter().flatten() {
+            if let Some(other) = peer.attached
+                && !peer.lacks_video_endpoint()
+            {
+                *peers |= 1u32.checked_shl(other.gpu_instance).unwrap_or(0);
+            }
+        }
     }
     pub fn set_translating_iommu(&mut self, gpu_id: u32, flag: bool) {
         if let Some(slot) = self
@@ -305,23 +334,20 @@ impl GpuTable {
                 .is_some_and(|gpu| gpu.card.minor_number == minor)
         })
     }
-    fn by_minor(&mut self, minor: u32) -> Option<&mut Gpu> {
-        let slot = self.slot_of_minor(minor)?;
-        self.gpus[slot].as_mut()
-    }
     fn gpu_of_minor(&self, minor: u32) -> Option<&Gpu> {
         self.gpus[self.slot_of_minor(minor)?].as_ref()
     }
+    /// Raw attachments in table order, before `SystemView::attached` sorts by instance.
+    fn attached_records(&self) -> impl Iterator<Item = &AttachedGpu> {
+        self.gpus
+            .iter()
+            .flatten()
+            .filter_map(|gpu| gpu.attached.as_ref())
+    }
     /// The lowest number below 32 for which `used` is false.
     fn lowest_free(&self, used: impl Fn(&AttachedGpu) -> u32) -> Option<u32> {
-        (0..MAX_GPUS as u32).find(|candidate| {
-            !self
-                .gpus
-                .iter()
-                .flatten()
-                .filter_map(|gpu| gpu.attached.as_ref())
-                .any(|attached| used(attached) == *candidate)
-        })
+        (0..MAX_GPUS as u32)
+            .find(|candidate| !self.attached_records().any(|gpu| used(gpu) == *candidate))
     }
     /// A file of the GPU's device node was opened. The first one attaches the GPU: it gets
     /// the lowest free GPU instance and device instance (`_nv031359rm`, `_nv031377rm`) and
@@ -443,7 +469,8 @@ impl GpuTable {
     /// A file of the device node was released. Returns the GPU id when it was the last
     /// one: the GPU is detached and the caller frees the devices bound to it.
     pub fn release(&mut self, minor: u32) -> Option<u32> {
-        let gpu = self.by_minor(minor)?;
+        let slot = self.slot_of_minor(minor)?;
+        let gpu = self.gpus[slot].as_mut()?;
         if gpu.opens == 0 {
             return None;
         }
@@ -452,24 +479,19 @@ impl GpuTable {
         if !last {
             return None;
         }
-        gpu.attached = None;
-        Some(gpu.card.gpu_id)
+        let id = gpu.card.gpu_id;
+        self.retire_attachment(slot);
+        Some(id)
     }
     /// GPU id of the attached GPU with this device instance.
     pub fn attached_device(&self, instance: u32) -> Option<u32> {
-        self.gpus
-            .iter()
-            .flatten()
-            .filter_map(|gpu| gpu.attached)
+        self.attached_records()
             .find(|attached| attached.device_instance == instance)
             .map(|attached| attached.gpu_id)
     }
     /// GPU id of the attached GPU with this GPU instance.
     pub fn attached_instance(&self, instance: u32) -> Option<u32> {
-        self.gpus
-            .iter()
-            .flatten()
-            .filter_map(|gpu| gpu.attached)
+        self.attached_records()
             .find(|attached| attached.gpu_instance == instance)
             .map(|attached| attached.gpu_id)
     }
@@ -830,6 +852,11 @@ impl SystemView for GpuTable {
         }
         found
     }
+    fn has_multiple_attached_gpus(&self) -> bool {
+        // The strictly increasing walk in `attached` skips duplicate instances.
+        // Count the actual entries so a collision still reaches route validation.
+        self.attached_records().nth(1).is_some()
+    }
     fn imex_channel_count(&self) -> u32 {
         // The serving path never assigns `imex_channels` (it stays at the
         // hardwired 0 from `GpuTable::new`), which made the 580-path
@@ -863,6 +890,31 @@ impl SystemView for GpuTable {
     }
     fn force_p2p(&self) -> u32 {
         self.force_p2p
+    }
+    fn video_routes_empty(&self) -> bool {
+        if super::abi::current() != super::abi::Abi::R580 {
+            return false;
+        }
+        let mut active = 0u32;
+        let mut possible = 0u32;
+        for gpu in self.gpus.iter().flatten() {
+            let Some(attached) = gpu.attached else {
+                continue;
+            };
+            let Some(bit) = 1u32.checked_shl(attached.gpu_instance) else {
+                return false;
+            };
+            if active & bit != 0
+                || gpu.opens == 0
+                || attached.gpu_id != gpu.card.gpu_id
+                || !gpu.lacks_video_endpoint()
+            {
+                return false;
+            }
+            active |= bit;
+            possible |= self.possible_video_peers[attached.gpu_instance as usize];
+        }
+        active & possible == 0
     }
     /// Whether every probed GPU is of a family the open kernel module drives (`ArchFamily::uses_gsp_rm`); a GPU
     /// without facts, or an empty table, does not count.
